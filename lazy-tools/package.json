@@ -1,0 +1,9 @@
+{
+  "name": "pi-lazy-tools",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Hides declarations of rarely used tools from the model's request (they stay callable via codemode). Auto-unhides a skill's tools when its SKILL.md is read or /skill:<name> is typed. Set LAZY_TOOLS=off to disable.",
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
