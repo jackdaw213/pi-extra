@@ -5,14 +5,11 @@
 import { Type } from "typebox";
 
 const HIDDEN = [
-  "find_roots", "observe_ui", "search_ui", "expand_ui", "inspect_ui", "act_ui", "read_text", "wait_for",
-  "launch_browser", "navigate_browser", "evaluate_browser", // pi-computer-use
-  "quiz", "learn_ask_user_question", "visual_explainer", "matt_pocock_workflow", "review_loop",
+  "visual_explainer", "matt_pocock_workflow", "review_loop",
   "deep_search", "web_extract", "research_checkpoint",
 ];
 // skill name (SKILL.md parent dir) -> tools to unhide
 const SKILL_TOOLS: Record<string, string[]> = {
-  teach: ["quiz", "learn_ask_user_question"],
   "pi-deep-research": ["deep_search", "web_extract", "research_checkpoint"],
   "visual-explainer": ["visual_explainer"],
 };
