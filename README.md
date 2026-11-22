@@ -8,6 +8,8 @@ My pi add-ons. One folder per extension, each self-contained;
   the queue. Includes the Konsole keytab that makes the SofleV2 hardware
   copy/paste keys work.
 - **session-name/** — auto-names new sessions from the first message.
+- **cache-warm/** — keeps the Anthropic prompt cache warm while idle (Pi
+  skips it below ~96K tokens), with idle and busy time limits.
 - **remote/** — use pi from the phone via the hub dashboard.
 - **web-fetch-fallback/** — skill for pages that block normal fetching (403s,
   CAPTCHA / Cloudflare challenges): a fetch ladder — normal fetch, FlareSolverr
