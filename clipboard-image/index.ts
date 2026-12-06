@@ -78,6 +78,31 @@ interface QueuedImage {
 	label: string; // display name
 	base64: string; // PNG bytes, base64
 	bytes: number;
+	/** Set only for images restored from a non-PNG attachment; absent means image/png. */
+	mimeType?: string;
+}
+
+/** pi's ImageContent shape (structural; what input events and messages carry). */
+interface ImageBlock {
+	type: "image";
+	data: string;
+	mimeType: string;
+}
+
+/**
+ * A message that pi queued mid-run (steer / follow-up) WITH images. pi keeps
+ * only the TEXT of queued messages for the editor: Alt+Up (and every other
+ * path through restoreQueuedMessagesToEditor) clears the agent queue that
+ * holds the images and puts the text back alone. The extension remembers the
+ * images here so it can put them back into its own draft queue.
+ */
+interface InFlightMessage {
+	text: string;
+	images: QueuedImage[];
+}
+
+function toImageBlock(q: QueuedImage): ImageBlock {
+	return { type: "image", data: q.base64, mimeType: q.mimeType ?? "image/png" };
 }
 
 /** Content shape sent for an image-only message: one text part + the queued images. */
@@ -254,6 +279,10 @@ async function normalizeToPng(srcFile: string, srcMime: string): Promise<{ pngPa
 
 function createExtension(sendUserMessage: (content: EditorImageSendContent, options?: { deliverAs?: "steer" | "followUp" }) => void) {
 	const queue: QueuedImage[] = [];
+	/** base64 → queue entry for every image this extension queued (lets a restore keep path/label). */
+	const knownImages = new Map<string, QueuedImage>();
+	/** Messages pi queued mid-run with images, oldest first, until delivered or restored. */
+	const inFlight: InFlightMessage[] = [];
 	let tuiRef: { requestRender(): void } | undefined;
 	/** True only after ctx.ui.setWidget() actually registered (or is still holding) the widget. */
 	let widgetRegistered = false;
@@ -431,12 +460,14 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 			return;
 		}
 		const data = await fsp.readFile(norm.pngPath);
-		queue.push({
+		const entry: QueuedImage = {
 			pngPath: norm.pngPath,
 			label: path.basename(srcFile),
 			base64: data.toString("base64"),
 			bytes: data.length,
-		});
+		};
+		queue.push(entry);
+		knownImages.set(entry.base64, entry);
 		// No per-paste success notify: the widget count line updating is the
 		// feedback. Error paths above still notify.
 		updateWidget(ctx);
@@ -536,7 +567,7 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 		const taken = queue.splice(0, queue.length);
 		const content: EditorImageSendContent = [
 			{ type: "text", text: IMAGE_ONLY_TEXT },
-			...taken.map((q) => ({ type: "image" as const, data: q.base64, mimeType: "image/png" })),
+			...taken.map(toImageBlock),
 		];
 		try {
 			sendUserMessage(content, streaming ? { deliverAs: "steer" } : undefined);
@@ -554,6 +585,130 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 		// and pi's own send path renders the transcript message.
 		safely(() => updateWidget(ctx));
 		safely(() => ctx.ui.notify(`[pi-image] sent ${queuedCount} image(s)`, "info"));
+	}
+
+	// -- Queued-message image restore -------------------------------------------
+	//
+	// pi keeps only the TEXT of mid-run queued messages for the editor. Every
+	// "give the queue back" path — Alt+Up (app.message.dequeue), Escape while
+	// streaming, /tree navigation while streaming, extension ctx.abort() — runs
+	// restoreQueuedMessagesToEditor(): session.clearQueue() (which also drops
+	// the agent-side messages that carry the images), then editor.setText(text).
+	// The editor is ours, so the setText wrap below is the hook: when pi has no
+	// pending messages left but we still track queued images, the matching
+	// images go back into the draft queue (alt+x / Enter work on them again).
+	// agent_settled is the fallback for any path that drops the queue without
+	// a setText.
+
+	let restoredCounter = 0;
+
+	function toQueuedImage(block: ImageBlock): QueuedImage {
+		const known = knownImages.get(block.data);
+		if (known) return known;
+		return {
+			pngPath: `restored:${++restoredCounter}`,
+			label: "restored image",
+			base64: block.data,
+			bytes: Math.floor((block.data.length * 3) / 4),
+			mimeType: block.mimeType === "image/png" ? undefined : block.mimeType,
+		};
+	}
+
+	/** Drop path/label records nobody references any more (bounded memory). */
+	function forgetImages(images: QueuedImage[]): void {
+		for (const img of images) {
+			if (queue.includes(img)) continue;
+			if (inFlight.some((e) => e.images.includes(img))) continue;
+			knownImages.delete(img.base64);
+		}
+	}
+
+	/** Called from the input handler when pi is about to queue a message mid-run. */
+	function trackQueuedMessage(text: string, images: ImageBlock[]): void {
+		if (images.length === 0) return;
+		inFlight.push({ text, images: images.map(toQueuedImage) });
+	}
+
+	/**
+	 * A user message started: if it is one of the tracked queued messages, it
+	 * was delivered, so stop tracking it. Text matches exactly or as a prefix
+	 * (pi appends resize hints to the text at delivery); an image-carrying
+	 * message with no text match retires the oldest entry.
+	 */
+	function messageDelivered(message: unknown): void {
+		if (inFlight.length === 0) return;
+		const m = message as { role?: string; content?: unknown };
+		if (m?.role !== "user" || !Array.isArray(m.content)) return;
+		const blocks = m.content as { type?: string; text?: string }[];
+		if (!blocks.some((b) => b?.type === "image")) return;
+		const first = blocks[0];
+		const text = first?.type === "text" ? (first.text ?? "") : "";
+		let index = inFlight.findIndex((e) => text === e.text || text.startsWith(e.text));
+		if (index === -1) index = 0;
+		const [removed] = inFlight.splice(index, 1);
+		if (removed) forgetImages(removed.images);
+	}
+
+	function restoreImages(ctx: ExtensionContext, entries: InFlightMessage[]): void {
+		const images = entries.flatMap((e) => e.images).filter((img) => !queue.includes(img));
+		if (images.length === 0) return;
+		// Restored messages sit BEFORE the current draft text in the editor, so
+		// their images go before the current draft images too.
+		queue.unshift(...images);
+		safely(() => updateWidget(ctx));
+		safely(() =>
+			ctx.ui.notify(
+				`[pi-image] restored ${images.length} image(s) from queued message(s) · alt+x drops last, Enter resends`,
+				"info",
+			),
+		);
+	}
+
+	function piHasPendingMessages(ctx: ExtensionContext): boolean {
+		let pending = true; // unknown → do nothing now; agent_settled catches it
+		safely(() => {
+			pending = ctx.hasPendingMessages();
+		});
+		return pending;
+	}
+
+	/**
+	 * setText hook: returns the text the editor should really show. When pi
+	 * just gave queued messages back (no pending messages left, editor text
+	 * contains a tracked message's text), restore that message's images and
+	 * strip the image-only placeholder paragraph, which the user never typed.
+	 */
+	function restoreFromEditorText(ctx: ExtensionContext, text: string): string {
+		if (inFlight.length === 0 || typeof text !== "string") return text;
+		if (piHasPendingMessages(ctx)) return text;
+		const matched = inFlight.filter((e) => text.includes(e.text));
+		if (matched.length === 0) return text;
+		for (const e of matched) inFlight.splice(inFlight.indexOf(e), 1);
+		restoreImages(ctx, matched);
+		let placeholders = matched.filter((e) => e.text === IMAGE_ONLY_TEXT).length;
+		if (placeholders === 0) return text;
+		return text
+			.split("\n\n")
+			.filter((part) => {
+				if (placeholders > 0 && part === IMAGE_ONLY_TEXT) {
+					placeholders--;
+					return false;
+				}
+				return true;
+			})
+			.join("\n\n");
+	}
+
+	/** agent_settled fallback: queued image messages that pi dropped undelivered come back. */
+	function restoreDroppedOnSettle(ctx: ExtensionContext): void {
+		if (inFlight.length === 0) return;
+		if (piHasPendingMessages(ctx)) return;
+		restoreImages(ctx, inFlight.splice(0, inFlight.length));
+	}
+
+	function resetTracking(): void {
+		inFlight.length = 0;
+		knownImages.clear();
 	}
 
 	/** Structural view of the TS-private submitValue slot on Editor instances. */
@@ -593,6 +748,18 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 				}
 				sendQueuedFromEditor(ctx);
 			};
+			// Instance-level setText wrap: the hook for pi's queued-message restore
+			// (Alt+Up, Escape/abort while streaming, /tree while streaming).
+			const originalSetText = editor.setText.bind(editor);
+			editor.setText = (text: string) => {
+				let next = text;
+				try {
+					next = restoreFromEditorText(ctx, text);
+				} catch {
+					next = text;
+				}
+				originalSetText(next);
+			};
 			return editor;
 		};
 	}
@@ -623,6 +790,12 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 		dispose,
 		registerEditorComponent,
 		setCompactionRunning,
+		trackQueuedMessage,
+		messageDelivered,
+		restoreDroppedOnSettle,
+		resetTracking,
+		forgetImages,
+		toQueuedImage,
 	};
 }
 
@@ -674,6 +847,7 @@ export default function (pi: ExtensionAPI) {
 		// first widget sync. Stale `pi-image-previews` session entries from
 		// older builds are simply never read.
 		queue.length = 0;
+		state.resetTracking();
 		state.setCompactionRunning(false);
 		// (Re-)bind the empty-Enter editor: a real CustomEditor whose submitValue
 		// sends the queued images when the editor is empty/whitespace. pi's own
@@ -704,23 +878,36 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_compact_failed", () => {
 		state.setCompactionRunning(false);
 	});
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", (_event, ctx) => {
 		state.setCompactionRunning(false);
+		state.restoreDroppedOnSettle(ctx);
+	});
+
+	// A queued message that reaches the model is no longer restorable.
+	pi.on("message_start", (event) => {
+		state.messageDelivered(event.message);
 	});
 
 	pi.on("input", async (event, ctx) => {
-		if (queue.length === 0) return { action: "continue" };
+		const nativeImages: ImageBlock[] = (event.images ?? []) as ImageBlock[];
+		if (queue.length === 0) {
+			// Images from elsewhere (incl. our own empty-Enter send) still need
+			// tracking when pi queues the message mid-run.
+			if (event.streamingBehavior) state.trackQueuedMessage(event.text, nativeImages);
+			else state.forgetImages(nativeImages.map(state.toQueuedImage));
+			return { action: "continue" };
+		}
 		const queuedCount = queue.length;
 		// A transform result replaces event.images entirely, so keep native attachments.
-		const images = [
-			...(event.images ?? []),
-			...queue.map((q) => ({ type: "image" as const, data: q.base64, mimeType: "image/png" })),
-		];
+		const images: ImageBlock[] = [...nativeImages, ...queue.map(toImageBlock)];
+		const taken = [...queue];
 		// Mutate the queue FIRST, then do side effects guarded: pi swallows
 		// extension handler errors, and a throw here would silently drop the
 		// transform (message sent without the queued images) or leave a stale
 		// widget line showing files that are no longer queued.
 		queue.length = 0;
+		if (event.streamingBehavior) state.trackQueuedMessage(event.text, images);
+		else state.forgetImages(taken);
 		try {
 			state.updateWidget(ctx);
 		} catch {

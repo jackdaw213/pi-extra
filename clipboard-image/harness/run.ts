@@ -882,6 +882,129 @@ async function main(): Promise<void> {
 		check("fresh editor still wired to the empty-Enter path (queue empty → no send)", rig.pi.sentUserMessages.length === 0);
 	}
 
+	// -- queued-message image restore (Alt+Up and friends) ----------------------
+
+	type InputResult = { action: string; text?: string; images?: { type: "image"; data: string; mimeType: string }[] };
+	const PLACEHOLDER = "(see attached image)";
+	const setPending = (r: Rig, v: boolean) => {
+		(r.ctx as unknown as { hasPendingMessages: () => boolean }).hasPendingMessages = () => v;
+	};
+	const queuedInput = (r: Rig, text: string, images?: { type: "image"; data: string; mimeType: string }[]) =>
+		r.fireInput({ text, images, streamingBehavior: "steer" } as never) as Promise<InputResult>;
+
+	console.log("== T28: typed text + image queued mid-run → Alt+Up restores the image ==");
+	{
+		rig = setup();
+		rig.ctx.model = MODEL;
+		rig.ctx.isIdle = () => false;
+		await rig.sessionStart();
+		await enqueueClipboard(rig);
+		const ed = editor(rig);
+		setPending(rig, true);
+		const res = await queuedInput(rig, "look at this");
+		check("queued input carries the image", res.action === "transform" && res.images?.length === 1);
+		check("draft queue empty after the queued send", !rig.ui.widgets.has("pi-image"));
+		ed.setText("unrelated");
+		check("setText while pi still has pending messages restores nothing", !rig.ui.widgets.has("pi-image"));
+		// pi's restoreQueuedMessagesToEditor: clearQueue() then setText(queued + current).
+		setPending(rig, false);
+		ed.setText("look at this\n\nunrelated");
+		check("Alt+Up text kept as-is", ed.getText() === "look at this\n\nunrelated", JSON.stringify(ed.getText()));
+		check("image back in the draft queue", rig.ui.widgets.has("pi-image") && line().includes("[pi-image] 1 queued"), line());
+		check("restore notifies", rig.ui.notifies.some((n) => n.message.includes("restored 1 image")), JSON.stringify(rig.ui.notifies));
+		ed.setText("look at this");
+		check("second setText does not restore twice", line().includes("[pi-image] 1 queued"), line());
+		const again = (await rig.fireInput({ text: "look at this" })) as InputResult;
+		check("resend re-attaches the restored image", again.action === "transform" && again.images?.length === 1 && again.images[0]?.data === res.images?.[0]?.data);
+	}
+
+	console.log("== T29: image-only steer → Alt+Up restores images and strips the placeholder ==");
+	{
+		rig = setup();
+		rig.ctx.model = MODEL;
+		rig.ctx.isIdle = () => false;
+		await rig.sessionStart();
+		await enqueueClipboard(rig);
+		await enqueueClipboard(rig);
+		const ed = editor(rig);
+		ed.handleInput("\r");
+		const sent = rig.pi.sentUserMessages[0]?.content as { type: string; data?: string; mimeType?: string }[];
+		check("image-only send dispatched", Array.isArray(sent) && sent.length === 3);
+		// pi runs the input event for the sendUserMessage (queue already empty).
+		setPending(rig, true);
+		const res = await queuedInput(rig, PLACEHOLDER, sent.slice(1) as never);
+		check("own send passes through untouched", res.action === "continue");
+		setPending(rig, false);
+		ed.setText(`${PLACEHOLDER}\n\nmy draft`);
+		check("placeholder stripped, draft kept", ed.getText() === "my draft", JSON.stringify(ed.getText()));
+		check("both images restored", line().includes("[pi-image] 2 queued"), line());
+		await rig.shortcut("alt+x");
+		check("alt+x edits the restored set", line().includes("[pi-image] 1 queued"), line());
+		ed.setText("");
+		ed.handleInput("\r");
+		check("empty Enter resends the remaining image", rig.pi.sentUserMessages.length === 2 && (rig.pi.sentUserMessages[1]?.content as unknown[]).length === 2);
+	}
+
+	console.log("== T30: delivered queued message is not restored ==");
+	{
+		rig = setup();
+		rig.ctx.model = MODEL;
+		rig.ctx.isIdle = () => false;
+		await rig.sessionStart();
+		await enqueueClipboard(rig);
+		const ed = editor(rig);
+		setPending(rig, true);
+		const res = await queuedInput(rig, "hello");
+		setPending(rig, false);
+		await fireSessionEvent(rig, "message_start", {
+			message: { role: "user", content: [{ type: "text", text: "hello\n\n[resize hint]" }, ...(res.images ?? [])], timestamp: 0 },
+		});
+		ed.setText("hello");
+		await fireSessionEvent(rig, "agent_settled");
+		check("delivered message: no restore on setText or settle", !rig.ui.widgets.has("pi-image"));
+		// Unrelated user messages never touch tracking.
+		await fireSessionEvent(rig, "message_start", { message: { role: "user", content: [{ type: "text", text: "x" }] } });
+		check("text-only user message ignored", !rig.ui.widgets.has("pi-image"));
+	}
+
+	console.log("== T31: queue dropped without setText → agent_settled restores ==");
+	{
+		rig = setup();
+		rig.ctx.model = MODEL;
+		rig.ctx.isIdle = () => false;
+		await rig.sessionStart();
+		await enqueueClipboard(rig);
+		setPending(rig, true);
+		await queuedInput(rig, "/skill:foo expands differently");
+		await fireSessionEvent(rig, "agent_settled");
+		check("settle with pending messages restores nothing", !rig.ui.widgets.has("pi-image"));
+		setPending(rig, false);
+		await fireSessionEvent(rig, "agent_settled");
+		check("settle without pending messages restores the image", line().includes("[pi-image] 1 queued"), line());
+	}
+
+	console.log("== T32: idle sends are never tracked; session_start resets tracking ==");
+	{
+		rig = setup();
+		rig.ctx.model = MODEL;
+		await rig.sessionStart();
+		await enqueueClipboard(rig);
+		const ed = editor(rig);
+		await rig.fireInput({ text: "idle send" });
+		setPending(rig, false);
+		ed.setText("idle send");
+		await fireSessionEvent(rig, "agent_settled");
+		check("idle send: nothing restored", !rig.ui.widgets.has("pi-image"));
+		rig.ctx.isIdle = () => false;
+		await enqueueClipboard(rig);
+		setPending(rig, true);
+		await queuedInput(rig, "queued");
+		await rig.sessionStart();
+		setPending(rig, false);
+		editor(rig).setText("queued");
+		check("tracking cleared by session_start", !rig.ui.widgets.has("pi-image"));
+	}
+
 	// -- summary -----------------------------------------------------------------
 
 	console.log("");

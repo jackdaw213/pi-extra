@@ -59,6 +59,35 @@ drove the design).
   - Typed text + Enter is completely untouched: the normal submit path,
     slash commands, `!` bash mode, and history all behave exactly as before.
 
+### Queued messages give their images back (Alt+Up and friends)
+
+pi keeps only the TEXT of a message that it queues mid-run (steer or
+follow-up). Every path that gives queued messages back to the editor runs
+pi's `restoreQueuedMessagesToEditor()`: `session.clearQueue()` (which also
+drops the agent-side copy that holds the images), then `editor.setText(text)`.
+Without help the images are silently lost. The paths are:
+
+- `alt+up` (`app.message.dequeue`): edit all queued messages.
+- `Escape` while the agent streams (abort).
+- `/tree` navigation while the agent streams.
+- An extension's `ctx.abort()`.
+
+The extension tracks each message that pi queues with images (from the
+`input` event with `streamingBehavior` set) until its user `message_start`
+(delivered). Its editor wraps `setText` at the instance level: when pi has no
+pending messages left and the new editor text contains a tracked message's
+text, that message's images go back to the FRONT of the draft queue (count
+line returns, one `restored N image(s)` notify). The image-only placeholder
+paragraph `(see attached image)` is removed from the restored text, because
+the user never typed it. The restored images are a normal draft again:
+`alt+x` drops the last one, Enter on an empty editor resends them, and typed
+text + Enter attaches them. `agent_settled` is the fallback: tracked messages
+that were neither delivered nor restored come back to the draft queue there.
+
+Messages typed during compaction never reach the `input` event (pi's
+compaction queue holds text only), so their images simply stay in the draft
+queue.
+
 That is all. On send, the queued images attach to the message as PNG; pi
 renders them in the transcript when `terminal.images: "kitty"` is active.
 Images already attached by other means are preserved.
