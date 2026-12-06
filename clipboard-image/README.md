@@ -23,7 +23,7 @@ drove the design).
 - The extension's own draft widget is TEXT-ONLY (see below): kitty images
   anchored in a fixed band above the editor are not reliable on Konsole.
 
-## Usage (the whole surface is four keys + Enter)
+## Usage (the whole surface is five keys + Enter)
 
 - `ctrl+shift+v` / `ctrl+v` / `alt+v` — smart paste; all three keys run the
   identical handler:
@@ -40,6 +40,10 @@ drove the design).
 - `alt+x` — drop the most recently queued image. No-op when the queue is
   already empty; intermediate drops are silent, and dropping the last image
   shows a `[pi-image] queue empty` notify (the count line disappears with it).
+- `alt+shift+x` — edit the queue: a pick list of the queued images
+  (`1. <name> · <size>`, plus `Remove all queued images` with 2+ images).
+  The picked image is removed and the list opens again; Esc ends. Removing
+  the last image shows the `[pi-image] queue empty` notify.
 - `Enter` on an EMPTY (or whitespace-only) editor — send the queued images
   with no text. This is the "paste screenshot → Enter → sent" flow: pi's own
   submit gate makes a bare Enter a no-op, so a screenshot could never be sent
@@ -80,7 +84,7 @@ text, that message's images go back to the FRONT of the draft queue (count
 line returns, one `restored N image(s)` notify). The image-only placeholder
 paragraph `(see attached image)` is removed from the restored text, because
 the user never typed it. The restored images are a normal draft again:
-`alt+x` drops the last one, Enter on an empty editor resends them, and typed
+`alt+x` drops the last one, `alt+shift+x` removes any of them, Enter on an empty editor resends them, and typed
 text + Enter attaches them. `agent_settled` is the fallback: tracked messages
 that were neither delivered nor restored come back to the draft queue there.
 
@@ -139,7 +143,7 @@ second key would add surface without adding capability.
 While images are queued, ONE text line sits above the editor:
 
 ```
-[pi-image] 2 queued · alt+x drops last
+[pi-image] 2 queued · alt+x drops last · alt+shift+x edits
 ```
 
 - Singular for one image: `[pi-image] 1 queued · …`.
@@ -243,7 +247,8 @@ and queue restoration when the send throws synchronously.
   attaching it. `tui.input.copy` keeps its stock binding; hardware COPY with
   no selection (`ctrl+shift+c`) is a harmless no-op in pi — selection-copy is
   Konsole's own action.
-- `alt+x` is not bound by any pi default action, so the extension owns it.
+- `alt+x` and `alt+shift+x` are not bound by any pi default action, so the
+  extension owns them.
 - The empty-Enter send goes through `pi.sendUserMessage`, whose async
   failures surface as pi extension errors; if `prompt()` rejects after the
   call (e.g. an auth failure), the images are lost — the same exposure the

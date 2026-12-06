@@ -226,7 +226,7 @@ async function main(): Promise<void> {
 		for (let i = 0; i < 3; i++) await enqueueClipboard(rig);
 		check("widget visible after enqueues", rig.ui.widgets.has("pi-image"));
 		check("widget registered exactly once", rig.ui.registrations === 1, `registrations=${rig.ui.registrations}`);
-		const expected = "[pi-image] 3 queued · alt+x drops last";
+		const expected = "[pi-image] 3 queued · alt+x drops last · alt+shift+x edits";
 		const lines = rig.widgetLines();
 		check("widget is one text line", lines.length === 1, `lines=${lines.length}`);
 		check("line is the exact expected text", lines[0] === expected, lines[0]);
@@ -257,13 +257,13 @@ async function main(): Promise<void> {
 		const b = comp.render(200);
 		check("repeat render returns the identical cached array (byte-stable)", a === b);
 		check("one line at wide width", a.length === 1);
-		check("singular exact line for 1 queued", a[0] === "[pi-image] 1 queued · alt+x drops last", a[0]);
+		check("singular exact line for 1 queued", a[0] === "[pi-image] 1 queued · alt+x drops last · alt+shift+x edits", a[0]);
 		check("no filenames in the line", !(a[0] ?? "").includes(".png") && !(a[0] ?? "").includes(label1), a[0]);
 		check("line fits its width", visibleWidth(a[0] ?? "") <= 200);
 		await enqueueClipboard(rig);
 		const c = comp.render(200);
 		check("same component instance across enqueues (no rebuild)", rig.widget() === comp);
-		check("plural exact line for 2 queued", c[0] === "[pi-image] 2 queued · alt+x drops last", c[0]);
+		check("plural exact line for 2 queued", c[0] === "[pi-image] 2 queued · alt+x drops last · alt+shift+x edits", c[0]);
 		check("single registration across content changes", rig.ui.registrations === 1, `registrations=${rig.ui.registrations}`);
 	}
 
@@ -273,7 +273,7 @@ async function main(): Promise<void> {
 		await rig.sessionStart();
 		for (let i = 0; i < 3; i++) await enqueueClipboard(rig);
 		const wide = line(400);
-		check("wide render is the exact full line", wide === "[pi-image] 3 queued · alt+x drops last", wide);
+		check("wide render is the exact full line", wide === "[pi-image] 3 queued · alt+x drops last · alt+shift+x edits", wide);
 		check("wide render fits", visibleWidth(wide) <= 400);
 
 		const narrow = line(40);
@@ -487,7 +487,7 @@ async function main(): Promise<void> {
 		check("line counts 2 after first drop", line().includes("2 queued"), line());
 		await rig.shortcut("alt+x");
 		check("drop to 1 is silent", rig.ui.notifies.length === first);
-		check("singular line after second drop", line() === "[pi-image] 1 queued · alt+x drops last", line());
+		check("singular line after second drop", line() === "[pi-image] 1 queued · alt+x drops last · alt+shift+x edits", line());
 		await rig.shortcut("alt+x");
 		check(
 			"emptying drop notifies queue empty exactly once",
@@ -1003,6 +1003,46 @@ async function main(): Promise<void> {
 		setPending(rig, false);
 		editor(rig).setText("queued");
 		check("tracking cleared by session_start", !rig.ui.widgets.has("pi-image"));
+	}
+
+	console.log("== T33: alt+shift+x pick list removes any image; Esc ends; remove all ==");
+	{
+		rig = setup();
+		await rig.sessionStart();
+		// Scripted dialog: each entry answers one select() call (undefined = Esc).
+		const picks: ((opts: string[]) => string | undefined)[] = [];
+		const seen: string[][] = [];
+		(rig.ctx.ui as unknown as { select: (t: string, o: string[]) => Promise<string | undefined> }).select = async (_t, options) => {
+			seen.push(options);
+			return picks.shift()?.(options);
+		};
+		const esc = () => undefined;
+
+		await rig.shortcut("alt+shift+x");
+		check("empty queue: notify, no dialog", seen.length === 0 && rig.ui.notifies.some((n) => n.message === "[pi-image] no queued images"));
+
+		const labels = [await enqueueClipboard(rig), await enqueueClipboard(rig), await enqueueClipboard(rig)];
+		picks.push((o) => o[1], esc);
+		await rig.shortcut("alt+shift+x");
+		check("dialog lists 3 images + remove all", seen[0]?.length === 4 && seen[0][3] === "Remove all queued images", JSON.stringify(seen[0]));
+		check("rows are numbered with size", /^1\. .+ · \d+ B$/.test(seen[0]?.[0] ?? ""), seen[0]?.[0]);
+		check("list reopens after a removal; Esc ends", seen.length === 2 && line().includes("[pi-image] 2 queued"), `${seen.length} ${line()}`);
+		check("the picked (2nd) image is gone, others kept", seen[1]?.length === 3 && !seen[1].some((o) => o.includes(labels[1]!)) && seen[1].some((o) => o.includes(labels[0]!)) && seen[1].some((o) => o.includes(labels[2]!)), JSON.stringify({ labels, rows: seen[1] }));
+
+		seen.length = 0;
+		picks.push((o) => o[0], esc);
+		await rig.shortcut("alt+shift+x");
+		check("single image left: no remove-all row", seen[1]?.length === 1, JSON.stringify(seen[1]));
+		check("one left", line().includes("[pi-image] 1 queued"), line());
+
+		await enqueueClipboard(rig);
+		seen.length = 0;
+		picks.push((o) => o[o.length - 1]);
+		await rig.shortcut("alt+shift+x");
+		check("remove all empties the queue and ends the loop", !rig.ui.widgets.has("pi-image") && seen.length === 1);
+		check("queue empty notify", rig.ui.notifies.some((n) => n.message === "[pi-image] queue empty"));
+		const res = (await rig.fireInput({ text: "after" })) as { action: string };
+		check("nothing attaches after remove all", res.action === "continue");
 	}
 
 	// -- summary -----------------------------------------------------------------

@@ -141,6 +141,9 @@ const PASTE_RENDER_STATUS_KEY = "pi-image-paste-render";
  */
 const IMAGE_ONLY_TEXT = "(see attached image)";
 
+/** Last row of the alt+shift+x pick list (shown with 2+ queued images). */
+const REMOVE_ALL_OPTION = "Remove all queued images";
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -322,6 +325,7 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 	function dropLastFromQueue(ctx: ExtensionContext): void {
 		const removed = queue.pop();
 		if (!removed) return;
+		forgetImages([removed]);
 		if (queue.length === 0) {
 			safely(() => ctx.ui.notify("[pi-image] queue empty", "info"));
 		}
@@ -341,7 +345,7 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 	 * far below any realistic editor width, so truncation is a hard tail trim.
 	 */
 	function widgetLine(width: number): string {
-		return truncateToWidth(`[pi-image] ${queue.length} queued · alt+x drops last`, width);
+		return truncateToWidth(`[pi-image] ${queue.length} queued · alt+x drops last · alt+shift+x edits`, width);
 	}
 
 	function createWidgetComponent(): WidgetComponent {
@@ -658,7 +662,7 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 		safely(() => updateWidget(ctx));
 		safely(() =>
 			ctx.ui.notify(
-				`[pi-image] restored ${images.length} image(s) from queued message(s) · alt+x drops last, Enter resends`,
+				`[pi-image] restored ${images.length} image(s) from queued message(s) · alt+shift+x edits, Enter resends`,
 				"info",
 			),
 		);
@@ -709,6 +713,47 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 	function resetTracking(): void {
 		inFlight.length = 0;
 		knownImages.clear();
+	}
+
+	/**
+	 * alt+shift+x: a pick list of the queued images; the picked one is
+	 * removed and the list opens again until Esc or an empty queue. With 2+
+	 * images a "remove all" row comes last. Items are resolved by identity
+	 * against a snapshot, so a paste during the dialog cannot shift the
+	 * index onto the wrong image.
+	 */
+	async function editQueue(ctx: ExtensionContext): Promise<void> {
+		if (queue.length === 0) {
+			safely(() => ctx.ui.notify("[pi-image] no queued images", "info"));
+			return;
+		}
+		while (queue.length > 0) {
+			const items = [...queue];
+			const options = items.map((q, i) => `${i + 1}. ${q.label} · ${humanBytes(q.bytes)}`);
+			if (items.length > 1) options.push(REMOVE_ALL_OPTION);
+			let choice: string | undefined;
+			try {
+				choice = await ctx.ui.select(
+					`[pi-image] ${items.length} queued — pick an image to remove (Esc = done)`,
+					options,
+				);
+			} catch {
+				return;
+			}
+			if (choice === undefined) return;
+			let removed: QueuedImage[] = [];
+			if (choice === REMOVE_ALL_OPTION) {
+				removed = items.filter((img) => queue.includes(img));
+			} else {
+				const picked = items[options.indexOf(choice)];
+				if (picked && queue.includes(picked)) removed = [picked];
+			}
+			if (removed.length === 0) return;
+			for (const img of removed) queue.splice(queue.indexOf(img), 1);
+			forgetImages(removed);
+			if (queue.length === 0) safely(() => ctx.ui.notify("[pi-image] queue empty", "info"));
+			safely(() => updateWidget(ctx));
+		}
 	}
 
 	/** Structural view of the TS-private submitValue slot on Editor instances. */
@@ -787,6 +832,7 @@ function createExtension(sendUserMessage: (content: EditorImageSendContent, opti
 		enqueueFromPath,
 		smartPaste,
 		dropLastFromQueue,
+		editQueue,
 		dispose,
 		registerEditorComponent,
 		setCompactionRunning,
@@ -840,6 +886,13 @@ export default function (pi: ExtensionAPI) {
 		handler: (ctx) => {
 			state.dropLastFromQueue(ctx);
 		},
+	});
+
+	// Not bound by any pi default action either; the pick list for removing
+	// any queued image, not only the last one.
+	pi.registerShortcut("alt+shift+x", {
+		description: "pi-image: pick queued images to remove",
+		handler: (ctx) => state.editQueue(ctx),
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
