@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
@@ -291,4 +291,178 @@ test("unknown action and missing plan id are errors", async (t) => {
   const env = setup(t);
   await assert.rejects(runAction({ action: "nope" } as Params, depsFor(env)), /unknown action/);
   await assert.rejects(runAction({ action: "install" }, depsFor(env)), /install needs plan_id/);
+});
+
+// ---------- remove, dll_scan, dlssg ----------
+
+const u16 = (x: string) => Buffer.from(x + "\0", "utf16le");
+
+/** A PE-like buffer with a VS_VERSION_INFO block holding these StringFileInfo strings. */
+function peBuf(strings: Record<string, string>): Buffer {
+  const parts: Buffer[] = [Buffer.from("MZ"), u16("VS_VERSION_INFO")];
+  for (const [key, value] of Object.entries(strings)) {
+    parts.push(u16(key));
+    if (parts.reduce((n, b) => n + b.length, 0) % 4 !== 0) parts.push(Buffer.alloc(2));
+    parts.push(u16(value));
+  }
+  return Buffer.concat(parts);
+}
+
+const ASI_LOADER = { CompanyName: "ThirteenAG", FileDescription: "Ultimate ASI Loader", ProductName: "Ultimate-ASI-Loader-x64", FileVersion: "6.0.0" };
+const DLSS_ENABLER = { ProductName: "DLSS Enabler", FileVersion: "1.60.00" };
+
+/** Fake dlssg-run home (PI_MODS_DLSSG_HOME) with the files a real install has. */
+function dlssgFixture(t: TestContext, env: Env): string {
+  const base = join(env.dir, "dlssg");
+  mkdirSync(join(base, "dlssg_sm86", "logs"), { recursive: true });
+  writeFileSync(join(base, "VERSION"), "1.2.3\n");
+  writeFileSync(join(base, "dlssg_sm86.ini"), "[Logging]\nLevel=0\n");
+  writeFileSync(join(base, "dlssg-run"), "#!/bin/sh\n");
+  chmodSync(join(base, "dlssg-run"), 0o755);
+  writeFileSync(join(base, "dlssg_sm86", "dlssg_sm86.asi"), "asi");
+  const saved = process.env.PI_MODS_DLSSG_HOME;
+  process.env.PI_MODS_DLSSG_HOME = base;
+  t.after(() => {
+    if (saved === undefined) delete process.env.PI_MODS_DLSSG_HOME;
+    else process.env.PI_MODS_DLSSG_HOME = saved;
+  });
+  return base;
+}
+
+/** Steam localconfig.vdf with the game's LaunchOptions (quotes escaped as Steam writes them). */
+function steamLaunch(env: Env, options: string): void {
+  const file = join(env.dir, "steam", "userdata", "123", "config", "localconfig.vdf");
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(
+    file,
+    [
+      '"UserLocalConfigStore"',
+      "{",
+      '\t"Software"',
+      "\t{",
+      '\t\t"Valve"',
+      "\t\t{",
+      '\t\t\t"Steam"',
+      "\t\t\t{",
+      '\t\t\t\t"apps"',
+      "\t\t\t\t{",
+      '\t\t\t\t\t"1091500"',
+      "\t\t\t\t\t{",
+      `\t\t\t\t\t\t"LaunchOptions"\t\t"${options.replace(/"/g, '\\"')}"`,
+      "\t\t\t\t\t}",
+      "\t\t\t\t}",
+      "\t\t\t}",
+      "\t\t}",
+      "\t}",
+      "}",
+      "",
+    ].join("\n"),
+  );
+}
+
+function expectedLaunch(base: string): string {
+  return `WINEDLLOVERRIDES="winmm,version=n,b" DLSSG_PROXY=asi DLSSG_DIR=bin/x64 ${base}/dlssg-run %command% --launcher-skip`;
+}
+
+/** A game where dlssg-run has set everything up correctly, and Steam has the launch option. */
+function dlssgGood(env: Env, base: string): void {
+  writeFileSync(join(env.root, "bin/x64/version.dll"), peBuf(ASI_LOADER));
+  mkdirSync(join(env.root, "bin/x64/plugins"), { recursive: true });
+  symlinkSync(join(base, "dlssg_sm86", "dlssg_sm86.asi"), join(env.root, "bin/x64/plugins/dlssg_sm86.asi"));
+  symlinkSync(join(base, "dlssg_sm86"), join(env.root, "bin/x64/dlssg_sm86"));
+  steamLaunch(env, expectedLaunch(base));
+  writeFileSync(join(base, "dlssg-run.log"), `started ${env.root}/bin/x64/Cyberpunk2077.exe\nother game\n`);
+}
+
+test("dlssg: a correct install reports links, a loader, matching launch options and the launch log", async (t) => {
+  const env = setup(t);
+  const base = dlssgFixture(t, env);
+  dlssgGood(env, base);
+  const out = await runAction({ action: "dlssg", game: "cyberpunk2077" }, depsFor(env));
+  assert.match(out, /VERSION: 1\.2\.3/);
+  assert.match(out, /dlssg-run \(executable\): present/);
+  assert.match(out, /plugins\/dlssg_sm86\.asi: link to dlssg-run files \(ok\)/);
+  assert.match(out, /bin\/x64\/dlssg_sm86: link to dlssg-run files \(ok\)/);
+  assert.match(out, /dlssg_sm86\.ini: absent \(dlssg-run links it at launch\)/);
+  assert.match(out, /ASI loader: bin\/x64\/version\.dll \(ok\)/);
+  assert.match(out, /No conflicting or obsolete DLL files\./);
+  assert.match(out, /account 123: matches/);
+  assert.doesNotMatch(out, /set Steam/);
+  assert.match(out, /started .*Cyberpunk2077\.exe/);
+  assert.doesNotMatch(out, /other game/);
+  assert.match(out, /no mod log yet; set \[Logging\] Level=2/);
+});
+
+test("dlssg: a real plugins/dlssg_sm86.asi is a CONFLICT; a DLSS Enabler dxgi.dll is listed under conflicts", async (t) => {
+  const env = setup(t);
+  const base = dlssgFixture(t, env);
+  dlssgGood(env, base);
+  rmSync(join(env.root, "bin/x64/plugins/dlssg_sm86.asi"));
+  writeFileSync(join(env.root, "bin/x64/plugins/dlssg_sm86.asi"), "copy");
+  writeFileSync(join(env.root, "bin/x64/dxgi.dll"), peBuf(DLSS_ENABLER));
+  const out = await runAction({ action: "dlssg", game: "cyberpunk2077" }, depsFor(env));
+  assert.match(out, /plugins\/dlssg_sm86\.asi: REAL FILE: dlssg-run will refuse \(CONFLICT\)/);
+  assert.match(out, /- bin\/x64\/dxgi\.dll \(conflict\): DLSS Enabler/);
+  assert.match(out, /Remove these first \(mods remove, after the operator agrees\)\./);
+});
+
+test("dlssg: no ASI loader or a missing plugins dir is a warning; a stale launch option is reported", async (t) => {
+  const env = setup(t);
+  const base = dlssgFixture(t, env);
+  dlssgGood(env, base);
+  rmSync(join(env.root, "bin/x64/version.dll"));
+  steamLaunch(env, "DLSSG_PROXY=asi %command%");
+  const out = await runAction({ action: "dlssg", game: "cyberpunk2077" }, depsFor(env));
+  assert.match(out, /no ASI loader .*the \.asi will not load/);
+  assert.match(out, /account 123: set Steam → Cyberpunk 2077 → Properties → Launch options to: /);
+  rmSync(join(env.root, "bin/x64/plugins"), { recursive: true });
+  const again = await runAction({ action: "dlssg", game: "cyberpunk2077" }, depsFor(env));
+  assert.match(again, /bin\/x64\/plugins is missing: the \.asi will not load/);
+});
+
+test("dll_scan: tags, protected flag, links, vendor summary and the instruction block", async (t) => {
+  const env = setup(t);
+  const base = dlssgFixture(t, env);
+  dlssgGood(env, base);
+  writeFileSync(join(env.root, "bin/x64/dxgi.dll"), peBuf(DLSS_ENABLER));
+  writeFileSync(join(env.root, "bin/x64/nvngx.dll"), peBuf({ CompanyName: "NVIDIA", FileDescription: "NGX" }));
+  writeFileSync(join(env.root, "bin/x64/d3d12.dll"), peBuf({ CompanyName: "Microsoft Corporation" }));
+  writeFileSync(join(env.root, "bin/x64/plugins/dlssg_to_fsr3_amd_is_experimental.asi"), peBuf({ ProductName: "x" }));
+  writeFileSync(join(env.root, "bin/x64/plugins/readme.txt"), "not listed");
+  const out = await runAction({ action: "dll_scan", game: "cyberpunk2077" }, depsFor(env));
+  assert.match(out, /bin\/x64\/dxgi\.dll \| .* \| DLSS Enabler 1\.60\.00 \| .* \| conflict: DLSS Enabler: redirects/);
+  assert.match(out, /bin\/x64\/version\.dll .*loader: keep \(loads CET and \.asi plugins\) \[protected\] \|/);
+  assert.match(out, /bin\/x64\/plugins\/dlssg_sm86\.asi -> .*dlssg_sm86\.asi \| .*current: dlssg_sm86 via dlssg-run \(current\)/);
+  assert.match(out, /plugins\/dlssg_to_fsr3_amd_is_experimental\.asi .*conflict: dlssg-to-fsr3/);
+  assert.match(out, /vendor \/ game files \(2\): d3d12\.dll, nvngx\.dll/);
+  assert.doesNotMatch(out, /readme\.txt/);
+  assert.match(out, /Check for conflicting or obsolete DLL mods:/);
+  assert.match(out, /Remove only after the operator agrees, with mods remove \(backed up; mods undo restores\)\.$/);
+});
+
+test("remove action: plan lists the files, install asks 'Remove N files', undo restores them", async (t) => {
+  const env = setup(t);
+  writeFileSync(join(env.root, "archive/pc/mod/junk.archive"), "junk");
+  mkdirSync(join(env.root, "r6/scripts/Junk"), { recursive: true });
+  writeFileSync(join(env.root, "r6/scripts/Junk/a.reds"), "aaa");
+  const text = await runAction(
+    { action: "remove", game: "cyberpunk2077", name: "Junk", paths: ["archive/pc/mod/junk.archive", "r6/scripts/Junk"] },
+    depsFor(env),
+  );
+  assert.match(text, /^## Remove: Junk/);
+  assert.match(text, /Ask the operator, then call mods install plan_id=p-/);
+  const id = planIdOf(text);
+  assert.equal(existsSync(join(env.root, "archive/pc/mod/junk.archive")), true, "plan writes nothing");
+
+  const asked: string[] = [];
+  const done = await runAction({ action: "install", plan_id: id }, depsFor(env, { confirm: dialog(true, asked) }));
+  assert.match(asked[0], /^Remove Junk\?/);
+  assert.match(asked[0], /Remove 2 files/);
+  assert.match(done, /Installed Junk \(removed-junk\)/);
+  assert.equal(existsSync(join(env.root, "archive/pc/mod/junk.archive")), false);
+
+  await runAction({ action: "undo", game: "cyberpunk2077", id: "removed-junk" }, depsFor(env, { confirm: dialog(true) }));
+  assert.equal(readFileSync(join(env.root, "archive/pc/mod/junk.archive"), "utf8"), "junk");
+  assert.equal(readFileSync(join(env.root, "r6/scripts/Junk/a.reds"), "utf8"), "aaa");
+  assert.equal(loadManifest("cyberpunk2077", "removed-junk", env.paths), undefined);
 });

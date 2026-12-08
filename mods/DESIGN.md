@@ -2,6 +2,8 @@
 
 Pi extension: install, update and undo Nexus mods from a pi session. One tool (`mods`), inactive by default.
 Shared types: `lib/types.ts`. Paths, env overrides, games table: `lib/config.ts`. Both are fixed contracts.
+`GameInfo` carries the EXE folder (`exeDir`, `exeName`) and the optional DLSS-G install (`dlssg`: proxy, dir,
+loader overrides, launch args). `dlssgHome()` (`PI_MODS_DLSSG_HOME`, default `~/.Game/dlssg-sm86`) is the dlssg-run home.
 
 ## Runtime rules
 - Erasable TypeScript only (runs under `node --experimental-strip-types` for tests and under pi for real).
@@ -60,6 +62,26 @@ Shared types: `lib/types.ts`. Paths, env overrides, games table: `lib/config.ts`
 - `isProtected(game: GameInfo, rel: string): boolean` — case-insensitive; true for the path itself or anything under a
   protected dir.
 
+### lib/pe.ts
+- `peVersionInfo(buf: Buffer): { company?, description?, product?, version?, original? }` — version strings from the
+  raw bytes of a PE file: each key (`CompanyName`, `FileDescription`, `ProductName`, `FileVersion`, `OriginalFilename`)
+  is searched as UTF-16LE + 0x0000 after the `VS_VERSION_INFO` block; padding 0x00 skipped; `{}` when no block.
+
+### lib/dll.ts (dll_scan)
+- `dllScan(game: GameInfo, paths: StatePaths): DllEntry[]` — every `.dll`/`.asi`/`.ini` and every symlink in
+  `game.exeDir` and `exeDir/plugins` (top level). Per entry: size, mtime, link target, owner, protected, PE strings
+  (`.dll`/`.asi` ≤ 64 MB), and one `tag` from the KNOWN table: `conflict` (DLSS Enabler, OptiScaler, dlssg-to-fsr3,
+  nvngx-wrapper, nvngx/optiscaler ini, RTX Encore), `check` (ReShade, Special K), `loader` (ASI loader, RED4ext),
+  `current` (link into `dlssgHome()`), `obsolete` (real dlssg_sm86 file, not an .ini).
+- `formatDllScan(game, entries): string` — one line per tagged or non-vendor file; untagged vendor files in one
+  summary line; ends with the fixed instruction to check for conflicts and remove with `mods remove`.
+
+### lib/dlssg.ts (dlssg)
+- `dlssgReport(game: GameInfo, paths: StatePaths): string` — read-only: source files of `dlssgHome()`, targets in
+  `game.dlssg.dir` (link / absent / REAL FILE), ASI loader check for proxy `asi`, conflicts from `dllScan`, the
+  Steam launch option (expected vs `localconfig.vdf` per account; never written), last 5 lines of the dlssg-run log
+  and the mod log that mention the game. Throws when the game has no `dlssg`.
+
 ### lib/manifest.ts
 - `slug(name: string): string` — lowercase, `[a-z0-9]+` joined by `-`, max 60 chars.
 - `loadManifests(game: string, paths?): Manifest[]`, `loadManifest(game, id, paths?): Manifest | undefined`,
@@ -68,8 +90,12 @@ Shared types: `lib/types.ts`. Paths, env overrides, games table: `lib/config.ts`
 
 ### lib/ops.ts  (all take `paths: StatePaths = statePaths()` as the last argument)
 - `makePlan(input: { game: GameInfo; staging: string; name: string; modId?: string; nexus?: NexusRef;
-  archive?: string; mappings?: { from: string; to: string }[]; replaces?: string }): Plan` and save it to
+  archive?: string; mappings?: { from: string; to: string }[]; replaces?: string; remove?: string[] }): Plan` and save it to
   `<plans>/<id>.json`.
+  - `remove` (remove plan, no items): game-relative files or dirs (dirs expand). Each: `resolveTarget` (refuses
+    symlinks), must exist, not protected, not owned by a manifest (error names the owner: `mods undo id=<owner>`).
+    They become `removals` with owner `""`. `modId` defaults to `removed-<slug(name)>`. formatPlan titles it `Remove: <name>`.
+    `install` backs them up and creates a manifest with no files; `undo` restores them and deletes the manifest.
   - `from` may be a file or a dir (dir = every file under it, keeping the sub-path). `from` must exist inside
     staging (normalizeRel + no symlink).
   - No `mappings`: if a FOMOD exists → use `defaultSelection` (files relative to `fomodBase`), set `plan.fomod`.
@@ -149,10 +175,11 @@ Shared types: `lib/types.ts`. Paths, env overrides, games table: `lib/config.ts`
 ### index.ts (extension wiring)
 - Registers ONE tool `mods` with `defaultActive: false`, `executionMode: "sequential"`, a short `promptSnippet`
   and `promptGuidelines` (these reach the prompt only while the tool is active).
-- Actions: `info`, `search`, `download`, `plan`, `install`, `list`, `undo`, `update_check`, `scan`, `adopt`.
-- Activation (rest of session): `/mods` command; or `input` text matching `nexusmods\.com|nxm://|\bnexus\b` or
-  `\b(install|update|remove|uninstall)\b.*\bmods?\b` (case-insensitive) → flag; `before_agent_start` adds `mods` to
-  the active tools on that same turn and records `pi.appendEntry("pi-mods", { active: true })`; `session_start`
-  re-activates when that entry exists. Never activate in a child session (`ctx.sessionManager.getHeader()?.parentSession`)
-  or for `input` with `source === "extension"`.
+- Actions: `info`, `search`, `download`, `plan`, `install`, `list`, `undo`, `update_check`, `scan`, `adopt`,
+  `dll_scan`, `remove` (name, paths → remove plan; install asks "Remove N files"), `dlssg` (read-only check).
+- Activation: only the `/mods` command. `/mods` alone activates and shows the status; `/mods <text>` activates
+  (adds `mods` to the active tools and records `pi.appendEntry("pi-mods", { active: true })`) and then
+  `pi.sendUserMessage(text)` (`deliverAs: "followUp"` when `ctx.isIdle()` is false). `/mods key` saves the key.
+  No `input` or `before_agent_start` handler. `session_start` re-activates when the entry exists. Never in a child
+  session (`ctx.sessionManager.getHeader()?.parentSession`).
 - `install` and `undo` require a yes from `ctx.ui.confirm` (plan table / file list). No UI (`!ctx.hasUI`) → refuse.

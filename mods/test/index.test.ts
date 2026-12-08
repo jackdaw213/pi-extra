@@ -16,18 +16,21 @@ const Type = {
 };
 const StringEnum = (values: string[], o: unknown = {}) => ({ type: "string", enum: values, ...(o as object) });
 
-const ACTIONS = ["info", "search", "download", "plan", "install", "list", "undo", "update_check", "scan", "adopt"];
+const ACTIONS = ["info", "search", "download", "plan", "install", "list", "undo", "update_check", "scan", "adopt", "dll_scan", "remove", "dlssg"];
 
 function fakePi() {
   const tools: any[] = [];
   const handlers: Record<string, ((event: any, ctx: any) => any)[]> = {};
   const commands: Record<string, any> = {};
   const entries: { type: string; customType: string; data: unknown }[] = [];
+  const sent: { text: string; options?: unknown }[] = [];
   let active = ["read", "bash"];
   return {
     tools,
     commands,
     entries,
+    sent,
+    sendUserMessage: (text: string, options?: unknown) => void sent.push({ text, options }),
     registerTool: (t: any) => void tools.push(t),
     registerCommand: (name: string, c: any) => void (commands[name] = c),
     on: (name: string, fn: (event: any, ctx: any) => any) => void (handlers[name] ??= []).push(fn),
@@ -47,11 +50,12 @@ function fakePi() {
 
 type FakePi = ReturnType<typeof fakePi>;
 
-function fakeCtx(over: { parent?: string; entries?: any[]; hasUI?: boolean; input?: string } = {}) {
+function fakeCtx(over: { parent?: string; entries?: any[]; hasUI?: boolean; input?: string; idle?: boolean } = {}) {
   const notes: { text: string; level: string }[] = [];
   const confirms: string[] = [];
   return {
     hasUI: over.hasUI ?? true,
+    isIdle: () => over.idle ?? true,
     notes,
     confirms,
     sessionManager: {
@@ -107,57 +111,21 @@ test("registers one inactive tool named mods with a sequential mode and short pr
   assert.deepEqual(pi.getActiveTools(), ["read", "bash"], "registration alone does not activate");
 });
 
-test("an ordinary request does not activate the tool", async (t) => {
+test("automatic triggers are gone: no input or agent-start event activates the tool", async (t) => {
   const { pi } = loaded(t);
   const ctx = fakeCtx();
-  await pi.emit("input", { text: "fix the parser", source: "interactive" }, ctx);
-  await pi.emit("before_agent_start", {}, ctx);
+  for (const text of ["update all Cyberpunk mods", "https://www.nexusmods.com/cyberpunk2077/mods/42"]) {
+    await pi.emit("input", { text, source: "interactive" }, ctx);
+    await pi.emit("before_agent_start", {}, ctx);
+  }
   assert.deepEqual(pi.getActiveTools(), ["read", "bash"]);
   assert.equal(pi.entries.length, 0);
+  assert.equal(pi.sent.length, 0);
 });
 
-test("install-or-update requests, a nexusmods.com URL and an nxm link activate on the same turn", async (t) => {
-  for (const text of [
-    "update all Cyberpunk mods",
-    "please install the mods from https://www.nexusmods.com/cyberpunk2077/mods/42",
-    "nxm://cyberpunk2077/mods/42/files/7?key=abc&expires=9999999999",
-    "Search Nexus for Equipment-EX",
-  ]) {
-    const { pi } = loaded(t);
-    const ctx = fakeCtx();
-    const r = await pi.emit("input", { text, source: "interactive" }, ctx);
-    assert.deepEqual(r, { action: "continue" });
-    assert.deepEqual(pi.getActiveTools(), ["read", "bash"], "not yet active before the turn starts");
-    await pi.emit("before_agent_start", {}, ctx);
-    assert.deepEqual(pi.getActiveTools(), ["read", "bash", "mods"], text);
-    assert.deepEqual(pi.entries, [{ type: "custom", customType: "pi-mods", data: { active: true } }]);
-  }
-});
-
-test("install of node modules does not match the trigger", async (t) => {
+test("a child (subagent) session never re-activates the tool at session start", async (t) => {
   const { pi } = loaded(t);
-  const ctx = fakeCtx();
-  await pi.emit("input", { text: "install node modules", source: "interactive" }, ctx);
-  await pi.emit("input", { text: "fix the nexus_client.ts parser", source: "interactive" }, ctx);
-  await pi.emit("before_agent_start", {}, ctx);
-  assert.deepEqual(pi.getActiveTools(), ["read", "bash"]);
-});
-
-test("a child (subagent) session never activates the tool", async (t) => {
-  const { pi } = loaded(t);
-  const ctx = fakeCtx({ parent: "/sessions/parent.jsonl" });
-  await pi.emit("input", { text: "update all Cyberpunk mods", source: "interactive" }, ctx);
-  await pi.emit("before_agent_start", {}, ctx);
-  assert.deepEqual(pi.getActiveTools(), ["read", "bash"]);
   await pi.emit("session_start", {}, fakeCtx({ parent: "/x", entries: [{ type: "custom", customType: "pi-mods" }] }));
-  assert.deepEqual(pi.getActiveTools(), ["read", "bash"]);
-});
-
-test("input from an extension never activates the tool", async (t) => {
-  const { pi } = loaded(t);
-  const ctx = fakeCtx();
-  await pi.emit("input", { text: "update all Cyberpunk mods", source: "extension" }, ctx);
-  await pi.emit("before_agent_start", {}, ctx);
   assert.deepEqual(pi.getActiveTools(), ["read", "bash"]);
 });
 
@@ -180,6 +148,39 @@ test("/mods activates the tool, records it, and shows a status line without the 
   assert.match(ctx.notes[0].text, /Nexus API key: no/);
   assert.match(ctx.notes[0].text, /nxm handler:/);
   assert.match(ctx.notes[0].text, /- cyberpunk2077: /);
+});
+
+test("/mods <text> activates, then sends the text as a user message", async (t) => {
+  const { pi } = loaded(t);
+  const order: string[] = [];
+  pi.setActiveTools = ((orig) => (names: string[]) => {
+    order.push("activate");
+    orig(names);
+  })(pi.setActiveTools);
+  pi.sendUserMessage = ((orig) => (text: string, options?: unknown) => {
+    order.push("send");
+    orig(text, options);
+  })(pi.sendUserMessage);
+  await pi.commands.mods.handler("hello there", fakeCtx());
+  assert.deepEqual(pi.getActiveTools(), ["read", "bash", "mods"]);
+  assert.deepEqual(pi.sent, [{ text: "hello there", options: undefined }]);
+  assert.deepEqual(order, ["activate", "send"]);
+});
+
+test("/mods <text> while the agent is busy queues the text as a follow-up", async (t) => {
+  const { pi } = loaded(t);
+  await pi.commands.mods.handler("update all Cyberpunk mods", fakeCtx({ idle: false }));
+  assert.deepEqual(pi.getActiveTools(), ["read", "bash", "mods"]);
+  assert.deepEqual(pi.sent, [{ text: "update all Cyberpunk mods", options: { deliverAs: "followUp" } }]);
+});
+
+test("/mods with no text activates and sends nothing", async (t) => {
+  const { pi } = loaded(t);
+  const ctx = fakeCtx();
+  await pi.commands.mods.handler("  ", ctx);
+  assert.deepEqual(pi.getActiveTools(), ["read", "bash", "mods"]);
+  assert.equal(pi.sent.length, 0);
+  assert.equal(ctx.notes.length, 1);
 });
 
 test("/mods key writes the key file with mode 600 and never echoes the key", async (t) => {

@@ -498,3 +498,58 @@ test("formatPlan summarizes add rows per dir above 60 rows", (t) => {
   assert.doesNotMatch(text, /\| add \| archive\/pc\/mod\/f0\.archive/);
   assert.equal(slug("My Mod (v2)!"), "my-mod-v2");
 });
+
+test("remove: two files and a dir are backed up, deleted, and undo restores them exactly", async (t) => {
+  const env = setup(t);
+  gameFile(env, "archive/pc/mod/old1.archive", "one");
+  gameFile(env, "archive/pc/mod/old2.archive", "two");
+  gameFile(env, "r6/scripts/Old/a.reds", "aaa");
+  gameFile(env, "r6/scripts/Old/b.reds", "bbb");
+  const plan = planFor(env, "", "Old stuff", { remove: ["archive/pc/mod/old1.archive", "archive/pc/mod/old2.archive", "r6/scripts/Old"] });
+  assert.equal(plan.modId, "removed-old-stuff");
+  assert.deepEqual(plan.items, []);
+  assert.deepEqual(
+    plan.removals.map((r) => r.path).sort(),
+    ["archive/pc/mod/old1.archive", "archive/pc/mod/old2.archive", "r6/scripts/Old/a.reds", "r6/scripts/Old/b.reds"],
+  );
+  assert.ok(plan.removals.every((r) => r.owner === ""));
+  assert.match(formatPlan(plan), /^## Remove: Old stuff/);
+
+  const m = await install(plan.id, {}, env.paths);
+  assert.deepEqual(m.files, []);
+  assert.equal(m.backups.length, 4);
+  assert.equal(existsSync(join(env.root, "archive/pc/mod/old1.archive")), false);
+  assert.equal(existsSync(join(env.root, "r6/scripts/Old")), false);
+  assert.ok(loadManifest("cyberpunk2077", "removed-old-stuff", env.paths));
+
+  const result = await undo(env.game, "removed-old-stuff", {}, env.paths);
+  assert.equal(result.restored.length, 4);
+  assert.equal(read(join(env.root, "archive/pc/mod/old1.archive")), "one");
+  assert.equal(read(join(env.root, "archive/pc/mod/old2.archive")), "two");
+  assert.equal(read(join(env.root, "r6/scripts/Old/a.reds")), "aaa");
+  assert.equal(read(join(env.root, "r6/scripts/Old/b.reds")), "bbb");
+  assert.equal(loadManifest("cyberpunk2077", "removed-old-stuff", env.paths), undefined);
+});
+
+test("remove refuses owned, protected, symlinked, missing and empty requests", async (t) => {
+  const env = setup(t);
+  gameFile(env, "archive/pc/mod/mine.archive", "m");
+  await adopt({ game: env.game, name: "Mine", paths: ["archive/pc/mod/mine.archive"] }, env.paths);
+  gameFile(env, "archive/pc/mod/keep.archive", "k");
+  symlinkSync(join(env.dir, "outside.ini"), join(env.root, "archive/pc/mod/link.archive"));
+  gameFile(env, "r6/scripts/Lnk/x.reds", "x");
+  symlinkSync(join(env.dir, "outside.ini"), join(env.root, "r6/scripts/Lnk/y.reds"));
+  const cases: [string[], RegExp][] = [
+    [["archive/pc/mod/mine.archive"], /owned by mine: use mods undo id=mine/],
+    [["bin/x64/version.dll"], /protected/],
+    [["archive/pc/mod/link.archive"], /symlink/],
+    [["r6/scripts/Lnk"], /symlink refused/],
+    [["archive/pc/mod/none.archive"], /not found/],
+    [[], /remove needs paths/],
+  ];
+  for (const [remove, want] of cases) {
+    assert.throws(() => planFor(env, "", "Bad remove", { remove }), want, JSON.stringify(remove));
+  }
+  assert.equal(read(join(env.root, "archive/pc/mod/keep.archive")), "k");
+  assert.equal(read(join(env.root, "archive/pc/mod/mine.archive")), "m");
+});

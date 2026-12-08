@@ -12,13 +12,27 @@ import { resolveGame } from "./steam.ts";
 
 const NAME = "mods";
 const ENTRY = "pi-mods";
-const TRIGGER = /nexusmods\.com|nxm:\/\/|\bnexus\b|\b(install|update|remove|uninstall)\b.*\bmods?\b/i;
-const ACTIONS = ["info", "search", "download", "plan", "install", "list", "undo", "update_check", "scan", "adopt"];
+const ACTIONS = [
+  "info",
+  "search",
+  "download",
+  "plan",
+  "install",
+  "list",
+  "undo",
+  "update_check",
+  "scan",
+  "adopt",
+  "dll_scan",
+  "remove",
+  "dlssg",
+];
 
 const GUIDELINES = [
-  "Use mods for Nexus mod work (search, info, download, plan, install, undo). Never copy mod files into a game folder with bash or write.",
+  "Use mods for Nexus mod work (search, info, download, plan, install, undo). Never copy or delete files in a game folder with bash or write.",
   "mods flow: download (shows the archive tree) → plan (omit mappings for FOMOD or game-layout archives, else pass {from,to}) → show the plan to the operator → install (the operator confirms in a dialog).",
-  "To update: mods update_check, then download + plan + install per outdated mod; plan detects replaces from the Nexus mod id. Mods without a manifest: mods scan, match groups with mods search, confirm each match with the operator, then mods adopt.",
+  "To update: mods update_check, then download + plan + install per outdated mod. Mods without a manifest: mods scan, match groups with mods search, confirm each match with the operator, then mods adopt.",
+  "DLL mods and DLSS frame generation: mods dll_scan, then mods dlssg. Propose removal of conflicting or obsolete DLL mods (e.g. DLSS Enabler, OptiScaler, dlssg-to-fsr3 next to dlssg_sm86) and remove them with mods remove only after the operator agrees.",
 ];
 
 function run(cmd: string, args: string[]): Promise<void> {
@@ -101,7 +115,7 @@ export function createExtension(deps: { Type: any; StringEnum: any }): (pi: any)
     keep: Type.Optional(Type.Array(Type.String(), { description: "old-version files to leave in place" })),
     plan_id: Type.Optional(Type.String({ description: "plan id from plan" })),
     id: Type.Optional(Type.String({ description: "installed mod id" })),
-    paths: Type.Optional(Type.Array(Type.String(), { description: "game-relative files or dirs (adopt)" })),
+    paths: Type.Optional(Type.Array(Type.String(), { description: "game-relative files or dirs (adopt, remove)" })),
     version: Type.Optional(Type.String({ description: "mod version" })),
     allow_conflicts: Type.Optional(Type.Boolean({ description: "install over files owned by other mods" })),
     force: Type.Optional(Type.Boolean({ description: "undo even when files were modified" })),
@@ -109,8 +123,6 @@ export function createExtension(deps: { Type: any; StringEnum: any }): (pi: any)
   });
 
   return function (pi: any): void {
-    let pending = false;
-
     const isChild = (ctx: any): boolean => !!ctx?.sessionManager?.getHeader?.()?.parentSession;
 
     // Records the activation in the session so a resumed session re-activates it.
@@ -139,7 +151,9 @@ export function createExtension(deps: { Type: any; StringEnum: any }): (pi: any)
     pi.registerTool({
       name: NAME,
       label: "Nexus mods",
-      description: "Nexus game mods: search, info, download, plan, install, undo, list, update_check, scan, adopt.",
+      description:
+        "Nexus game mods: search, info, download, plan, install, undo, list, update_check, scan, adopt; " +
+        "DLL and DLSS frame-gen checks: dll_scan, dlssg; removal of unowned files: remove (plan, then install).",
       promptSnippet: "Find, download, install, update and undo Nexus game mods",
       promptGuidelines: GUIDELINES,
       parameters,
@@ -151,29 +165,23 @@ export function createExtension(deps: { Type: any; StringEnum: any }): (pi: any)
       },
     });
 
-    pi.on("input", async (event: any, ctx: any) => {
-      if (event.source !== "extension" && !isChild(ctx) && TRIGGER.test(String(event.text ?? ""))) pending = true;
-      return { action: "continue" };
-    });
-
-    pi.on("before_agent_start", async (_event: any, ctx: any) => {
-      if (!pending) return;
-      pending = false;
-      if (!isChild(ctx)) activate(true);
-    });
-
     pi.on("session_start", async (_event: any, ctx: any) => {
-      pending = false;
       if (isChild(ctx)) return;
       const entries: any[] = ctx.sessionManager?.getEntries?.() ?? [];
       if (entries.some((e) => e.type === "custom" && e.customType === ENTRY)) activate(false);
     });
 
     pi.registerCommand(NAME, {
-      description: "Nexus mods: /mods shows status and activates the tool; /mods key saves the Nexus API key",
+      description: "Nexus mods: /mods shows status and activates the tool; /mods <text> activates it and sends text as the request; /mods key saves the Nexus API key",
       handler: async (args: string, ctx: any) => {
-        if (args.trim() === "key") return saveKey(ctx);
+        const text = args.trim();
+        if (text === "key") return saveKey(ctx);
         activate(true);
+        if (text) {
+          if (ctx.isIdle()) pi.sendUserMessage(text);
+          else pi.sendUserMessage(text, { deliverAs: "followUp" });
+          return;
+        }
         if (ctx.hasUI) ctx.ui.notify(statusText(), "info");
       },
     });

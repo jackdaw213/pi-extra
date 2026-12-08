@@ -185,11 +185,12 @@ export function makePlan(
     mappings?: { from: string; to: string }[];
     replaces?: string;
     keep?: string[]; // update: files of the old version to leave in place (and drop from the manifest), e.g. settings
+    remove?: string[]; // game-relative files or dirs to remove (no archive); modId defaults to removed-<slug>
   },
   paths: StatePaths = statePaths(),
 ): Plan {
   const game = input.game;
-  const modId = input.replaces ?? input.modId ?? slug(input.name);
+  const modId = input.replaces ?? input.modId ?? (input.remove ? "removed-" : "") + slug(input.name);
   const existing = loadManifest(game.domain, modId, paths);
   if (input.replaces && !existing) throw new Error(`cannot update "${modId}": not installed`);
   if (!input.replaces && existing) {
@@ -199,7 +200,9 @@ export function makePlan(
   let candidates: Candidate[];
   const skipped: { path: string; reason: string }[] = [];
   let fomod: { options: string[] } | undefined;
-  if (input.mappings) {
+  if (input.remove) {
+    candidates = [];
+  } else if (input.mappings) {
     candidates = input.mappings.flatMap((m) => expand(input.staging, normalizeRel(m.from), mapTarget(game, input.staging, m)));
   } else {
     const cfg = findFomod(unwrapRoot(input.staging, [...topDirs(game.root), "fomod"]));
@@ -213,7 +216,7 @@ export function makePlan(
       skipped.push(...r.skipped);
     }
   }
-  if (candidates.length === 0) throw new Error("no default mapping; pass mappings");
+  if (candidates.length === 0 && !input.remove) throw new Error("no default mapping; pass mappings");
 
   const owners = ownerIndex(game.domain, paths);
   const items: PlanItem[] = [];
@@ -230,7 +233,7 @@ export function makePlan(
     items.push(r.item);
   }
 
-  const removals: { path: string; owner: string }[] = [];
+  const removals: { path: string; owner: string }[] = input.remove ? removalsOf(game, input.remove, owners) : [];
   const warnings: string[] = [];
   const keep = new Set((input.keep ?? []).map((k) => normalizeRel(k).toLowerCase()));
   if (existing) {
@@ -268,6 +271,37 @@ export function makePlan(
   return plan;
 }
 
+/**
+ * Files to remove for `remove` (dirs expand to their files). Refuses missing, protected, symlinked and
+ * manifest-owned paths.
+ */
+function removalsOf(game: GameInfo, rels: string[], owners: Map<string, string>): { path: string; owner: string }[] {
+  if (rels.length === 0) throw new Error("remove needs paths");
+  const out: { path: string; owner: string }[] = [];
+  const seen = new Set<string>();
+  for (const p of rels) {
+    const rel = resolveTarget(game.root, p);
+    const abs = join(game.root, rel);
+    if (!existsSync(abs)) throw new Error(`not found: ${p}`);
+    if (isProtected(game, rel)) throw new Error(`protected, refused: ${rel}`);
+    let files = [rel];
+    if (statSync(abs).isDirectory()) {
+      const link = findSymlink(abs, rel);
+      if (link) throw new Error(`symlink refused: ${link}`);
+      files = listFiles(abs).map((f) => joinRel(rel, f.path));
+    }
+    for (const f of files) {
+      if (isProtected(game, f)) throw new Error(`protected, refused: ${f}`);
+      const owner = owners.get(f.toLowerCase());
+      if (owner) throw new Error(`owned by ${owner}: use mods undo id=${owner}`);
+      if (seen.has(f.toLowerCase())) continue;
+      seen.add(f.toLowerCase());
+      out.push({ path: f, owner: "" });
+    }
+  }
+  return out;
+}
+
 export function loadPlan(id: string, paths: StatePaths = statePaths()): Plan {
   if (!/^p-[a-z0-9-]+$/.test(id)) throw new Error(`bad plan id: ${id}`);
   const file = join(paths.plans, `${id}.json`);
@@ -284,7 +318,8 @@ function row(i: PlanItem): string {
 export function formatPlan(plan: Plan): string {
   const count = (a: PlanAction) => plan.items.filter((i) => i.action === a).length;
   const lines: string[] = [];
-  lines.push(`## ${plan.replaces ? "Update" : "Install"}: ${plan.name}`);
+  const removeOnly = plan.items.length === 0 && plan.removals.length > 0;
+  lines.push(`## ${removeOnly ? `Remove: ${plan.name}` : plan.replaces ? `Update: ${plan.name}` : `Install: ${plan.name}`}`);
   lines.push(`- Game: ${plan.game}`);
   lines.push(`- Mod id: ${plan.modId}`);
   if (plan.nexus?.version) lines.push(`- Version: ${plan.nexus.version}`);
@@ -302,7 +337,8 @@ export function formatPlan(plan: Plan): string {
   );
   lines.push("");
   lines.push("| action | target | source |", "|---|---|---|");
-  const removalRow = (r: { path: string; owner: string }) => `| remove | ${r.path} | owner: ${r.owner} |`;
+  const removalRow = (r: { path: string; owner: string }) =>
+    `| remove | ${r.path} | ${r.owner ? `owner: ${r.owner}` : ""} |`;
   if (plan.items.length + plan.removals.length <= 60) {
     for (const i of plan.items) lines.push(row(i));
     for (const r of plan.removals) lines.push(removalRow(r));

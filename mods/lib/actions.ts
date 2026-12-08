@@ -4,6 +4,8 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFi
 import { basename, join, parse, resolve } from "node:path";
 import { extractArchive } from "./archive.ts";
 import { GAMES } from "./config.ts";
+import { dllScan, formatDllScan } from "./dll.ts";
+import { dlssgReport } from "./dlssg.ts";
 import { findFomod, listFiles } from "./fsutil.ts";
 import { loadManifest, loadManifests, slug } from "./manifest.ts";
 import type { Nexus, NexusFile, RateInfo } from "./nexus.ts";
@@ -83,6 +85,12 @@ export async function runAction(p: Params, d: Deps): Promise<string> {
       return doScan(p, d);
     case "adopt":
       return doAdopt(p, d);
+    case "dll_scan":
+      return doDllScan(p, d);
+    case "remove":
+      return doRemove(p, d);
+    case "dlssg":
+      return doDlssg(p, d);
     default:
       throw new Error(`unknown action: ${p.action}`);
   }
@@ -379,12 +387,18 @@ async function doPlan(p: Params, d: Deps): Promise<string> {
   ].join("\n");
 }
 
+function isRemovePlan(pl: Plan): boolean {
+  return pl.items.length === 0 && pl.removals.length > 0;
+}
+
 function installSummary(pl: Plan): string {
   const count = (a: string) => pl.items.filter((i) => i.action === a).length;
   const lines = [
     `Game: ${pl.game}`,
     `Mod: ${pl.name} (${pl.modId})${pl.nexus?.version ? ` ${pl.nexus.version}` : ""}`,
-    `Files: add ${count("add")}, overwrite ${count("overwrite")}, same ${count("same")}, conflict ${count("conflict")}`,
+    isRemovePlan(pl)
+      ? `Remove ${pl.removals.length} files (backed up; mods undo ${pl.modId} restores them)`
+      : `Files: add ${count("add")}, overwrite ${count("overwrite")}, same ${count("same")}, conflict ${count("conflict")}`,
   ];
   if (pl.replaces) lines.push(`Replaces: ${pl.replaces} (${pl.removals.length} files removed)`);
   const owners = [...new Set(pl.items.filter((i) => i.action === "conflict").map((i) => i.owner))];
@@ -402,12 +416,39 @@ async function doInstall(p: Params, d: Deps): Promise<string> {
   if (conflicts > 0 && !p.allow_conflicts) {
     throw new Error(`plan ${pl.id} has ${conflicts} conflicts; ask the operator, then pass allow_conflicts=true`);
   }
-  const ok = d.confirm(`Install ${pl.name}?`, installSummary(pl));
+  const ok = d.confirm(`${isRemovePlan(pl) ? "Remove" : "Install"} ${pl.name}?`, installSummary(pl));
   if (ok === undefined) throw new Error("install needs the interactive UI");
   if (!(await ok)) return "Cancelled by the operator.";
   const m = await ops.install(pl.id, { allowConflicts: p.allow_conflicts }, d.paths);
   const prev = m.previous ? `; replaced ${m.previous.nexus?.version ?? m.previous.id}` : "";
   return `Installed ${m.name} (${m.id}${m.nexus?.version ? `, ${m.nexus.version}` : ""}): ${m.files.length} files, ${m.backups.length} backups${prev}.`;
+}
+
+// ---------- remove, dll_scan, dlssg ----------
+
+/** Removal plan: no archive; the files are backed up on install and restored by undo. */
+function doRemove(p: Params, d: Deps): string {
+  if (!p.name || !p.paths?.length) throw new Error("remove needs name and paths");
+  const game = gameOf(p);
+  const plan = ops.makePlan(
+    { game: d.resolveGame(game), staging: "", name: p.name, remove: p.paths },
+    d.paths,
+  );
+  return [
+    ops.formatPlan(plan),
+    `plan_id: ${plan.id}`,
+    "",
+    `Ask the operator, then call mods install plan_id=${plan.id}.`,
+  ].join("\n");
+}
+
+function doDllScan(p: Params, d: Deps): string {
+  const game = d.resolveGame(gameOf(p));
+  return formatDllScan(game, dllScan(game, d.paths));
+}
+
+function doDlssg(p: Params, d: Deps): string {
+  return dlssgReport(d.resolveGame(gameOf(p)), d.paths);
 }
 
 // ---------- undo, list, scan, adopt ----------

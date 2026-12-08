@@ -11,6 +11,9 @@ export interface GameInfo {
   modDirs: string[]; // folders that hold mod files (used by `scan`)
   looseRules: { ext: string[]; to: string }[]; // loose top-level archive files by extension -> target dir
   fomodBase: string; // FOMOD destinations are relative to this dir inside root ("" = root)
+  exeDir: string; // folder of the game executable, relative to root (rendering EXE folder)
+  exeName: string; // game executable file name, e.g. "Cyberpunk2077.exe"
+  dlssg?: { proxy: string; dir: string; overrides: string; extraArgs: string }; // DLSS-G install via dlssg-run (see dlssgHome)
 }
 
 export interface FileEntry {

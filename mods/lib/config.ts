@@ -55,23 +55,25 @@ export function readUserConfig(paths: StatePaths = statePaths()): UserConfig {
   }
 }
 
+/** DLSS-G install home: dlssg-run, dlssg_sm86/, dlssg_sm86.ini, VERSION (default ~/.Game/dlssg-sm86). */
+export function dlssgHome(): string {
+  return process.env.PI_MODS_DLSSG_HOME || join(homedir(), ".Game", "dlssg-sm86");
+}
+
 /** Known games. `root` is filled at runtime by steam.ts (resolveGame). */
 export const GAMES: Record<string, Omit<GameInfo, "root">> = {
   cyberpunk2077: {
     domain: "cyberpunk2077",
     appid: "1091500",
     name: "Cyberpunk 2077",
-    // ASI loader, RED4ext loader, DLSS-G proxy links and settings made by ~/.Game/dlssg-sm86/dlssg-run: not Nexus mods.
+    // ASI loader, RED4ext loader, DLSS-G links and settings made by dlssg-run (dlssgHome): not Nexus mods.
     protected: [
-      "bin/x64/version.dll",
-      "bin/x64/winmm.dll",
-      "bin/x64/global.ini",
+      "bin/x64/version.dll", // Ultimate ASI Loader
+      "bin/x64/winmm.dll", // RED4ext loader
+      "bin/x64/global.ini", // ASI loader config
       "bin/x64/dlssg_sm86.ini",
       "bin/x64/dlssg_sm86",
-      "bin/x64/dbghelp.dll",
-      "bin/x64/dinput8.dll",
-      "bin/x64/dxgi.dll",
-      "bin/x64/d3d12.dll",
+      "bin/x64/plugins/dlssg_sm86.asi",
     ],
     modDirs: [
       "archive/pc/mod",
@@ -89,5 +91,8 @@ export const GAMES: Record<string, Omit<GameInfo, "root">> = {
       { ext: [".yaml", ".yml", ".tweak"], to: "r6/tweaks" },
     ],
     fomodBase: "",
+    exeDir: "bin/x64",
+    exeName: "Cyberpunk2077.exe",
+    dlssg: { proxy: "asi", dir: "bin/x64", overrides: "winmm,version=n,b", extraArgs: "--launcher-skip" },
   },
 };

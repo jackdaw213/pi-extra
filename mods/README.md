@@ -1,6 +1,6 @@
 # pi-mods
 
-Install, update and undo Nexus Mods from a pi session. One tool, `mods`, that stays inactive until you need it.
+Install, update and undo Nexus Mods from a pi session. One tool, `mods`, that stays inactive until you turn it on with `/mods`.
 
 Supported game: Cyberpunk 2077 (`cyberpunk2077`). The game table is `lib/config.ts`.
 
@@ -41,9 +41,13 @@ If Steam does not find the game, set the install root in `<state home>/config.js
 
 ## Using it
 
-The tool turns on (for the rest of the session) when your message mentions Nexus (a word or URL), an `nxm://` link, or asks to
-install, update, remove or uninstall mods. `/mods` turns it on for the session. A resumed session
-keeps it on. Subagents never get it.
+The tool is off by default. Nothing turns it on from the text you type:
+
+- `/mods` turns it on for the session and shows the status (key, nxm handler, games, manifests).
+- `/mods <text>` turns it on and sends `<text>` as your request, e.g. `/mods update all Cyberpunk mods`.
+  While the agent is busy the text is queued as a follow-up.
+
+A resumed session keeps it on. Subagents never get it.
 
 The model drives the flow; you confirm the mutating steps in a dialog:
 
@@ -59,6 +63,19 @@ The model drives the flow; you confirm the mutating steps in a dialog:
 Other actions: `info`, `search`, `list`, `update_check` (newest file per installed mod, rate limit left),
 `scan` (unowned files in the mod folders) and `adopt` (record unowned files as a mod, no backups).
 
+DLL mods and DLSS frame generation:
+
+- `dll_scan` lists the `.dll`, `.asi` and `.ini` files (and links) in the game's EXE folder and its `plugins`
+  folder, with PE version strings, owner, protected flag and a tag. Tags `conflict` and `obsolete` mark DLSS
+  Enabler, OptiScaler, dlssg-to-fsr3 and old dlssg_sm86 copies; `check` marks ReShade and Special K.
+- `dlssg` checks the dlssg-run install (`PI_MODS_DLSSG_HOME`, default `~/.Game/dlssg-sm86`): the source files,
+  the links in the game folder, the ASI loader, the conflicts, the Steam launch option and the last launch
+  logs. It writes nothing; Steam's launch option is set by hand.
+- `remove name=... paths=[...]` plans the removal of unowned, unprotected files (dirs expand). Install asks
+  "Remove N files" and backs them up; `undo id=removed-<slug>` restores them. Remove a conflicting file only
+  after the operator agrees.
+
+
 ## State home
 
 Default `~/.Game/mods`, override with `PI_MODS_HOME`:
@@ -71,7 +88,7 @@ Default `~/.Game/mods`, override with `PI_MODS_HOME`:
 - `nxm-queue` links waiting for the session
 - `config.json` user config
 
-Protected game files (ASI and RED4ext loaders, the DLSS-G proxy and its settings) are never written,
+Protected game files (ASI and RED4ext loaders, the DLSS-G proxy links and its settings) are never written,
 overwritten or removed.
 
 ## Development
@@ -85,5 +102,6 @@ game, Steam or the network (the nxm download test uses a local server on 127.0.0
 
 Layout: `index.ts` (pi entry, imports only), `lib/extension.ts` (registration, activation, `/mods`),
 `lib/actions.ts` (one function per action, no pi imports), `lib/ops.ts` (plan, install, undo, adopt, scan),
-`lib/nexus.ts` (API client, nxm parsing and queue), `lib/steam.ts`, `lib/fomod.ts`, `lib/safety.ts`,
+`lib/nexus.ts` (API client, nxm parsing and queue), `lib/dll.ts` (dll_scan), `lib/dlssg.ts` (dlssg check),
+`lib/pe.ts` (version strings of DLLs), `lib/steam.ts`, `lib/fomod.ts`, `lib/safety.ts`,
 `lib/archive.ts`, `lib/fsutil.ts`, `lib/manifest.ts`, `lib/config.ts`, `lib/types.ts`. See `DESIGN.md`.
