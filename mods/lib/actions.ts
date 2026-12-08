@@ -33,6 +33,7 @@ export interface Params {
   allow_conflicts?: boolean;
   force?: boolean;
   timeout_s?: number;
+  items?: { url?: string; mod_id?: number; file_id?: number }[];
 }
 
 export type NexusLike = Pick<Nexus, "validate" | "mod" | "files" | "downloadLinks" | "search"> & { rate: RateInfo };
@@ -206,6 +207,10 @@ function sidecarFile(paths: StatePaths, game: string, archive: string): string {
   return join(paths.staging(game), `${slug(parse(archive).name)}.json`);
 }
 
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 function rateLine(r: RateInfo): string {
   return `Nexus rate limit: hourly ${r.hourlyRemaining ?? "?"} left (resets ${r.hourlyReset ?? "?"}), daily ${r.dailyRemaining ?? "?"} left`;
 }
@@ -250,22 +255,142 @@ async function doSearch(p: Params, d: Deps): Promise<string> {
 
 // ---------- download ----------
 
-/** Free accounts: the operator clicks "Mod Manager Download" in the browser; the nxm handler queues the link. */
-async function downloadUrl(p: Params, t: Target, fileId: number, d: Deps): Promise<string> {
-  const modId = t.modId as number;
-  let nxm = t.nxm;
-  if (!nxm && !(await d.nexus.validate()).isPremium) {
-    await d.openUrl(filePageUrl(t.game, modId, fileId));
-    d.progress("Waiting for the nxm link: click 'Mod Manager Download' in the browser");
-    const line = await waitForNxm(
-      d.paths.queue,
-      { game: t.game, modId, fileId },
-      { timeoutMs: (p.timeout_s ?? 300) * 1000, signal: d.signal },
-    );
-    const x = parseNxm(line);
-    nxm = { key: x.key, expires: x.expires };
+/** One mod of a download: the file to fetch, or the archive already in place. */
+interface Job {
+  t: Target;
+  fileId?: number; // undefined for archive_path
+  archiveName: string;
+  name: string;
+  nexus?: NexusRef;
+  have: boolean; // archive in archives/<game>/ already: no page, no fetch
+  queued?: { key: string; expires: number }; // free account: the nxm link taken from the queue
+}
+
+/** One item of a download. Its steps fill in the job, then the section text, or the error. */
+interface Slot {
+  label: string;
+  job?: Job;
+  text?: string;
+  error?: unknown;
+}
+
+const NO_KEY = "no Nexus API key: the operator runs /mods key first (or pass archive_path)";
+
+async function doDownload(p: Params, d: Deps): Promise<string> {
+  if (p.items?.length) return doBatch(p, d);
+  const [slot] = await runDownloads(p, [p], d);
+  if (slot.error) throw slot.error;
+  return slot.text as string;
+}
+
+/** One section per item; a failed item shows as "Failed <mod or url>: <error>" and does not stop the others. */
+async function doBatch(p: Params, d: Deps): Promise<string> {
+  if (p.url || p.mod_id !== undefined || p.archive_path) throw new Error("pass items or url/mod_id, not both");
+  if (!d.hasKey) throw new Error(NO_KEY);
+  const list = (p.items ?? []).map((it) => ({ ...p, url: it.url, mod_id: it.mod_id, file_id: it.file_id, items: undefined }));
+  const slots = await runDownloads(p, list, d);
+  return slots.map((s) => (s.error ? `Failed ${s.label}: ${errorText(s.error)}` : s.text)).join("\n\n");
+}
+
+/**
+ * Three steps for all items. Resolve each mod (errors are recorded). Open the Nexus pages that need one, then wait
+ * for their links together. Fetch, extract and stage each mod in turn.
+ */
+async function runDownloads(p: Params, list: Params[], d: Deps): Promise<Slot[]> {
+  const slots: Slot[] = [];
+  for (const item of list) {
+    const slot: Slot = { label: item.url ?? `mod ${item.mod_id ?? "?"}` };
+    try {
+      slot.job = await resolveJob(item, d);
+    } catch (e) {
+      slot.error = e;
+    }
+    slots.push(slot);
   }
-  const links = await d.nexus.downloadLinks(t.game, modId, fileId, nxm);
+  // timeout_s is the wait of each link; the waits run together. Default: 300 s, plus 60 s per extra item.
+  await queueLinks(slots, (p.timeout_s ?? (300 + 60 * (list.length - 1))) * 1000, d);
+  for (const s of slots) {
+    d.signal?.throwIfAborted();
+    if (s.error || !s.job) continue;
+    try {
+      s.text = await stage(s.job, d);
+    } catch (e) {
+      s.error = e;
+    }
+  }
+  return slots;
+}
+
+/** Game, mod and file of one item. The archive is copied in (archive_path) or looked up on Nexus. */
+async function resolveJob(p: Params, d: Deps): Promise<Job> {
+  const t = targetOf(p);
+  const archives = d.paths.archives(t.game);
+  if (p.archive_path) {
+    const archiveName = basename(p.archive_path);
+    const dest = join(archives, archiveName);
+    mkdirSync(archives, { recursive: true });
+    if (resolve(p.archive_path) !== resolve(dest)) copyFileSync(p.archive_path, dest);
+    const nexus = t.modId !== undefined ? { modId: t.modId, fileId: t.fileId, version: p.version } : undefined;
+    return { t, archiveName, name: p.name ?? parse(archiveName).name, nexus, have: true };
+  }
+  if (!d.hasKey) throw new Error(NO_KEY);
+  if (t.modId === undefined) throw new Error("download needs url or mod_id");
+  const mod = await d.nexus.mod(t.game, t.modId);
+  const { files } = await d.nexus.files(t.game, t.modId);
+  const fileId = t.fileId ?? pickMain(files).fileId;
+  const file = files.find((f) => f.fileId === fileId);
+  if (!file) throw new Error(`file_id ${fileId} is not a file of mod ${t.modId}`);
+  const archiveName = safeName(file.fileName || file.name);
+  const have = existsSync(join(archives, archiveName));
+  if (have) d.progress(`reusing ${archiveName}`);
+  const nexus = { modId: t.modId, fileId, version: file.version, fileName: file.fileName };
+  return { t, fileId, archiveName, name: mod.name, nexus, have };
+}
+
+/**
+ * Free accounts: open the Nexus page of each job that needs one, then wait for all the nxm links together.
+ * Premium accounts and nxm:// links need no page.
+ */
+async function queueLinks(slots: Slot[], timeoutMs: number, d: Deps): Promise<void> {
+  const need = slots.filter((s) => s.job && !s.job.have && !s.job.t.nxm);
+  if (need.length === 0 || (await d.nexus.validate()).isPremium) return;
+  const opened: Slot[] = [];
+  for (const s of need) {
+    const { t, fileId } = s.job as Job;
+    try {
+      await d.openUrl(filePageUrl(t.game, t.modId as number, fileId));
+      opened.push(s);
+    } catch (e) {
+      s.error = e;
+    }
+  }
+  if (opened.length === 0) return;
+  const n = opened.length;
+  d.progress(
+    n === 1
+      ? "Waiting for the nxm link: click 'Mod Manager Download' in the browser"
+      : `Waiting for ${n} nxm links: click 'Mod Manager Download' on each Nexus page`,
+  );
+  const waits = opened.map((s) => {
+    const { t, fileId } = s.job as Job;
+    return waitForNxm(d.paths.queue, { game: t.game, modId: t.modId as number, fileId }, { timeoutMs, signal: d.signal });
+  });
+  const got = await Promise.allSettled(waits);
+  got.forEach((r, i) => {
+    const s = opened[i];
+    if (r.status === "rejected") {
+      s.error = r.reason;
+      return;
+    }
+    const x = parseNxm(r.value);
+    (s.job as Job).queued = { key: x.key, expires: x.expires };
+  });
+}
+
+/** The download URL. Free accounts pass the nxm key: from an nxm:// link, or from the queue. */
+async function linkOf(job: Job, d: Deps): Promise<string> {
+  const nxm = job.t.nxm ?? job.queued;
+  const links = await d.nexus.downloadLinks(job.t.game, job.t.modId as number, job.fileId as number, nxm);
   if (links.length === 0) throw new Error("Nexus returned no download link");
   return links[0].url;
 }
@@ -284,58 +409,32 @@ async function fetchTo(url: string, dest: string, d: Deps): Promise<void> {
   });
 }
 
-async function doDownload(p: Params, d: Deps): Promise<string> {
-  const t = targetOf(p);
-  const paths = d.paths;
-  let archiveName: string;
-  let name: string;
-  let nexus: NexusRef | undefined;
-
-  if (p.archive_path) {
-    archiveName = basename(p.archive_path);
-    const dest = join(paths.archives(t.game), archiveName);
-    mkdirSync(paths.archives(t.game), { recursive: true });
-    if (resolve(p.archive_path) !== resolve(dest)) copyFileSync(p.archive_path, dest);
-    name = p.name ?? parse(archiveName).name;
-    nexus = t.modId !== undefined ? { modId: t.modId, fileId: t.fileId, version: p.version } : undefined;
-  } else {
-    if (!d.hasKey) throw new Error("no Nexus API key: the operator runs /mods key first (or pass archive_path)");
-    if (t.modId === undefined) throw new Error("download needs url or mod_id");
-    const mod = await d.nexus.mod(t.game, t.modId);
-    const { files } = await d.nexus.files(t.game, t.modId);
-    const fileId = t.fileId ?? pickMain(files).fileId;
-    const file = files.find((f) => f.fileId === fileId);
-    if (!file) throw new Error(`file_id ${fileId} is not a file of mod ${t.modId}`);
-
-    archiveName = safeName(file.fileName || file.name);
-    const dest = join(paths.archives(t.game), archiveName);
-    mkdirSync(paths.archives(t.game), { recursive: true });
-    if (existsSync(dest)) {
-      d.progress(`reusing ${archiveName}`);
-    } else {
-      const url = await downloadUrl(p, t, fileId, d);
-      await fetchTo(url, dest, d);
-    }
-    name = mod.name;
-    nexus = { modId: t.modId, fileId, version: file.version, fileName: file.fileName };
-  }
-
-  const archivePath = join(paths.archives(t.game), archiveName);
-  const staged = join(paths.staging(t.game), slug(parse(archiveName).name));
-  d.progress(`extracting ${archiveName}`);
-  await extractArchive(archivePath, staged);
-  const side: Sidecar = { game: t.game, archive: archiveName, name, nexus, stagedAt: new Date(d.now()).toISOString() };
-  mkdirSync(paths.staging(t.game), { recursive: true });
-  writeFileSync(sidecarFile(paths, t.game, archiveName), JSON.stringify(side, null, 2) + "\n");
+/** Fetches the archive unless it is in place, extracts it and writes the sidecar. Returns the section text. */
+async function stage(job: Job, d: Deps): Promise<string> {
+  const game = job.t.game;
+  const archive = join(d.paths.archives(game), job.archiveName);
+  if (!job.have) await fetchTo(await linkOf(job, d), archive, d);
+  const staged = join(d.paths.staging(game), slug(parse(job.archiveName).name));
+  d.progress(`extracting ${job.archiveName}`);
+  await extractArchive(archive, staged);
+  const side: Sidecar = {
+    game,
+    archive: job.archiveName,
+    name: job.name,
+    nexus: job.nexus,
+    stagedAt: new Date(d.now()).toISOString(),
+  };
+  mkdirSync(d.paths.staging(game), { recursive: true });
+  writeFileSync(sidecarFile(d.paths, game, job.archiveName), JSON.stringify(side, null, 2) + "\n");
 
   return [
-    `Archive: ${archiveName}`,
+    `Archive: ${job.archiveName}`,
     `Staging: ${staged}`,
     `FOMOD: ${findFomod(staged) ? "yes" : "no"}`,
     "Files:",
     ...treeLines(staged),
     "",
-    `Next: mods plan archive=${archiveName}`,
+    `Next: mods plan archive=${job.archiveName}`,
   ].join("\n");
 }
 
@@ -505,7 +604,13 @@ async function doAdopt(p: Params, d: Deps): Promise<string> {
 
 // ---------- update_check ----------
 
-async function statusOf(game: string, ref: NexusRef, d: Deps): Promise<string> {
+/** What update_check shows for one mod. `latest` is set when the mod has a newer file to download. */
+interface Status {
+  text: string;
+  latest?: NexusFile;
+}
+
+async function statusOf(game: string, ref: NexusRef, d: Deps): Promise<Status> {
   try {
     const { files, updates } = await d.nexus.files(game, ref.modId);
     let latest: NexusFile | undefined;
@@ -515,29 +620,34 @@ async function statusOf(game: string, ref: NexusRef, d: Deps): Promise<string> {
       // Authors do not always link a new upload to the old file: a newer MAIN file counts too.
       const main = mainFiles(files)[0];
       if (main && main.fileId !== cur && (main.uploadedAt ?? "") > (latest?.uploadedAt ?? "")) latest = main;
-      if (latest?.fileId === ref.fileId) return "up to date";
+      if (latest?.fileId === ref.fileId) return { text: "up to date" };
     } else {
       latest = mainFiles(files)[0];
-      if (latest && ref.version !== undefined && latest.version === ref.version) return "up to date";
+      if (latest && ref.version !== undefined && latest.version === ref.version) return { text: "up to date" };
     }
-    if (!latest) return "no MAIN file on Nexus";
+    if (!latest) return { text: "no MAIN file on Nexus" };
     const to = `${latest.version ?? "?"} (file_id ${latest.fileId})`;
-    return ref.version ? `update: ${ref.version} → ${to}` : `unknown installed version → ${to}`;
+    return { text: ref.version ? `update: ${ref.version} → ${to}` : `unknown installed version → ${to}`, latest };
   } catch (e) {
-    return e instanceof Error ? e.message : String(e);
+    return { text: errorText(e) };
   }
 }
 
 async function doUpdateCheck(p: Params, d: Deps): Promise<string> {
   const games = p.game ? [p.game] : gameDirs(d.paths);
   const rows: unknown[][] = [];
+  const next = new Map<string, { mod_id: number; file_id: number }[]>();
   for (const g of games) {
     for (const m of loadManifests(g, d.paths)) {
       const ref = m.nexus;
       if (!ref) continue;
-      rows.push([g, m.name, ref.version ?? "?", await statusOf(g, ref, d)]);
+      const st = await statusOf(g, ref, d);
+      rows.push([g, m.name, ref.version ?? "?", st.text]);
+      if (st.latest) next.set(g, [...(next.get(g) ?? []), { mod_id: ref.modId, file_id: st.latest.fileId }]);
     }
   }
   if (rows.length === 0) return "No installed mod has a Nexus mod id.";
-  return [table(["game", "mod", "installed", "status"], rows), "", rateLine(d.nexus.rate)].join("\n");
+  const lines = [table(["game", "mod", "installed", "status"], rows), "", rateLine(d.nexus.rate)];
+  for (const [g, items] of next) lines.push(`Next: mods download game=${g} items=${JSON.stringify(items)}`);
+  return lines.join("\n");
 }

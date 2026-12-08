@@ -222,6 +222,159 @@ test("download from a Nexus link: nxm link from the queue, archive fetched and s
   assert.equal(existsSync(env.paths.queue), false); // the used link was taken out of the queue
 });
 
+/** Local server: GET /<modId> serves that mod's archive. */
+async function serveArchives(t: TestContext, archives: Record<string, Buffer>): Promise<number> {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/zip" });
+    res.end(archives[req.url ?? ""]);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return (server.address() as AddressInfo).port;
+}
+
+/** One MAIN file per mod; file id = mod id x 10. */
+function mainFile(modId: number) {
+  return { fileId: modId * 10, name: "Main", version: "1.0", category: "MAIN", fileName: `Mod${modId}.zip`, sizeKb: 1, uploadedAt: "2024-01-01T00:00:00Z" };
+}
+
+/** Appends the nxm lines once `pages` Nexus pages are open. Returns how many were open at that moment. */
+async function feedWhenOpen(queue: string, opened: string[], pages: number, lines: string[]): Promise<number> {
+  for (let i = 0; i < 400 && opened.length < pages; i++) await new Promise((r) => setTimeout(r, 5));
+  const seen = opened.length;
+  appendFileSync(queue, lines.map((l) => `${l}\n`).join(""));
+  return seen;
+}
+
+test("batch of two free-account mods: both pages open before a link lands; reverse-order links both match; both staged", async (t) => {
+  const env = setup(t);
+  const port = await serveArchives(t, {
+    "/42": readFileSync(makeZip(env.dir, "Mod42.zip", { "archive/pc/mod/m42.archive": "42" })),
+    "/43": readFileSync(makeZip(env.dir, "Mod43.zip", { "archive/pc/mod/m43.archive": "43" })),
+  });
+  const expires = Math.floor(Date.now() / 1000) + 3600;
+  const opened: string[] = [];
+  const fed = feedWhenOpen(env.paths.queue, opened, 2, [
+    `nxm://cyberpunk2077/mods/43/files/430?key=k43&expires=${expires}`,
+    `nxm://cyberpunk2077/mods/42/files/420?key=k42&expires=${expires}`,
+  ]);
+  const links: { modId: number; fileId?: number; nxm?: { key: string; expires: number } }[] = [];
+  const progress: string[] = [];
+  const nexus = fakeNexus({
+    mod: async (_game, modId) => ({ modId, name: `Mod ${modId}`, version: "1.0" }),
+    files: async (_game, modId) => ({ files: [mainFile(modId)], updates: [] }),
+    downloadLinks: async (_game, modId, fileId, nxm) => {
+      links.push({ modId, fileId, nxm });
+      return [{ name: "archive", url: `http://127.0.0.1:${port}/${modId}` }];
+    },
+  });
+  const text = await runAction(
+    { action: "download", game: "cyberpunk2077", items: [{ mod_id: 42 }, { mod_id: 43 }], timeout_s: 10 },
+    depsFor(env, { nexus, openUrl: async (u) => void opened.push(u), progress: (p) => void progress.push(p) }),
+  );
+
+  assert.equal(await fed, 2, "both pages were open before the first link landed");
+  assert.deepEqual(opened, [
+    "https://www.nexusmods.com/cyberpunk2077/mods/42?tab=files&file_id=420&nmm=1",
+    "https://www.nexusmods.com/cyberpunk2077/mods/43?tab=files&file_id=430&nmm=1",
+  ]);
+  assert.ok(progress.some((p) => p.includes("Waiting for 2 nxm links")));
+  assert.deepEqual(links, [
+    { modId: 42, fileId: 420, nxm: { key: "k42", expires } },
+    { modId: 43, fileId: 430, nxm: { key: "k43", expires } },
+  ]);
+  assert.equal(text.match(/^Archive: /gm)?.length, 2);
+  assert.match(text, /^Archive: Mod42\.zip$/m);
+  assert.match(text, /^Archive: Mod43\.zip$/m);
+  for (const n of ["42", "43"]) {
+    assert.ok(existsSync(join(env.paths.archives("cyberpunk2077"), `Mod${n}.zip`)));
+    assert.ok(existsSync(join(env.paths.staging("cyberpunk2077"), `mod${n}`, `archive/pc/mod/m${n}.archive`)));
+  }
+  assert.equal(existsSync(env.paths.queue), false); // both links were taken out of the queue
+});
+
+test("batch with a premium account: no page opens, each archive comes straight from the API", async (t) => {
+  const env = setup(t);
+  const port = await serveArchives(t, {
+    "/42": readFileSync(makeZip(env.dir, "Mod42.zip", { "archive/pc/mod/m42.archive": "42" })),
+    "/43": readFileSync(makeZip(env.dir, "Mod43.zip", { "archive/pc/mod/m43.archive": "43" })),
+  });
+  const opened: string[] = [];
+  const nxms: unknown[] = [];
+  const nexus = fakeNexus({
+    validate: async () => ({ name: "tester", isPremium: true }),
+    mod: async (_game, modId) => ({ modId, name: `Mod ${modId}`, version: "1.0" }),
+    files: async (_game, modId) => ({ files: [mainFile(modId)], updates: [] }),
+    downloadLinks: async (_game, modId, _fileId, nxm) => {
+      nxms.push(nxm);
+      return [{ name: "archive", url: `http://127.0.0.1:${port}/${modId}` }];
+    },
+  });
+  const text = await runAction(
+    { action: "download", game: "cyberpunk2077", items: [{ mod_id: 42 }, { mod_id: 43 }] },
+    depsFor(env, { nexus, openUrl: async (u) => void opened.push(u) }),
+  );
+  assert.deepEqual(opened, []);
+  assert.deepEqual(nxms, [undefined, undefined]);
+  assert.equal(text.match(/^Archive: /gm)?.length, 2);
+  assert.ok(existsSync(join(env.paths.archives("cyberpunk2077"), "Mod43.zip")));
+});
+
+test("batch: a mod whose files lookup fails is reported as Failed; the other mod still downloads", async (t) => {
+  const env = setup(t);
+  const port = await serveArchives(t, { "/42": readFileSync(makeZip(env.dir, "Mod42.zip", { "archive/pc/mod/m42.archive": "42" })) });
+  const expires = Math.floor(Date.now() / 1000) + 3600;
+  const opened: string[] = [];
+  const fed = feedWhenOpen(env.paths.queue, opened, 1, [`nxm://cyberpunk2077/mods/42/files/420?key=k42&expires=${expires}`]);
+  const nexus = fakeNexus({
+    mod: async (_game, modId) => ({ modId, name: `Mod ${modId}`, version: "1.0" }),
+    files: async (_game, modId) => {
+      if (modId === 43) throw new Error("Nexus API error 500");
+      return { files: [mainFile(modId)], updates: [] };
+    },
+    downloadLinks: async (_game, modId) => [{ name: "archive", url: `http://127.0.0.1:${port}/${modId}` }],
+  });
+  const text = await runAction(
+    { action: "download", game: "cyberpunk2077", items: [{ mod_id: 42 }, { mod_id: 43 }], timeout_s: 10 },
+    depsFor(env, { nexus, openUrl: async (u) => void opened.push(u) }),
+  );
+  assert.equal(await fed, 1);
+  assert.match(text, /^Failed mod 43: Nexus API error 500$/m);
+  assert.match(text, /^Archive: Mod42\.zip$/m);
+  assert.deepEqual(opened, ["https://www.nexusmods.com/cyberpunk2077/mods/42?tab=files&file_id=420&nmm=1"], "the failed mod opens no page");
+  assert.ok(existsSync(join(env.paths.archives("cyberpunk2077"), "Mod42.zip")));
+});
+
+test("batch where every mod fails returns one Failed line each instead of throwing", async (t) => {
+  const env = setup(t);
+  const nexus = fakeNexus({
+    files: async () => {
+      throw new Error("Nexus API error 500");
+    },
+  });
+  const text = await runAction(
+    { action: "download", game: "cyberpunk2077", items: [{ mod_id: 42 }, { url: "https://www.nexusmods.com/cyberpunk2077/mods/43" }] },
+    depsFor(env, { nexus }),
+  );
+  assert.match(text, /^Failed mod 42: Nexus API error 500$/m);
+  assert.match(text, /^Failed https:\/\/www\.nexusmods\.com\/cyberpunk2077\/mods\/43: Nexus API error 500$/m);
+});
+
+test("download: items with url, mod_id or archive_path is an error; items without an API key is an error", async (t) => {
+  const env = setup(t);
+  const items = [{ mod_id: 43 }];
+  await assert.rejects(
+    runAction({ action: "download", game: "cyberpunk2077", url: "https://www.nexusmods.com/cyberpunk2077/mods/42", items }, depsFor(env)),
+    /pass items or url\/mod_id, not both/,
+  );
+  await assert.rejects(runAction({ action: "download", game: "cyberpunk2077", mod_id: 42, items }, depsFor(env)), /pass items or url\/mod_id, not both/);
+  await assert.rejects(
+    runAction({ action: "download", game: "cyberpunk2077", archive_path: "/x.zip", items }, depsFor(env)),
+    /pass items or url\/mod_id, not both/,
+  );
+  await assert.rejects(runAction({ action: "download", game: "cyberpunk2077", items }, depsFor(env, { hasKey: false })), /\/mods key/);
+});
+
 test("download without an API key asks the operator to run /mods key", async (t) => {
   const env = setup(t);
   await assert.rejects(
@@ -285,6 +438,8 @@ test("update_check: update, up to date, unknown installed version, error; rate l
   assert.match(text, /\| cyberpunk2077 \| EPSILON \| 5\.0 \| update: 5\.0 → 5\.1 \(file_id 51\) \|/);
   assert.doesNotMatch(text, /LOCAL/);
   assert.match(text, /hourly 80 left \(resets 2024-06-01T01:00:00Z\), daily 900 left/);
+  // Outdated rows only, in manifest file order (alpha, epsilon, gamma), ready for one batch download.
+  assert.match(text, /^Next: mods download game=cyberpunk2077 items=\[\{"mod_id":1,"file_id":11\},\{"mod_id":5,"file_id":51\},\{"mod_id":3,"file_id":30\}\]$/m);
 });
 
 test("unknown action and missing plan id are errors", async (t) => {

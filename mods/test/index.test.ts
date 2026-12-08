@@ -108,6 +108,8 @@ test("registers one inactive tool named mods with a sequential mode and short pr
   for (const g of tool.promptGuidelines) assert.match(g, /\bmods\b/);
   assert.deepEqual(tool.parameters.properties.action.enum, ACTIONS);
   assert.equal(tool.parameters.properties.mod_id.type, "number");
+  assert.equal(tool.parameters.properties.items.type, "array");
+  assert.ok(tool.promptGuidelines.some((g: string) => g.includes("ONE mods download items=[{mod_id,file_id},...]")));
   assert.deepEqual(pi.getActiveTools(), ["read", "bash"], "registration alone does not activate");
 });
 

@@ -138,6 +138,22 @@ loader overrides, launch args). `dlssgHome()` (`PI_MODS_DLSSG_HOME`, default `~/
   (`r6/scripts/<Mod>`, `bin/x64/plugins/cyber_engine_tweaks/mods/<Mod>`, `red4ext/plugins/<Mod>`, `mods/<Mod>`).
 - `listInstalled(game: string, paths?): { id: string; name: string; version?: string; modId?: number; files: number; adopted: boolean }[]`.
 
+### lib/actions.ts (`runAction(p, d)`: the actions of the tool; testable with a fake Nexus)
+- `download` takes one mod (`url` or `mod_id`, optional `file_id`) or `items: [{url?, mod_id?, file_id?}]`.
+  `items` with `url`, `mod_id` or `archive_path` is an error. `game` applies to items whose URL has no game.
+- Each item runs three steps. A batch runs each step for all items (`runDownloads`):
+  1. Resolve: mod, files, file id (`file_id`, else `pickMain`), archive name. The network is skipped when
+     `archives/<game>/<name>` exists. An error is recorded for that item only.
+  2. Links: free accounts only, for items with no nxm link and no archive. `validate` runs once. `openUrl` runs for
+     every page first. Then all waits run together (`Promise.allSettled`), each with `timeout_s` (default 300 s, plus
+     60 s per extra item). Premium accounts open no page.
+  3. Fetch (`downloadLinks` with the nxm key, then `downloadFile`), extract, write the sidecar. One item after another.
+- Output: one section per item (Archive, Staging, FOMOD, Files, Next), or `Failed <mod or url>: <error>`.
+  When every item fails, the text is still returned. Without an API key, the call throws.
+- Waits in one process share the queue safely. `takeMatch` has no `await`, so the pollers never interleave.
+  A line for another item goes back into the queue.
+- `update_check` ends with one `Next: mods download game=<g> items=[...]` line per game that has outdated mods.
+
 ### lib/nexus.ts
 - Base URLs: v1 `https://api.nexusmods.com/v1`, GraphQL `https://api.nexusmods.com/v2/graphql`. Header `apikey`,
   plus `Application-Name: pi-mods`, `Application-Version: 0.1.0`, `accept: application/json`.
@@ -157,8 +173,8 @@ loader overrides, launch args). `dlssgHome()` (`PI_MODS_DLSSG_HOME`, default `~/
   — `nxm://<game>/mods/<modId>/files/<fileId>?key=..&expires=..&user_id=..`. Game domain lowercased.
 - `parseNexusUrl(url: string): { game: string; modId: number; fileId?: number }` — `https://www.nexusmods.com/<game>/mods/<id>[?tab=files&file_id=<fid>]`.
 - `waitForNxm(queueFile: string, match: { game: string; modId: number; fileId?: number }, opts: { timeoutMs: number; signal?: AbortSignal; pollMs?: number }): Promise<string>`
-  — poll the queue file; return the first line that parses and matches; rewrite the file without that line
-  (atomic tmp + rename). Drop lines whose `expires` is in the past. Timeout → throw.
+  — poll the queue file; return the first line that parses and matches. The queue is renamed away, read, and the
+  other lines appended back, so a link that lands meanwhile is kept. Drop lines whose `expires` is in the past. Timeout → throw.
 - `downloadFile(url: string, dest: string, opts: { signal?: AbortSignal; onProgress?: (bytes: number, total?: number) => void; fetchImpl? }): Promise<{ bytes: number }>`
   — stream to `dest + ".part"`, rename on success, delete `.part` on failure.
 - `fileName(url, fallback)` — last URL path segment, decoded, sanitized (no `/`, no leading dot).

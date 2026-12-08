@@ -31,7 +31,7 @@ const ACTIONS = [
 const GUIDELINES = [
   "Use mods for Nexus mod work (search, info, download, plan, install, undo). Never copy or delete files in a game folder with bash or write.",
   "mods flow: download (shows the archive tree) → plan (omit mappings for FOMOD or game-layout archives, else pass {from,to}) → show the plan to the operator → install (the operator confirms in a dialog).",
-  "To update: mods update_check, then download + plan + install per outdated mod. Mods without a manifest: mods scan, match groups with mods search, confirm each match with the operator, then mods adopt.",
+  "To update: mods update_check, then ONE mods download items=[{mod_id,file_id},...] with ALL outdated mods (its Next line; Nexus pages open together), then plan + install per mod. Mods without a manifest: mods scan, match groups with mods search, confirm each match with the operator, then mods adopt.",
   "DLL mods and DLSS frame generation: mods dll_scan, then mods dlssg. Propose removal of conflicting or obsolete DLL mods (e.g. DLSS Enabler, OptiScaler, dlssg-to-fsr3 next to dlssg_sm86) and remove them with mods remove only after the operator agrees.",
 ];
 
@@ -119,7 +119,17 @@ export function createExtension(deps: { Type: any; StringEnum: any }): (pi: any)
     version: Type.Optional(Type.String({ description: "mod version" })),
     allow_conflicts: Type.Optional(Type.Boolean({ description: "install over files owned by other mods" })),
     force: Type.Optional(Type.Boolean({ description: "undo even when files were modified" })),
-    timeout_s: Type.Optional(Type.Number({ description: "nxm link wait in seconds (default 300)" })),
+    timeout_s: Type.Optional(Type.Number({ description: "nxm link wait in seconds (default 300; a batch adds 60 s per extra item)" })),
+    items: Type.Optional(
+      Type.Array(
+        Type.Object({
+          url: Type.Optional(Type.String({ description: "nexusmods.com mod URL or nxm:// link" })),
+          mod_id: Type.Optional(Type.Number({ description: "Nexus mod id" })),
+          file_id: Type.Optional(Type.Number({ description: "Nexus file id" })),
+        }),
+        { description: "download several mods at once: Nexus pages open together" },
+      ),
+    ),
   });
 
   return function (pi: any): void {

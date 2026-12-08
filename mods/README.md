@@ -60,6 +60,14 @@ The model drives the flow; you confirm the mutating steps in a dialog:
 4. `undo id=...` removes a mod, restores what it overwrote, and reverts to the previous version after
    an update. It asks first, and refuses when files were edited since the install (unless `force`).
 
+Several mods at once: `download items=[{"mod_id":42,"file_id":11},{"mod_id":43}]`. Free accounts: every Nexus
+page opens together, so click "Mod Manager Download" on each. Each mod is then fetched, extracted and staged in
+turn. A mod that fails shows as `Failed <mod>: <error>`; the other mods still download. Do not pass `items`
+together with `url`, `mod_id` or `archive_path`.
+
+Updates: `update_check` lists the outdated mods and ends with a `Next:` line. Run that `download` once for all of
+them, then `plan` and `install` each mod.
+
 Other actions: `info`, `search`, `list`, `update_check` (newest file per installed mod, rate limit left),
 `scan` (unowned files in the mod folders) and `adopt` (record unowned files as a mod, no backups).
 
