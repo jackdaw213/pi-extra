@@ -326,10 +326,10 @@ test("parseNexusUrl rejects other hosts, schemes and bad ids", () => {
 });
 
 test("filePageUrl builds the website URL", () => {
-  assert.equal(filePageUrl("cyberpunk2077", 107), "https://www.nexusmods.com/cyberpunk2077/mods/107?tab=files");
+  assert.equal(filePageUrl("cyberpunk2077", 107), "https://www.nexusmods.com/cyberpunk2077/mods/107?tab=files&nmm=1");
   assert.equal(
     filePageUrl("cyberpunk2077", 107, 12345),
-    "https://www.nexusmods.com/cyberpunk2077/mods/107?tab=files&file_id=12345",
+    "https://www.nexusmods.com/cyberpunk2077/mods/107?tab=files&file_id=12345&nmm=1",
   );
 });
 

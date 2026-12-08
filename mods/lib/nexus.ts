@@ -268,9 +268,10 @@ export function parseNexusUrl(url: string): { game: string; modId: number; fileI
   return out;
 }
 
+/** Files tab URL. nmm=1 makes the Download button hand an nxm:// link to the mod manager, not a manual download. */
 export function filePageUrl(game: string, modId: number, fileId?: number): string {
   const base = `https://www.nexusmods.com/${game}/mods/${modId}?tab=files`;
-  return fileId === undefined ? base : `${base}&file_id=${fileId}`;
+  return fileId === undefined ? `${base}&nmm=1` : `${base}&file_id=${fileId}&nmm=1`;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

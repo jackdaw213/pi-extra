@@ -213,7 +213,7 @@ test("download from a Nexus link: nxm link from the queue, archive fetched and s
 
   assert.match(text, /Archive: TestMod-1\.0\.zip/);
   assert.match(text, /Next: mods plan archive=TestMod-1\.0\.zip/);
-  assert.deepEqual(opened, ["https://www.nexusmods.com/cyberpunk2077/mods/42?tab=files&file_id=7"]);
+  assert.deepEqual(opened, ["https://www.nexusmods.com/cyberpunk2077/mods/42?tab=files&file_id=7&nmm=1"]);
   assert.ok(progress.some((p) => p.includes("Waiting for the nxm link")));
   assert.deepEqual(links, [{ modId: 42, fileId: 7, nxm: { key: "abc", expires } }]);
   assert.ok(existsSync(join(env.paths.archives("cyberpunk2077"), "TestMod-1.0.zip")));
