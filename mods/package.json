@@ -1,0 +1,9 @@
+{
+  "name": "pi-mods",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Install, update and undo Nexus mods from a pi session. One tool (mods), inactive until /mods, a Nexus link, or a mod install/update request.",
+  "scripts": { "test": "node --experimental-strip-types --test test/*.test.ts" },
+  "pi": { "extensions": ["./index.ts"] }
+}
