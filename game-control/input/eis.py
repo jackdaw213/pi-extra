@@ -7,12 +7,17 @@ sender context alive and serves JSON-lines commands on a Unix socket. It holds
 no portal token, so parallel processes do not compete for one.
 
 Usage:
-  eis.py serve  [--socket PATH] [--idle-exit SECONDS]
+  eis.py serve  [--socket PATH] [--idle-exit SECONDS] [--ydotoold-socket PATH | --no-ydotoold]
   eis.py client '<json>'        [--socket PATH]   (use - to read JSON from stdin)
+  eis.py ensure [--socket PATH] [--ydotoold-socket PATH]
 
   The client starts the daemon detached (setsid) when the socket is absent.
   The daemon exits after 10 minutes without a client. Every command gets one
   reply line: {"ok": true, ...} or {"ok": false, "error": "..."}.
+
+  The daemon also serves a ydotool-compatible datagram socket (ydotoold's wire
+  format, see bin/ydotool). It is on by default at /tmp/game-control/.ydotool_socket.
+  "ensure" starts the daemon unless that socket already answers.
 
 Credit and license
 ------------------
@@ -57,6 +62,7 @@ import select
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -96,6 +102,22 @@ KEY_MAX = 0x2FF
 DAEMON_START_TIMEOUT_S = 15.0
 CLIENT_TIMEOUT_S = 60.0
 SELECT_TICK_S = 1.0
+DGRAM_HOLD_TIMEOUT_S = 5.0  # keys a ydotool client pressed are released after this much silence
+
+# ydotool's wire format: one struct input_event per datagram, native layout
+# (24 bytes on 64-bit Linux: timeval, type, code, value). Other sizes are ignored,
+# as ydotoold ignores them.
+YDOTOOL_EVENT = struct.Struct("@llHHi")
+EV_SYN = 0
+EV_KEY = 1
+EV_REL = 2
+SYN_REPORT = 0
+REL_X = 0
+REL_Y = 1
+REL_HWHEEL = 0x06
+REL_WHEEL = 0x08
+INT32_MIN = -(2**31)  # ydotool's absolute move starts with this relative value
+DEFAULT_YDOTOOLD_SOCKET = os.path.join(STATE_DIR, ".ydotool_socket")
 
 
 class CommandError(ValueError):
@@ -185,6 +207,7 @@ _EVDEV_KEYS: dict[str, int] = {
 }
 
 _BUTTONS: dict[str, int] = {"left": 0x110, "right": 0x111, "middle": 0x112}  # BTN_LEFT..
+_BUTTON_NAMES: dict[int, str] = {code: name for name, code in _BUTTONS.items()}
 
 # Friendly names that the evdev table does not spell out.
 _ALIASES: dict[str, int] = {
@@ -432,8 +455,11 @@ class Controller:
 
     def __init__(self, backend: Backend, log: Callable[[str], None] | None = None) -> None:
         self._b = backend
-        self._keys: dict[int, None] = {}  # press order
-        self._buttons: dict[str, None] = {}
+        self._keys: dict[int, str] = {}  # press order; value: "json" or "ydotool"
+        self._buttons: dict[str, str] = {}
+        self._frame: dict[int, int] = {}  # relative axes of the ydotool frame being built
+        self._abs_pending = False  # a ydotool absolute move's reset frame came first
+        self._dgram_at: float | None = None  # last ydotool datagram (monotonic)
         self._log = log or (lambda _message: None)
         self.fatal = False
         self.stop_requested = False
@@ -491,12 +517,20 @@ class Controller:
         if self._b.disconnected and not self.fatal:
             self._lost("KWin closed the EIS connection")
 
-    def release_held(self, reason: str) -> None:
-        """Release everything held. Used on client disconnect and at shutdown. Never raises."""
+    def note(self, message: str) -> None:
+        """Write a line to the daemon log."""
+        self._log(message)
+
+    def release_held(self, reason: str, source: str | None = None) -> None:
+        """Release what is held: all of it, or only what one source pressed. Never raises.
+
+        A JSON client's disconnect passes source="json", so it never releases a key
+        that a ydotool client holds.
+        """
         if not self._keys and not self._buttons:
             return
         try:
-            result = self.release_all()
+            result = self.release_all(source)
         except EISLost as exc:
             self._lost(str(exc))
             return
@@ -518,11 +552,13 @@ class Controller:
     def held(self) -> dict[str, list[str]]:
         return {"keys": [key_name(code) for code in self._keys], "buttons": list(self._buttons)}
 
-    def release_all(self) -> dict[str, Any]:
-        """Release every held key (reverse press order), then every held button."""
+    def release_all(self, source: str | None = None) -> dict[str, Any]:
+        """Release held keys (reverse press order), then held buttons. source limits it to one owner."""
         released: list[str] = []
         failed: list[str] = []
         for code in reversed(list(self._keys)):
+            if source is not None and self._keys[code] != source:
+                continue
             try:
                 self._release_key(code)
             except EISLost:
@@ -532,6 +568,8 @@ class Controller:
             else:
                 released.append(key_name(code))
         for name in reversed(list(self._buttons)):
+            if source is not None and self._buttons[name] != source:
+                continue
             try:
                 self._release_button(name)
             except EISLost:
@@ -552,9 +590,9 @@ class Controller:
 
     # -- held-state primitives ---------------------------------------------
 
-    def _press_key(self, code: int) -> None:
+    def _press_key(self, code: int, source: str = "json") -> None:
         self._b.key(code, True)
-        self._keys[code] = None
+        self._keys[code] = source
 
     def _release_key(self, code: int) -> None:
         if code not in self._keys:
@@ -601,11 +639,98 @@ class Controller:
 
     def _hold_button(self, name: str, hold_s: float) -> None:
         self._b.button(_BUTTONS[name], True)
-        self._buttons[name] = None
+        self._buttons[name] = "json"
         try:
             self._b.wait(hold_s)
         finally:
             self._release_button(name)
+
+    # -- ydotool datagrams --------------------------------------------------
+
+    def ydotool_event(self, etype: int, code: int, value: int) -> None:
+        """Apply one struct input_event from a ydotool client. Never raises except Shutdown.
+
+        Keys and buttons press and release as the datagrams say. Relative motion
+        and wheel steps are collected until the SYN_REPORT that ends their frame,
+        as the kernel's uinput does. A failed event is logged and the next one still runs.
+        """
+        self._dgram_at = time.monotonic()
+        try:
+            if etype == EV_SYN:
+                if code == SYN_REPORT:
+                    self._flush_frame()
+            elif etype == EV_REL:
+                if code in (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL):
+                    self._frame[code] = value
+            elif etype == EV_KEY:
+                self._flush_frame()
+                self._abs_pending = False
+                self._ydotool_key(code, value)
+        except EISLost as exc:
+            self._lost(str(exc))
+        except InputError as exc:
+            self._log(f"ydotool event refused: {exc}")
+        except Exception as exc:  # keep serving; the traceback goes to the log
+            self._log(f"internal error in ydotool event: {type(exc).__name__}: {exc}")
+
+    def _ydotool_key(self, code: int, value: int) -> None:
+        """Press (value 1) or release (value 0) a key or button. Autorepeat (2) is ignored."""
+        if code in _BUTTON_NAMES:
+            name = _BUTTON_NAMES[code]
+            if value == 1 and name not in self._buttons:
+                self._b.button(_BUTTONS[name], True)
+                self._buttons[name] = "ydotool"
+            elif value == 0 and self._buttons.get(name) == "ydotool":
+                self._release_button(name)
+            return
+        if not 1 <= code <= KEY_MAX:
+            return
+        if value == 1 and code not in self._keys:
+            self._press_key(code, "ydotool")
+        elif value == 0 and self._keys.get(code) == "ydotool":
+            self._release_key(code)
+
+    def _flush_frame(self) -> None:
+        """Send the relative motion or wheel steps collected since the last SYN_REPORT."""
+        frame, self._frame = self._frame, {}
+        if not frame:
+            return
+        dx, dy = frame.get(REL_X), frame.get(REL_Y)
+        if dx == INT32_MIN or dy == INT32_MIN:
+            # ydotool's absolute move: the pointer goes to the corner first, and the
+            # next position frame is where it ends up.
+            self._abs_pending = True
+            return
+        if dx is not None or dy is not None:
+            x, y = dx or 0, dy or 0
+            if self._abs_pending:
+                self._abs_pending = False
+                if abs(x) <= MAX_ABS_COORD and abs(y) <= MAX_ABS_COORD:
+                    self._move_abs(float(x), float(y))
+            elif (x or y) and abs(x) <= MAX_MOVE_PX and abs(y) <= MAX_MOVE_PX:
+                self._b.move_rel(x, y)
+        wheel_x, wheel_y = frame.get(REL_HWHEEL, 0), -frame.get(REL_WHEEL, 0)  # ydotool: up is positive
+        if wheel_x or wheel_y:
+            clicks_x = max(-MAX_SCROLL_CLICKS, min(MAX_SCROLL_CLICKS, wheel_x))
+            clicks_y = max(-MAX_SCROLL_CLICKS, min(MAX_SCROLL_CLICKS, wheel_y))
+            self._b.scroll(float(clicks_x), float(clicks_y), True)
+
+    def release_stale_ydotool(self, now: float | None = None) -> None:
+        """Release what a ydotool client pressed once it has been silent for a while.
+
+        A client that dies between a press and its release would leave a key down.
+        Never raises.
+        """
+        if self._dgram_at is None:
+            return
+        now = time.monotonic() if now is None else now
+        if now - self._dgram_at < DGRAM_HOLD_TIMEOUT_S:
+            return
+        self._dgram_at = None
+        self._frame = {}
+        self._abs_pending = False
+        if any(owner == "ydotool" for owner in (*self._keys.values(), *self._buttons.values())):
+            self.release_held("ydotool client silent", source="ydotool")
 
     # -- operations ---------------------------------------------------------
 
@@ -676,12 +801,15 @@ class Controller:
     def _op_move_abs(self, msg: dict[str, Any]) -> dict[str, Any]:
         x = _num_field(msg, "x", MAX_ABS_COORD)
         y = _num_field(msg, "y", MAX_ABS_COORD)
+        self._move_abs(x, y)
+        return {"x": x, "y": y}
+
+    def _move_abs(self, x: float, y: float) -> None:
         if not self._buttons:
             # KWin ignores an absolute move to the current position, so a client
             # keeps a stale pointer position. Step off first (kwin-mcp, see credit).
             self._b.move_abs(x - ABS_APPROACH_PX if x > 0 else x + ABS_APPROACH_PX, y)
         self._b.move_abs(x, y)
-        return {"x": x, "y": y}
 
     def _op_button(self, msg: dict[str, Any]) -> dict[str, Any]:
         name = _button_name(msg)
@@ -694,7 +822,7 @@ class Controller:
             raise CommandError(f"{name} button already held; release it first")
         if action == "press":
             self._b.button(_BUTTONS[name], True)
-            self._buttons[name] = None
+            self._buttons[name] = "json"
             return {"button": name, "held": True}
         self._hold_button(name, CLICK_S)
         return {"button": name}
@@ -1167,8 +1295,51 @@ def _encode(reply: dict[str, Any]) -> bytes:
     return (json.dumps(reply, separators=(",", ":"), ensure_ascii=True) + "\n").encode()
 
 
+def parse_input_event(data: bytes) -> tuple[int, int, int] | None:
+    """Return (type, code, value) of one ydotool datagram, or None for any other size."""
+    if len(data) != YDOTOOL_EVENT.size:
+        return None
+    _sec, _usec, etype, code, value = YDOTOOL_EVENT.unpack(data)
+    return etype, code, value
+
+
+class YdotoolReceiver:
+    """Reads ydotool datagrams from a non-blocking SOCK_DGRAM socket and applies them."""
+
+    MAX_PER_CALL = 4096  # bounded, so one busy sender cannot starve JSON clients
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+        sock.setblocking(False)
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def drain(self, controller: Controller) -> int:
+        """Apply every queued datagram. Returns how many were read."""
+        count = 0
+        while count < self.MAX_PER_CALL:
+            try:
+                data = self._sock.recv(256)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                controller.note(f"ydotool socket read failed: {exc}")
+                break
+            count += 1
+            event = parse_input_event(data)
+            if event is not None:
+                controller.ydotool_event(*event)
+        return count
+
+
 class Server:
-    """Serves one client connection at a time. Serial, so commands never interleave."""
+    """Serves one JSON client at a time, and the ydotool socket and KWin events alongside.
+
+    Serial, so JSON commands never interleave. The select loop keeps the ydotool
+    socket, the KWin event queue and the stale-key watchdog running while a JSON
+    client is connected.
+    """
 
     def __init__(
         self,
@@ -1178,28 +1349,50 @@ class Server:
         idle_exit_s: float = IDLE_EXIT_S,
         client_idle_s: float = CLIENT_IDLE_S,
         log: Callable[[str], None] | None = None,
+        ydotool: YdotoolReceiver | None = None,
     ) -> None:
         self.controller = controller
         self._listener = listener
         self._idle_exit_s = idle_exit_s
         self._client_idle_s = client_idle_s
         self._log = log or (lambda _message: None)
+        self._ydotool = ydotool
         self._stop = False
+        self._activity = time.monotonic()
+
+    def _extra_fds(self) -> list[int]:
+        fds: list[int] = []
+        backend_fd = self.controller.fileno()
+        if backend_fd is not None:
+            fds.append(backend_fd)
+        if self._ydotool is not None:
+            fds.append(self._ydotool.fileno())
+        return fds
+
+    def _service(self, ready: set[int]) -> None:
+        """Handle the ready KWin and ydotool descriptors, then the stale-key watchdog."""
+        backend_fd = self.controller.fileno()
+        if backend_fd is not None and backend_fd in ready:
+            self.controller.pump()
+        if self._ydotool is not None and self._ydotool.fileno() in ready:
+            if self._ydotool.drain(self.controller):
+                self._activity = time.monotonic()
+        self.controller.release_stale_ydotool()
 
     def run(self) -> None:
-        backend_fd = self.controller.fileno()
-        last_activity = time.monotonic()
         while not self._stop and not self.controller.fatal:
-            watch = [self._listener] + ([backend_fd] if backend_fd is not None else [])
+            watch: list[Any] = [self._listener, *self._extra_fds()]
             ready, _, _ = select.select(watch, [], [], SELECT_TICK_S)
-            if backend_fd is not None and backend_fd in ready:
-                self.controller.pump()
-            if self._listener in ready:
+            ready_fds = {item if isinstance(item, int) else item.fileno() for item in ready}
+            self._service(ready_fds)
+            if self._listener.fileno() in ready_fds:
                 conn, _ = self._listener.accept()
                 self.serve_connection(conn)
-                last_activity = time.monotonic()
+                self._activity = time.monotonic()
                 continue
-            if self._idle_exit_s > 0 and time.monotonic() - last_activity >= self._idle_exit_s:
+            if self._idle_exit_s > 0 and time.monotonic() - self._activity >= self._idle_exit_s:
+                if self._ydotool is not None:
+                    self._ydotool.drain(self.controller)  # datagrams already queued still count
                 self._log("idle: no client for the idle limit, exiting")
                 return
         if self.controller.fatal:
@@ -1208,9 +1401,10 @@ class Server:
             self._log("stopping: shutdown requested by a client")
 
     def serve_connection(self, conn: socket.socket) -> None:
-        """Run commands from one client until it closes. Releases what it holds on exit."""
+        """Run commands from one client until it closes. Releases what that client holds on exit."""
         conn.settimeout(self._client_idle_s)
         buf = bytearray()
+        last = time.monotonic()
         try:
             while not self._stop:
                 newline = buf.find(b"\n")
@@ -1218,10 +1412,19 @@ class Server:
                     if len(buf) > MAX_LINE_BYTES:
                         conn.sendall(_encode({"ok": False, "error": "command is longer than 64 KiB"}))
                         return
+                    ready, _, _ = select.select([conn, *self._extra_fds()], [], [], SELECT_TICK_S)
+                    ready_fds = {item if isinstance(item, int) else item.fileno() for item in ready}
+                    self._service(ready_fds)
+                    if conn.fileno() not in ready_fds:
+                        if time.monotonic() - last >= self._client_idle_s:
+                            self._log("client idle: dropped")
+                            return
+                        continue
                     data = conn.recv(65536)
                     if not data:
                         return
                     buf += data
+                    last = time.monotonic()
                     continue
                 line = bytes(buf[:newline])
                 del buf[: newline + 1]
@@ -1229,12 +1432,13 @@ class Server:
                     continue
                 reply = self.controller.handle_line(line)
                 conn.sendall(_encode(reply))
+                last = time.monotonic()
                 if self.controller.stop_requested or self.controller.fatal:
                     self._stop = True
         except OSError as exc:
             self._log(f"client ended: {exc}")
         finally:
-            self.controller.release_held("client disconnected")
+            self.controller.release_held("client disconnected", source="json")
             with contextlib.suppress(OSError):
                 conn.close()
 
@@ -1288,15 +1492,61 @@ def bind_listener(path: str) -> socket.socket:
     return sock
 
 
+def bind_ydotoold(path: str) -> socket.socket:
+    """Bind the ydotool datagram socket with mode 0600. Call only while holding the lock.
+
+    A socket file that still answers belongs to another daemon, so it is refused.
+    One that does not answer is stale and is replaced, as ydotoold does.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISSOCK(st.st_mode):
+            raise InputError(f"{path} exists and is not a socket")
+        if _ydotool_answers(path):
+            raise InputError(f"another ydotool socket is live at {path}")
+        os.unlink(path)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    old_umask = os.umask(0o177)
+    try:
+        sock.bind(path)
+    except BaseException:
+        sock.close()
+        raise
+    finally:
+        os.umask(old_umask)
+    os.chmod(path, 0o600)
+    return sock
+
+
+def _ydotool_answers(path: str) -> bool:
+    """True when a datagram socket is bound at path. connect() on SOCK_DGRAM sends nothing."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.connect(path)
+    except OSError:
+        return False
+    finally:
+        sock.close()
+    return True
+
+
 def _log(message: str) -> None:
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} eis: {message}", file=sys.stderr, flush=True)
 
 
-def run_daemon(socket_path: str, idle_exit_s: float) -> int:
-    """Run the daemon in the foreground. Returns the exit status."""
+def run_daemon(socket_path: str, idle_exit_s: float, ydotoold_path: str | None = None) -> int:
+    """Run the daemon in the foreground. Returns the exit status.
+
+    ydotoold_path, when given, is a second socket for ydotool-compatible clients.
+    """
     socket_path = os.path.abspath(socket_path)
     state_dir = os.path.dirname(socket_path)
     ensure_private_dir(state_dir)
+    if ydotoold_path is not None:
+        ydotoold_path = os.path.abspath(ydotoold_path)
     try:
         lock_fd = acquire_lock(os.path.join(state_dir, LOCK_NAME))
     except InputError as exc:
@@ -1305,10 +1555,14 @@ def run_daemon(socket_path: str, idle_exit_s: float) -> int:
     backend: LibeiBackend | None = None
     controller: Controller | None = None
     listener: socket.socket | None = None
+    ydotoold_sock: socket.socket | None = None
     status = 0
     try:
         backend = LibeiBackend()
         listener = bind_listener(socket_path)
+        if ydotoold_path is not None:
+            ensure_private_dir(os.path.dirname(ydotoold_path))
+            ydotoold_sock = bind_ydotoold(ydotoold_path)
         controller = Controller(backend, log=_log)
 
         def on_signal(signum: int, _frame: object) -> None:
@@ -1317,8 +1571,10 @@ def run_daemon(socket_path: str, idle_exit_s: float) -> int:
         signal.signal(signal.SIGTERM, on_signal)
         signal.signal(signal.SIGINT, on_signal)
         names = [f"{d['name']} [{', '.join(d['capabilities'])}]" for d in backend.devices()]
-        _log(f"ready on {socket_path}; devices: {'; '.join(names) or 'none'}")
-        server = Server(controller, listener, idle_exit_s=idle_exit_s, log=_log)
+        served = f"{socket_path}" + (f" and ydotool socket {ydotoold_path}" if ydotoold_path else "")
+        _log(f"ready on {served}; devices: {'; '.join(names) or 'none'}")
+        receiver = YdotoolReceiver(ydotoold_sock) if ydotoold_sock is not None else None
+        server = Server(controller, listener, idle_exit_s=idle_exit_s, log=_log, ydotool=receiver)
         server.run()
         if controller.fatal:
             status = 1
@@ -1339,6 +1595,10 @@ def run_daemon(socket_path: str, idle_exit_s: float) -> int:
             listener.close()
             with contextlib.suppress(OSError):
                 os.unlink(socket_path)
+        if ydotoold_sock is not None:
+            ydotoold_sock.close()
+            with contextlib.suppress(OSError):
+                os.unlink(ydotoold_path)
         os.close(lock_fd)
     return status
 
@@ -1358,14 +1618,16 @@ def _connect(path: str) -> socket.socket:
     return sock
 
 
-def start_daemon(socket_path: str) -> subprocess.Popen[bytes]:
+def start_daemon(socket_path: str, ydotoold_path: str | None = DEFAULT_YDOTOOLD_SOCKET) -> subprocess.Popen[bytes]:
     """Start the daemon detached (own session). Its output goes to the log file."""
     state_dir = os.path.dirname(os.path.abspath(socket_path))
     ensure_private_dir(state_dir)
     log_fd = os.open(os.path.join(state_dir, LOG_NAME), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    args = [sys.executable, os.path.abspath(__file__), "serve", "--socket", socket_path]
+    args += ["--ydotoold-socket", ydotoold_path] if ydotoold_path else ["--no-ydotoold"]
     try:
         return subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "serve", "--socket", socket_path],
+            args,
             stdin=subprocess.DEVNULL,
             stdout=log_fd,
             stderr=log_fd,
@@ -1407,6 +1669,27 @@ def connect_or_start(socket_path: str, *, start: bool = True) -> socket.socket:
         time.sleep(0.05)
 
 
+def ensure_daemon(socket_path: str, ydotoold_path: str) -> None:
+    """Start the daemon unless its ydotool socket already answers. Raises InputError.
+
+    The ydotool socket is bound after the EIS connection is up, so an answer
+    means input works. A daemon that predates the ydotool socket holds the lock
+    and exits after its idle limit; until then this raises.
+    """
+    if _ydotool_answers(ydotoold_path):
+        return
+    proc = start_daemon(socket_path, ydotoold_path)
+    deadline = time.monotonic() + DAEMON_START_TIMEOUT_S
+    while True:
+        if _ydotool_answers(ydotoold_path):
+            return
+        if proc.poll() is not None:
+            raise InputError(f"daemon exited with status {proc.returncode}: {_log_tail(socket_path)}")
+        if time.monotonic() > deadline:
+            raise InputError(f"daemon did not open {ydotoold_path} in {DAEMON_START_TIMEOUT_S:g} s: {_log_tail(socket_path)}")
+        time.sleep(0.05)
+
+
 def request(socket_path: str, command: dict[str, Any], *, timeout: float = CLIENT_TIMEOUT_S) -> dict[str, Any]:
     """Send one command and return its reply."""
     payload = json.dumps(command, separators=(",", ":")).encode() + b"\n"
@@ -1439,13 +1722,28 @@ def main(argv: list[str] | None = None) -> int:
     serve = sub.add_parser("serve", help="run the daemon in the foreground")
     serve.add_argument("--socket", default=None)
     serve.add_argument("--idle-exit", type=float, default=IDLE_EXIT_S, help="seconds; 0 = never")
+    serve.add_argument("--ydotoold-socket", default=DEFAULT_YDOTOOLD_SOCKET, help="ydotool-compatible datagram socket")
+    serve.add_argument("--no-ydotoold", action="store_true", help="do not serve the ydotool socket")
     client = sub.add_parser("client", help="send one JSON command and print the reply")
     client.add_argument("json", help="the command, or - to read it from stdin")
     client.add_argument("--socket", default=None)
+    ensure = sub.add_parser("ensure", help="start the daemon unless its ydotool socket answers")
+    ensure.add_argument("--socket", default=None)
+    ensure.add_argument("--ydotoold-socket", default=DEFAULT_YDOTOOLD_SOCKET)
     args = parser.parse_args(argv)
 
     if args.cmd == "serve":
-        return run_daemon(_socket_path(args.socket), args.idle_exit)
+        ydotoold = None if args.no_ydotoold else args.ydotoold_socket
+        return run_daemon(_socket_path(args.socket), args.idle_exit, ydotoold)
+
+    if args.cmd == "ensure":
+        try:
+            ensure_daemon(_socket_path(args.socket), os.path.abspath(args.ydotoold_socket))
+        except InputError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 1
+        print(json.dumps({"ok": True, "ydotool_socket": os.path.abspath(args.ydotoold_socket)}))
+        return 0
 
     text = sys.stdin.read() if args.json == "-" else args.json
     try:

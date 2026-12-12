@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""ydotool for game-control: a client of the KWin EIS daemon in input/eis.py.
+
+computer-use-linux runs `ydotool` for keyboard and pointer input when told to
+(COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1). This file keeps ydotool 1.0's
+command line and its wire format (one struct input_event per datagram, each
+key or axis event followed by an EV_SYN frame), so the daemon can serve it on
+the same socket path. Nothing here needs a package: Python 3 standard library.
+
+Commands (the subset computer-use-linux uses, with the same options):
+  key        [-d MS] CODE:STATE...           STATE 1 presses, 0 releases; CODE is an evdev number
+  type       [-d MS] [-H MS] [-D MS] [-e 0|1] [-f FILE|-] [--] [TEXT...]
+  mousemove  [-a] [-w] [-x X] [-y Y] [--] X Y   -a: absolute (corner first), -w: wheel steps
+  click      [-r N] [-D MS] [-P] [--] HEX...  0x40 down, 0x80 up, 0xC0 click, 0x00 wait
+  debug, bakers                             print what upstream prints; send nothing
+  help, -h, --help
+
+Socket: $YDOTOOL_SOCKET, else $XDG_RUNTIME_DIR/.ydotool_socket, else
+/tmp/.ydotool_socket (the ydotool defaults). When nothing listens on the
+daemon's own socket (/tmp/game-control/.ydotool_socket), the shim starts the
+daemon (eis.py ensure) and sends again, if it has not sent anything yet.
+
+Differences from upstream ydotool, by design:
+  - key checks every token before it sends one. Upstream sends a partial sequence.
+  - a non-numeric option value is a usage error (exit 1). Upstream reads it as 0.
+  - the stdin command of upstream ydotool is not implemented; use type -f -.
+"""
+
+from __future__ import annotations
+
+import errno
+import getopt
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+# struct input_event on 64-bit Linux, native layout (the daemon checks the same size)
+EVENT = struct.Struct("@llHHi")
+EV_SYN = 0
+EV_KEY = 1
+EV_REL = 2
+SYN_REPORT = 0
+REL_X = 0
+REL_Y = 1
+REL_HWHEEL = 0x06
+REL_WHEEL = 0x08
+KEY_LEFTSHIFT = 42
+BTN_LEFT = 0x110
+INT32_MIN = -(2**31)
+INT32_MAX = 2**31 - 1
+KEY_MAX = 0x2FF
+
+# The daemon's own socket. Only this path may start the daemon on demand.
+DAEMON_SOCKET = "/tmp/game-control/.ydotool_socket"
+SEND_TIMEOUT_S = 5.0
+ENSURE_TIMEOUT_S = 25.0
+
+# US layout, as ydotool 1.0's Client/tool_type.c ascii2keycode_map: index = byte,
+# value = (evdev code, shift needed), None = not typeable (skipped, as ydotool does).
+_ASCII: tuple[tuple[int, bool] | None, ...] = (
+    None, None, None, None, None, None, None, None,  # 0x00
+    None, (15, False), (28, False), None, None, None, None, None,  # 0x08
+    None, None, None, None, None, None, None, None,  # 0x10
+    None, None, None, None, None, None, None, None,  # 0x18
+    (57, False), (2, True), (40, True), (4, True), (5, True), (6, True), (8, True), (40, False),  # 0x20
+    (10, True), (11, True), (9, True), (13, True), (51, False), (12, False), (52, False), (53, False),  # 0x28
+    (11, False), (2, False), (3, False), (4, False), (5, False), (6, False), (7, False), (8, False),  # 0x30
+    (9, False), (10, False), (39, True), (39, False), (51, True), (13, False), (52, True), (53, True),  # 0x38
+    (3, True), (30, True), (48, True), (46, True), (32, True), (18, True), (33, True), (34, True),  # 0x40
+    (35, True), (23, True), (36, True), (37, True), (38, True), (50, True), (49, True), (24, True),  # 0x48
+    (25, True), (16, True), (19, True), (31, True), (20, True), (22, True), (47, True), (17, True),  # 0x50
+    (45, True), (21, True), (44, True), (26, False), (43, False), (27, False), (7, True), (12, True),  # 0x58
+    (41, False), (30, False), (48, False), (46, False), (32, False), (18, False), (33, False), (34, False),  # 0x60
+    (35, False), (23, False), (36, False), (37, False), (38, False), (50, False), (49, False), (24, False),  # 0x68
+    (25, False), (16, False), (19, False), (31, False), (20, False), (22, False), (47, False), (17, False),  # 0x70
+    (45, False), (21, False), (44, False), (26, True), (43, True), (27, True), (41, True), None,  # 0x78
+)
+
+TOP_HELP = """Usage: ydotool <cmd> <args>
+Available commands:
+  click
+  mousemove
+  type
+  key
+  debug
+  bakers
+Use environment variable YDOTOOL_SOCKET to specify daemon socket.
+"""
+
+BAKERS = """These are our honorable bakers:
+
+Dustin Van Tate Testa
+Elliot Wolk
+tofik
+"""
+
+KEY_HELP = """Usage: key [OPTION]... [KEYCODES]...
+Emit key events.
+
+Options:
+  -d, --key-delay=N          Delay N milliseconds between key events
+  -h, --help                 Display this help and exit
+
+Syntax: <keycode>:<pressed>
+e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
+"""
+
+TYPE_HELP = """Usage: type [OPTION]... [STRINGS]...
+Type strings.
+
+Options:
+  -d, --key-delay=N          Delay N milliseconds between keys (default: 20)
+  -H, --key-hold=N           Hold each key for N milliseconds (default: 20)
+  -D, --next-delay=N         Delay N milliseconds between command line strings (default: 0)
+  -f, --file=PATH            Type the contents of PATH, or of stdin for -
+  -e, --escape=BOOL          Escape enable (1) or disable (0)
+  -h, --help                 Display this help and exit
+"""
+
+MOUSEMOVE_HELP = """Usage: mousemove [OPTION]... [-x <xpos> -y <ypos>] [-- <xpos> <ypos>]
+Move mouse pointer or wheel.
+
+Options:
+  -w, --wheel                Move mouse wheel relatively
+  -a, --absolute             Use absolute position, not applicable to wheel
+  -x, --xpos                 X position
+  -y, --ypos                 Y position
+  -h, --help                 Display this help and exit
+"""
+
+CLICK_HELP = """Usage: click [OPTION]... [BUTTONS]...
+Click mouse buttons.
+
+Options:
+  -r, --repeat=N             Repeat entire sequence N times
+  -D, --next-delay=N         Delay N milliseconds between input events (default: 25)
+  -P, --press-release        Press & release mouse button to complete a click
+  -h, --help                 Display this help and exit
+
+Buttons are hex: 0x00 left, 0x01 right, 0x02 middle; 0x40 down, 0x80 up.
+"""
+
+
+class ShimError(Exception):
+    """A failed command. The message goes to stderr; the exit status is status."""
+
+    def __init__(self, message: str, status: int = 2) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class Context:
+    """Everything a command needs: the environment, stdin, output, pauses and the socket."""
+
+    def __init__(
+        self,
+        env: dict[str, str],
+        *,
+        stdin_fd: int,
+        stdout: Any,
+        stderr: Any,
+        sleep: Callable[[float], None],
+    ) -> None:
+        self.env = env
+        self.stdin_fd = stdin_fd
+        self.stdout = stdout
+        self.stderr = stderr
+        self._sleep = sleep
+        self._link: Link | None = None
+
+    def pause(self, ms: int) -> None:
+        if ms > 0:
+            self._sleep(ms / 1000.0)
+
+    def link(self) -> Link:
+        """The connected link to the daemon. Connects on first use, after the arguments are checked."""
+        if self._link is None:
+            self._link = Link(socket_path(self.env), eis_py(self.env))
+        return self._link
+
+
+class Link:
+    """One connected SOCK_DGRAM socket to the daemon. Sends events, starts the daemon if needed."""
+
+    def __init__(self, path: str, eis: str | None) -> None:
+        self.path = path
+        self.eis = eis
+        self.sent = 0
+        self.sock: socket.socket | None = None
+        self._connect()
+
+    def _try_connect(self) -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.settimeout(SEND_TIMEOUT_S)
+        try:
+            sock.connect(self.path)
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+    def _connect(self) -> None:
+        try:
+            self.sock = self._try_connect()
+            return
+        except OSError as exc:
+            first = exc
+        if first.errno in (errno.ENOENT, errno.ECONNREFUSED) and self._may_start():
+            self._ensure()
+            try:
+                self.sock = self._try_connect()
+                return
+            except OSError as exc:
+                first = exc
+        hint = "\nPlease check if ydotoold is running." if first.errno in (errno.ENOENT, errno.ECONNREFUSED) else ""
+        raise ShimError(f"failed to connect socket `{self.path}': {first.strerror}{hint}")
+
+    def _may_start(self) -> bool:
+        return self.eis is not None and os.path.abspath(self.path) == DAEMON_SOCKET
+
+    def _ensure(self) -> None:
+        try:
+            done = subprocess.run(
+                [sys.executable, self.eis, "ensure", "--ydotoold-socket", self.path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=ENSURE_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ShimError(f"could not start the input daemon: {exc}") from exc
+        if done.returncode != 0:
+            reason = ""
+            try:
+                reason = str(json.loads(done.stdout.decode(errors="replace")).get("error", ""))
+            except (ValueError, AttributeError):
+                reason = done.stderr.decode(errors="replace").strip()
+            raise ShimError(f"could not start the input daemon: {reason or 'no reason given'}")
+
+    def send(self, etype: int, code: int, value: int) -> None:
+        payload = EVENT.pack(0, 0, etype, code, value)
+        for attempt in (0, 1):
+            assert self.sock is not None
+            try:
+                self.sock.send(payload)
+            except OSError as exc:
+                # Retry once with a fresh daemon, and only before anything was sent.
+                if attempt == 0 and self.sent == 0 and exc.errno in (errno.ENOENT, errno.ECONNREFUSED) and self._may_start():
+                    self.sock.close()
+                    self._connect()
+                    continue
+                raise ShimError(f"send to `{self.path}' failed: {exc.strerror or exc}") from exc
+            self.sent += 1
+            return
+
+    def emit(self, etype: int, code: int, value: int, syn: bool = True) -> None:
+        """One event, then an EV_SYN frame when syn is set (uinput_emit in ydotool)."""
+        self.send(etype, code, value)
+        if syn:
+            self.send(EV_SYN, SYN_REPORT, 0)
+
+    def close(self) -> None:
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+
+def socket_path(env: dict[str, str]) -> str:
+    """ydotool's order: YDOTOOL_SOCKET, then XDG_RUNTIME_DIR/.ydotool_socket, then /tmp."""
+    if env.get("YDOTOOL_SOCKET"):
+        return env["YDOTOOL_SOCKET"]
+    if env.get("XDG_RUNTIME_DIR"):
+        return f"{env['XDG_RUNTIME_DIR']}/.ydotool_socket"
+    return "/tmp/.ydotool_socket"
+
+
+def eis_py(env: dict[str, str]) -> str | None:
+    """The daemon's eis.py: GAME_CONTROL_EIS_PY, else input/eis.py next to this file."""
+    candidate = env.get("GAME_CONTROL_EIS_PY") or os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), "..", "input", "eis.py"
+    )
+    return candidate if os.path.isfile(candidate) else None
+
+
+def _int(text: str, what: str, *, base: int = 10) -> int:
+    try:
+        return int(text, base)
+    except ValueError:
+        raise ShimError(f"{what} must be a number, not {text!r}", status=1) from None
+
+
+def _getopt(tool: str, args: list[str], short: str, long: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    try:
+        return getopt.gnu_getopt(args, short, long)
+    except getopt.GetoptError as exc:
+        raise ShimError(f"{tool}: {exc.msg}" + (f" -- '{exc.opt}'" if exc.opt else ""), status=1) from None
+
+
+# ---------------------------------------------------------------------------
+# key
+# ---------------------------------------------------------------------------
+
+_KEY_TOKEN = re.compile(r"(0[xX][0-9a-fA-F]+|[0-9]+):([01])")
+
+
+def parse_key_token(token: str) -> tuple[int, int]:
+    """'CODE:STATE' to (evdev code, value). Refuses anything else."""
+    match = _KEY_TOKEN.fullmatch(token)
+    if match is None:
+        raise ShimError(f"key: bad token {token!r}; use CODE:STATE, STATE 1 to press and 0 to release", status=1)
+    text = match.group(1)
+    code = int(text, 16) if text[:2].lower() == "0x" else int(text, 10)
+    if not 1 <= code <= KEY_MAX:
+        raise ShimError(f"key: code {code} is outside 1..{KEY_MAX}", status=1)
+    return code, int(match.group(2))
+
+
+def cmd_key(args: list[str], ctx: Context) -> None:
+    opts, rest = _getopt("key", args, "hd:", ["key-delay=", "help"])
+    delay = 12
+    for flag, value in opts:
+        if flag in ("-h", "--help"):
+            ctx.stdout.write(KEY_HELP)
+            return
+        delay = _int(value, "key-delay")
+    if not rest:
+        ctx.stdout.write(KEY_HELP)
+        return
+    tokens = [parse_key_token(token) for token in rest]  # all refused before any send
+    link = ctx.link()
+    for code, value in tokens:
+        link.emit(EV_KEY, code, value)
+        ctx.pause(delay)
+
+
+# ---------------------------------------------------------------------------
+# type
+# ---------------------------------------------------------------------------
+
+
+_HEX = "0123456789abcdefABCDEF"
+
+
+def unescape(data: bytes) -> Iterator[int]:
+    """ydotool's argument escapes: \\n, \\t, \\\\, \\xHH. Any other \\X is dropped.
+
+    A byte 0 ends the string, as it does upstream.
+    """
+    i = 0
+    while i < len(data):
+        byte = data[i]
+        i += 1
+        if byte != 0x5C:  # backslash
+            if byte == 0:
+                return
+            yield byte
+            continue
+        if i >= len(data):
+            return
+        kind = chr(data[i])
+        i += 1
+        if kind == "n":
+            yield 10
+        elif kind == "t":
+            yield 9
+        elif kind == "\\":
+            yield 0x5C
+        elif kind == "x":
+            digits = data[i : i + 2]  # strtol reads the leading hex digits of these two
+            i += len(digits)
+            value = 0
+            for byte in digits:
+                if chr(byte) not in _HEX:
+                    break
+                value = value * 16 + int(chr(byte), 16)
+            if value == 0:
+                return  # upstream stops this string at a NUL byte
+            yield value
+
+
+def _type_char(ctx: Context, link: Link, code_byte: int, hold_ms: int, delay_ms: int, delay: bool) -> None:
+    entry = _ASCII[code_byte] if 0 <= code_byte < len(_ASCII) else None
+    if entry is None:
+        return  # not on the US layout: skipped, as ydotool does
+    code, shift = entry
+    if shift:
+        link.emit(EV_KEY, KEY_LEFTSHIFT, 1)
+    link.emit(EV_KEY, code, 1)
+    ctx.pause(hold_ms)
+    link.emit(EV_KEY, code, 0)
+    if shift:
+        link.emit(EV_KEY, KEY_LEFTSHIFT, 0)
+    if delay:
+        ctx.pause(delay_ms)
+
+
+def cmd_type(args: list[str], ctx: Context) -> None:
+    opts, rest = _getopt("type", args, "hd:D:H:f:e:", ["key-delay=", "next-delay=", "key-hold=", "file=", "escape=", "help"])
+    key_delay, next_delay, key_hold = 20, 0, 20
+    file_path: str | None = None
+    escape: int | None = None
+    for flag, value in opts:
+        if flag in ("-h", "--help"):
+            ctx.stdout.write(TYPE_HELP)
+            return
+        if flag in ("-d", "--key-delay"):
+            key_delay = _int(value, "key-delay")
+        elif flag in ("-D", "--next-delay"):
+            next_delay = _int(value, "next-delay")
+        elif flag in ("-H", "--key-hold"):
+            key_hold = _int(value, "key-hold")
+        elif flag in ("-f", "--file"):
+            file_path = value
+        elif flag in ("-e", "--escape"):
+            escape = _int(value, "escape")
+
+    if file_path is not None:
+        data = _read_file(ctx, file_path)
+        chars = [b for b in data] if not escape else list(unescape(data))
+        if not chars:
+            return  # nothing to type: no connection needed
+        link = ctx.link()
+        for index, byte in enumerate(chars):
+            _type_char(ctx, link, byte, key_hold, key_delay, index != len(chars) - 1)
+        return
+
+    if not rest:
+        ctx.stdout.write(TYPE_HELP)
+        return
+    enable = 1 if escape is None else escape
+    strings = [[*unescape(os.fsencode(text))] if enable else [*os.fsencode(text)] for text in rest]
+    link = ctx.link()
+    for position, chars in enumerate(strings):
+        for index, byte in enumerate(chars):
+            _type_char(ctx, link, byte, key_hold, key_delay, index != len(chars) - 1)
+        if position != len(strings) - 1:
+            ctx.pause(next_delay)
+
+
+def _read_file(ctx: Context, path: str) -> bytes:
+    if path == "-":
+        fd, opened = ctx.stdin_fd, False
+    else:
+        try:
+            fd, opened = os.open(path, os.O_RDONLY), True
+        except OSError as exc:
+            raise ShimError(f"type: error: failed to open {path}: {exc.strerror}") from exc
+    chunks: list[bytes] = []
+    try:
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as exc:
+                raise ShimError(f"type: error: read {path} failed: {exc.strerror}") from exc
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        if opened:
+            os.close(fd)
+    return b"".join(chunks)
+
+
+# ---------------------------------------------------------------------------
+# mousemove
+# ---------------------------------------------------------------------------
+
+
+def cmd_mousemove(args: list[str], ctx: Context) -> None:
+    opts, rest = _getopt("mousemove", args, "hawx:y:", ["absolute", "wheel", "xpos=", "ypos=", "help"])
+    absolute = wheel = False
+    slots: list[int | None] = [None, None]
+    count = 0
+    for flag, value in opts:
+        if flag in ("-h", "--help"):
+            ctx.stdout.write(MOUSEMOVE_HELP)
+            return
+        if flag in ("-a", "--absolute"):
+            absolute = True
+        elif flag in ("-w", "--wheel"):
+            wheel = True
+        elif flag in ("-x", "--xpos"):
+            slots[0] = _int(value, "xpos")
+            count += 1
+        elif flag in ("-y", "--ypos"):
+            slots[1] = _int(value, "ypos")
+            count += 1
+    for text in rest:
+        if count >= 2:
+            raise ShimError("mousemove: too many positions; give X and Y only", status=1)
+        slots[count] = _int(text, "position")
+        count += 1
+    if count != 2 or slots[0] is None or slots[1] is None:
+        raise ShimError("mousemove: give both X and Y (see mousemove --help)", status=1)
+    x, y = slots
+    if absolute and wheel:
+        raise ShimError("Mouse wheel moves should not be absolute values", status=1)
+    for value in (x, y):
+        if not INT32_MIN < value <= INT32_MAX:
+            raise ShimError(f"position {value} does not fit in 32 bits", status=1)
+    link = ctx.link()
+    if absolute:
+        link.emit(EV_REL, REL_X, INT32_MIN, syn=False)
+        link.emit(EV_REL, REL_Y, INT32_MIN, syn=True)
+    if wheel:
+        link.emit(EV_REL, REL_HWHEEL, x, syn=False)
+        link.emit(EV_REL, REL_WHEEL, y, syn=True)
+    else:
+        link.emit(EV_REL, REL_X, x, syn=False)
+        link.emit(EV_REL, REL_Y, y, syn=True)
+
+
+# ---------------------------------------------------------------------------
+# click
+# ---------------------------------------------------------------------------
+
+
+def cmd_click(args: list[str], ctx: Context) -> None:
+    opts, rest = _getopt("click", args, "hPr:D:", ["repeat=", "next-delay=", "press-release", "help"])
+    repeats, next_delay, press_release = 1, 25, False
+    for flag, value in opts:
+        if flag in ("-h", "--help"):
+            ctx.stdout.write(CLICK_HELP)
+            return
+        if flag in ("-r", "--repeat"):
+            repeats = _int(value, "repeat")
+        elif flag in ("-D", "--next-delay"):
+            next_delay = _int(value, "next-delay")
+        elif flag in ("-P", "--press-release"):
+            press_release = True
+    if not rest:
+        ctx.stdout.write(CLICK_HELP)
+        return
+    buttons = [_int(text, "button", base=16) for text in rest]
+    link = ctx.link()
+    for repeat in range(repeats):
+        for key in buttons:
+            keycode = (key & 0xF) | BTN_LEFT
+            if press_release:
+                ctx.stdout.write(f"Click Event {repeat}\n")
+                link.emit(EV_KEY, keycode, 1)
+                link.emit(EV_KEY, keycode, 0)
+                ctx.pause(next_delay)
+                continue
+            if key & 0x40:
+                link.emit(EV_KEY, keycode, 1)
+                ctx.pause(next_delay)
+            if key & 0x80:
+                link.emit(EV_KEY, keycode, 0)
+                ctx.pause(next_delay)
+            if (key & 0xC0) == 0:
+                ctx.pause(next_delay)
+            ctx.stdout.write(f"{key:x} {keycode:x}\n")
+
+
+def cmd_debug(args: list[str], ctx: Context) -> None:
+    """Print the arguments, as upstream's debug command does. Sends nothing."""
+    ctx.stdout.write(f"argc: {len(args) + 1}\n")
+    ctx.stdout.write("argv[0]: ydotool\n")
+    for index, arg in enumerate(args, start=1):
+        ctx.stdout.write(f"argv[{index}]: {arg}\n")
+
+
+def cmd_bakers(args: list[str], ctx: Context) -> None:
+    ctx.stdout.write(BAKERS)
+
+
+TOOLS: dict[str, Callable[[list[str], Context], None]] = {
+    "click": cmd_click,
+    "mousemove": cmd_mousemove,
+    "type": cmd_type,
+    "key": cmd_key,
+    "debug": cmd_debug,
+    "bakers": cmd_bakers,
+}
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    env: dict[str, str] | None = None,
+    stdin_fd: int = 0,
+    stdout: Any = None,
+    stderr: Any = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Run one ydotool command. Returns the exit status."""
+    argv = sys.argv[1:] if argv is None else argv
+    env = dict(os.environ) if env is None else env
+    stdout = sys.stdout if stdout is None else stdout
+    stderr = sys.stderr if stderr is None else stderr
+    if not argv or argv[0].startswith("-h") or argv[0].startswith("--h") or argv[0] == "help":
+        stdout.write(TOP_HELP)
+        return 0
+    tool = TOOLS.get(argv[0])
+    if tool is None:
+        stderr.write(f"ydotool: Unknown command: {argv[0]}\nRun 'ydotool help' if you want a command list\n")
+        return 1
+    ctx = Context(env, stdin_fd=stdin_fd, stdout=stdout, stderr=stderr, sleep=sleep)
+    try:
+        tool(argv[1:], ctx)
+        return 0
+    except ShimError as exc:
+        stderr.write(f"ydotool: {exc}\n")
+        return exc.status
+    finally:
+        if ctx._link is not None:
+            ctx._link.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

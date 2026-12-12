@@ -32,10 +32,17 @@
  *    control?" again. The launcher sets COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP=1
  *    and keeps the restore token in ~/.cache/game-control/state.
  *
+ * 5. Keyboard without the portal. When python3, input/eis.py and bin/ydotool
+ *    exist, the launcher starts the KWin EIS input daemon (input/eis.py ensure),
+ *    puts bin/ydotool first on PATH, points YDOTOOL_SOCKET at the daemon's
+ *    socket and forces the ydotool keyboard route. The daemon sends the input
+ *    through KWin's EIS interface, which shows no "Allow remote control?" dialog.
+ *    When the daemon does not start, the launcher keeps the portal route.
+ *
  * Opt-outs: GAME_CONTROL_LAUNCHER=off (no launcher at all),
- * GAME_CONTROL_SCREENSHOT=portal (keep the portal route). A
- * COMPUTER_USE_LINUX_BIN or COMPUTER_USE_LINUX_SCREENSHOT_BACKEND that is
- * already set wins.
+ * GAME_CONTROL_SCREENSHOT=portal (keep the portal route), GAME_CONTROL_EIS=off
+ * (keep the portal keyboard). A COMPUTER_USE_LINUX_BIN or
+ * COMPUTER_USE_LINUX_SCREENSHOT_BACKEND that is already set wins.
  *
  * Part 2: the desktop_script tool. The model writes one JavaScript plan; it
  * runs in the computer-use-linux REPL (desktop-script.ts). See README.
@@ -43,7 +50,7 @@
 
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -55,19 +62,45 @@ const SHIM_DIR = join(CACHE_DIR, "shim");
 const RUNTIME_DIR = join(CACHE_DIR, "runtime");
 const STATE_DIR = join(CACHE_DIR, "state");
 const SPECTACLE_CONFIG_DIR = join(CACHE_DIR, "spectacle-config");
+// The input daemon (input/eis.py) keeps its state here, and serves this socket.
+// Same value as STATE_DIR and DEFAULT_YDOTOOLD_SOCKET in eis.py.
+const EIS_STATE_DIR = "/tmp/game-control";
+const YDOTOOL_SOCKET = join(EIS_STATE_DIR, ".ydotool_socket");
 
 const AGENT_DIR = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
 const PACKAGE_BIN_DIR = join(AGENT_DIR, "npm", "node_modules", "@avifen", "computer-use-linux", "npm", "bin");
 const REAL_BINARY = join(PACKAGE_BIN_DIR, `computer-use-linux-${process.platform}-${process.arch}`);
 
-// bin/kde-run from this folder; the agent-dir symlink covers compiled Pi-Bolt,
-// where import.meta.url does not point at the source tree.
-function findKdeRun(): string | null {
-	const candidates: string[] = [join(AGENT_DIR, "extensions", "game-control", "bin", "kde-run")];
+// A file of this folder, such as bin/kde-run. The agent-dir symlink covers compiled
+// Pi-Bolt, where import.meta.url does not point at the source tree.
+function findGameControlFile(relPath: string, usable: (path: string) => boolean): string | null {
+	const candidates: string[] = [join(AGENT_DIR, "extensions", "game-control", relPath)];
 	try {
-		candidates.unshift(fileURLToPath(new URL("./bin/kde-run", import.meta.url)));
+		candidates.unshift(fileURLToPath(new URL(`./${relPath}`, import.meta.url)));
 	} catch {}
-	return candidates.find(isExecutableFile) ?? null;
+	return candidates.find(usable) ?? null;
+}
+
+function findKdeRun(): string | null {
+	return findGameControlFile("bin/kde-run", isExecutableFile);
+}
+
+/** The EIS route's files: the daemon (input/eis.py) and the bin/ydotool client. */
+export interface EisRoute {
+	py: string;
+	binDir: string;
+}
+
+function eisRoute(): EisRoute | null {
+	if (process.env.GAME_CONTROL_EIS === "off") return null;
+	const py = findGameControlFile("input/eis.py", isFile);
+	const shim = findGameControlFile("bin/ydotool", isExecutableFile);
+	if (!py || !shim || !onPath("python3")) return null;
+	return { py, binDir: dirname(shim) };
+}
+
+function onPath(name: string): boolean {
+	return (process.env.PATH ?? "").split(":").some((dir) => dir !== "" && isExecutableFile(join(dir, name)));
 }
 
 const SPECTACLE_RC = "[General]\nclipboardGroup=PostScreenshotDoNothing\n";
@@ -93,7 +126,28 @@ code=$?
 exit 0
 `;
 
-function launcherScript(spectacleShim: boolean, kdeRun: string | null): string {
+// The EIS block: start the input daemon (or find it running) and, only when its
+// ydotool socket answers, route keyboard input through it. A failed start keeps
+// the portal route, so input still works and the message says why.
+function eisBlock(eis: EisRoute): string {
+	return `# KWin EIS route: keyboard input goes through the game-control input daemon
+# (input/eis.py), not the RemoteDesktop portal, so no "Allow remote control?"
+# dialog. The daemon serves a ydotool-compatible socket; bin/ydotool is the client.
+# GAME_CONTROL_EIS=off keeps the portal route.
+if [ "\${GAME_CONTROL_EIS:-on}" != off ] && [ -f "${eis.py}" ] && command -v python3 >/dev/null 2>&1; then
+  if eisreply=$(timeout 25 python3 "${eis.py}" ensure --ydotoold-socket "${YDOTOOL_SOCKET}" 2>/dev/null); then
+    export PATH="${eis.binDir}:$PATH"
+    export YDOTOOL_SOCKET="${YDOTOOL_SOCKET}"
+    export GAME_CONTROL_EIS_PY="${eis.py}"
+    export COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1
+  else
+    echo "game-control: input daemon not ready, keyboard input uses the portal: $eisreply" >&2
+  fi
+fi
+`;
+}
+
+export function launcherScript(spectacleShim: boolean, kdeRun: string | null, eis: EisRoute | null = null): string {
 	return `#!/bin/sh
 # game-control: computer-use-linux launcher. Written by
 # pi-extra/game-control/index.ts; edits here are overwritten.
@@ -123,7 +177,7 @@ ${
 fi
 `
 		: ""
-}exec ${kdeRun ? `"${kdeRun}" ` : ""}"${REAL_BINARY}" "$@"
+}${eis ? eisBlock(eis) : ""}exec ${kdeRun ? `"${kdeRun}" ` : ""}"${REAL_BINARY}" "$@"
 `;
 }
 
@@ -134,6 +188,14 @@ function writeIfChanged(path: string, content: string, mode?: number): void {
 	} catch {}
 	if (current !== content) writeFileSync(path, content);
 	if (mode !== undefined) chmodSync(path, mode);
+}
+
+function isFile(path: string): boolean {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
 }
 
 function isExecutableFile(path: string): boolean {
@@ -161,7 +223,7 @@ function setupLauncher(): void {
 			writeIfChanged(join(SPECTACLE_CONFIG_DIR, "spectaclerc"), SPECTACLE_RC);
 			writeIfChanged(join(SHIM_DIR, "gnome-screenshot"), SCREENSHOT_SHIM, 0o755);
 		}
-		writeIfChanged(launcher, launcherScript(spectacleShim, findKdeRun()), 0o755);
+		writeIfChanged(launcher, launcherScript(spectacleShim, findKdeRun(), eisRoute()), 0o755);
 	} catch {
 		return; // leave the package defaults in place
 	}

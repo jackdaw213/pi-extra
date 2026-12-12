@@ -17,6 +17,9 @@ gets the changed environment; the pi process keeps its own. The launcher fixes:
   sandbox, so every screenshot failed (`could not open indicator capture
   lock`). When that dir is not writable, the launcher uses
   `~/.cache/game-control/runtime` (0700) and makes `WAYLAND_DISPLAY` absolute.
+- **Keyboard (KDE).** The launcher starts the input daemon and routes keyboard
+  input through it, with no portal dialog. See the ydotool route below.
+  `GAME_CONTROL_EIS=off` keeps the portal.
 - **Screenshots (KDE).** The package captures through the desktop portal, which
   writes every capture to `~/Pictures/Screenshot_*.png` (the sandbox cannot
   delete them). The package has no Spectacle backend; its only pluggable
@@ -26,7 +29,7 @@ gets the changed environment; the pi process keeps its own. The launcher fixes:
   with its own config (`~/.cache/game-control/spectacle-config/`), so a capture
   never goes to the clipboard.
 
-Opt-outs: `GAME_CONTROL_LAUNCHER=off`, `GAME_CONTROL_SCREENSHOT=portal`. A
+Opt-outs: `GAME_CONTROL_LAUNCHER=off`, `GAME_CONTROL_SCREENSHOT=portal`, `GAME_CONTROL_EIS=off`. A
 `COMPUTER_USE_LINUX_BIN` or `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND` that is
 already set wins.
 
@@ -199,9 +202,13 @@ It exits after 10 minutes with no client.
 ### Socket and files
 
 - Socket: `/tmp/game-control/input.sock`, mode 0600.
+- ydotool socket: `/tmp/game-control/.ydotool_socket`, mode 0600. See the next section.
 - Directory: `/tmp/game-control`, mode 0700. Only your user can connect.
 - Lock: `input.lock`. Log: `input.log`, mode 0600.
 - Override the socket path with `GAME_CONTROL_INPUT_SOCKET` or `--socket`.
+
+`eis.py ensure` starts the daemon unless the ydotool socket already answers.
+The launcher runs it at start-up.
 
 ### Commands
 
@@ -267,6 +274,40 @@ do not need KWin. Live checks need a test window and a focus check first.
 The libei binding, device negotiation and device handling follow kwin-mcp
 (https://github.com/isac322/kwin-mcp, MIT License, Copyright (c) 2026 Byeonghoon
 Yoo). The full license notice is in the header of `input/eis.py`.
+
+## ydotool route for computer-use-linux
+
+computer-use-linux sends keyboard input through the desktop portal. The portal
+shows an "Allow remote control?" dialog. The ydotool route sends keyboard input
+through the input daemon instead. The daemon uses KWin's EIS interface. It shows
+no dialog.
+
+The route works in four steps:
+
+1. The launcher runs `eis.py ensure`. The daemon starts if it is not running.
+2. The daemon serves a ydotool socket, `/tmp/game-control/.ydotool_socket`.
+3. The launcher puts `bin/ydotool` first on `PATH`. It sets `YDOTOOL_SOCKET`
+   and `COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1`.
+4. computer-use-linux runs `ydotool key` and `ydotool type --file -`. The shim
+   sends each event to the daemon. The daemon sends it to KWin.
+
+To check the route, run `computer-use-linux doctor`. The list `capabilities.input`
+includes `ydotool`. The `input.ydotool` entry says "compatible raw-event CLI".
+
+To use the portal instead, set `GAME_CONTROL_EIS=off` before pi starts.
+
+Limits:
+
+- The shim types the US layout only. Other characters are skipped.
+- The route covers the keyboard only. Pointer input does not change.
+- If the daemon does not start, the launcher writes the reason to stderr. It
+  keeps the portal route.
+- A daemon that started before this change has no ydotool socket. The launcher
+  keeps the portal route until that daemon exits. It exits after 10 minutes
+  without a client.
+- The daemon releases keys that a ydotool client pressed when that client is
+  silent for 5 seconds.
+- The shim has no `stdin` command. Use `type --file -`.
 
 ## Install
 
