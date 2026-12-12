@@ -48,12 +48,12 @@ export const DESCRIPTION = [
 	"- check(cond, msg) throws msg when cond is false. Use it to fail fast.",
 	"- End with return {...}: a short summary object.",
 	"- On failure the error comes back. Fix the script and call again.",
-	"- Prefer element matchers over coordinates. Screenshot (await win.screenshot({format:'jpeg', quality:70})) only when the tree is not enough.",
+	"- Prefer element matchers over coordinates. Screenshot (win.screenshot({format:'jpeg'})) only if the tree is not enough.",
 	"",
-	"API: desktop.windows() (all windows: {id, title, app_id, focused}), desktop.focused(); const win = await desktop.window('title or app'); win.focus(); win.find(m) (null if none), win.findAll(m), win.waitFor(m, {timeoutMs}) (throws on timeout); el.click(), el.setValue(v), el.type(t), el.press(k); win.type(t); win.hotkey(['Ctrl','L']); sleep(ms) (max 30000).",
+	"API: desktop.windows(), desktop.focused(); const win = await desktop.window('title or app'); win.focus(); win.find(m) (null if none), win.findAll(m), win.waitFor(m, {timeoutMs}) (throws on timeout); el.click(), el.setValue(v), el.type(t), el.press(k); win.type(t); win.hotkey(['Ctrl','L']); sleep(ms) (max 30000).",
 	"Matcher: {role, name, text, state} (substring, case-insensitive) or a function node => boolean.",
 	"Helpers: check(cond, msg); waitUntil(fn, {timeout: 10000, interval: 250}) (fn returns a truthy value to stop).",
-	"Terminal windows (Konsole, kitty, alacritty, foot, WezTerm, gnome-terminal, xterm) are off limits: touching one throws.",
+	"Terminal windows are off limits: touching one throws.",
 	"One run stops after 120 s.",
 ].join("\n");
 
