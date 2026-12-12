@@ -179,6 +179,95 @@ dirs that are not writable get redirected. Start GUI apps with
 workers (Dolphin) still fail under kde-run, because they need a socket in
 `/run/user`.
 
+## input/eis.py: keys and pointer without portal dialogs
+
+`input/eis.py` sends keyboard and pointer input to KWin. It uses KWin's
+private EIS interface (`org.kde.KWin.EIS.RemoteDesktop.connectToEIS`). It does
+not use the XDG RemoteDesktop portal. KWin does not show a "Remote Control
+Requested" dialog for it.
+
+The daemon keeps one libei connection. Every client uses that connection. No
+process needs its own portal token.
+
+Send one command:
+
+    python3 input/eis.py client '{"op":"type","text":"123*45="}'
+
+The first call starts the daemon. The daemon runs detached in its own session.
+It exits after 10 minutes with no client.
+
+### Socket and files
+
+- Socket: `/tmp/game-control/input.sock`, mode 0600.
+- Directory: `/tmp/game-control`, mode 0700. Only your user can connect.
+- Lock: `input.lock`. Log: `input.log`, mode 0600.
+- Override the socket path with `GAME_CONTROL_INPUT_SOCKET` or `--socket`.
+
+### Commands
+
+Send one JSON object per line. The daemon sends one reply per command:
+`{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
+
+- `{"op":"key","code":30,"action":"tap"}`: `code` is an evdev integer or a
+  name (`KEY_A`, `a`, `enter`, `ctrl`). `action` is `press`, `release` or `tap`.
+- `{"op":"chord","keys":["ctrl","shift","n"]}`: presses in order, releases in
+  reverse order.
+- `{"op":"hold","keys":["shift"],"ms":500}`: presses, waits, releases. Maximum
+  `ms` is 30000.
+- `{"op":"type","text":"123*45="}`: types US-layout text. It refuses the
+  whole text when a character cannot be typed, and it names the characters.
+- `{"op":"move_rel","dx":20,"dy":0}`: relative pointer motion, integers.
+- `{"op":"move_abs","x":500,"y":300}`: moves to KWin global logical
+  coordinates. It fails when KWin offers no absolute pointer.
+- `{"op":"button","button":"left","action":"click"}`: `button` is `left`,
+  `right` or `middle`. `action` is `press`, `release` or `click`.
+- `{"op":"scroll","dx":0,"dy":-120}`: pixels. Positive `dy` scrolls down. Add
+  `"discrete":true` to send wheel clicks instead.
+- `{"op":"status"}`: lists devices and held keys and buttons.
+- `{"op":"ping"}`: checks that the daemon answers.
+- `{"op":"release_all"}`: releases every held key and button.
+- `{"op":"shutdown"}`: releases everything and exits.
+
+### Safety
+
+The daemon releases every key and button it holds in these cases:
+
+- A `release_all` command arrives.
+- The client disconnects.
+- The daemon receives SIGTERM or SIGINT.
+- KWin closes the EIS connection.
+- The daemon exits.
+
+A `press` stays down only while its client stays connected. `client` closes
+its connection after one reply, so a one-shot `press` releases at once. Use
+`hold` or `chord` for a timed press.
+
+The daemon refuses a command that would press a key that is already held. For
+example, `type` fails while `shift` is held. It refuses a second daemon while
+one runs (lock). It serves one client at a time, so commands never interleave.
+
+### Tests
+
+From `game-control/`:
+
+    python3 -m unittest discover -s input -v
+
+The unit tests use a fake backend. They do not load libei or D-Bus, and they
+do not need KWin. Live checks need a test window and a focus check first.
+
+### Limits
+
+- US QWERTY only. Other layouts need another key map.
+- Relative motion has no read-back. Check the cursor on screen.
+- No touch input.
+- A key code above 255 needs an integer. Names exist only for codes 1..255.
+
+### Credit
+
+The libei binding, device negotiation and device handling follow kwin-mcp
+(https://github.com/isac322/kwin-mcp, MIT License, Copyright (c) 2026 Byeonghoon
+Yoo). The full license notice is in the header of `input/eis.py`.
+
 ## Install
 
     ln -sfn ~/GitHub/pi-extra/game-control ~/.pi/agent/extensions/game-control
