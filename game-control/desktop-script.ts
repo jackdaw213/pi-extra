@@ -14,6 +14,9 @@
  *   not limited. The terminal guard refuses terminal windows (Konsole, kitty,
  *   ...), where pi itself may run. GAME_CONTROL_ALLOW_TERMINAL=1 turns that
  *   guard off; the allow-list still applies.
+ * - Before each input the prelude waits while the operator is using the input
+ *   (the takeover pause), focuses the target window and checks the focus, then
+ *   sends the input and records its span. See takeover-setup.ts and the README.
  * - A process that exits or stops answering is replaced on the next call.
  */
 
@@ -48,10 +51,11 @@ export const DESCRIPTION = [
 	"",
 	"Rules:",
 	"- windows: only the windows the task names. Other windows refuse input. Reads are free.",
-	"- await every desktop call (else: \"is not a function\").",
+	"- await every desktop call.",
 	"- win.title is a property, not a method.",
-	"- Matchers {role, name, text, state}: case-insensitive substrings. exactName, exactRole: exact. No wildcards: '*' matches nothing.",
-	"- check(cond, msg) throws msg when cond is false. End with return {...}.",
+	"- Matchers {role, name, text, state}: case-insensitive substrings (exactName, exactRole: exact). No wildcards.",
+	"- check(cond, msg) throws msg if cond is false. End with return {...}.",
+	"- Top-level input (desktop.click, hotkey) goes to the last window handle used: name one first.",
 	"",
 	"API: desktop.windows|window(q)|focused(); win.focus|find|findAll|waitFor(m, {timeoutMs}); el.click|setValue(v)|type(t)|press(k); win.type|hotkey(keys). Helpers: check, waitUntil(fn), sleep(ms). More: return desktop.help().",
 	"Terminal windows are off limits. Runs stop at 120 s.",
@@ -78,12 +82,28 @@ const PRELUDE_CORE = [
 ];
 
 /**
+ * Takeover pause (README "Takeover pause"): before each input the REPL waits while the operator
+ * is using the input. The wait counts against the REPL limit, so a pause that leaves less than
+ * this much of the limit ends the script instead.
+ */
+export const PAUSE_BUDGET_RESERVE_MS = 10_000;
+/** The log line when the REPL has no takeover channel. */
+const NO_CHANNEL_NOTE = "takeover pause unavailable: no takeover channel in this REPL (the launcher or the node wrapper is off)";
+const TOP_HINT = "top-level input needs a window the script has targeted first: use a window handle (const win = await desktop.window(...); then win.click(...)).";
+
+/**
  * Guard lines, run in the same REPL call as the user's code. Every desktop call
  * reaches api.call(tool, args): the RPC that window handles, element handles,
  * the top-level input functions, clickAll, fillForm and desktop.call() all use.
  * The gate wraps that one function, so no input path skips it. `cua` is the same
- * object as `desktop`. The wrappers are installed once; the allow-list is set on
- * every call. Written as one line with no comments (see buildPrelude).
+ * object as `desktop`. The wrappers are installed once; the allow-list, the
+ * deadline and the channel are set on every call. Written as one line with no
+ * comments (see buildPrelude).
+ *
+ * Input (INPUT) goes through st.inputCall: the takeover wait (st.gcPause), then
+ * the focus of the target window with a check (st.gcFocus), then the call, then a
+ * journal span for the injection (input/takeover.py). The target is the window
+ * handle's window_id, or for top-level input the window the script last targeted.
  */
 const GATE_LINES = [
 	"const lc = (s) => String(s === undefined || s === null ? '' : s).toLowerCase();",
@@ -92,8 +112,13 @@ const GATE_LINES = [
 	"const TARGET = ['element_index', 'element_identifier', 'name', 'role', 'states', 'title', 'app_id', 'wm_class', 'pid', 'window_title', 'app_name_or_bundle_identifier', 'tty', 'terminal_pid', 'terminal_command', 'terminal_cwd', 'browser_tab', 'snapshot_id'];",
 	"const notListed = (what) => new Error('window not in allow-list: ' + what + ' (allowed: ' + (st.allow || []).join(', ') + ')');",
 	"const judge = (w) => { if (GUARD_TERM && isTerm(w)) throw new Error(OFF + ' (' + (w.app_id || w.wm_class || 'unknown app') + ')'); if (!st.allow.some((p) => lc(w.title).includes(lc(p)) || lc(w.app_id).includes(lc(p)))) throw notListed(String(w.title || w.app_id || 'unknown window')); };",
-	"const gate = async (tool, args) => { if (READ.has(tool)) return; if (!INPUT.has(tool)) throw new Error('tool not allowed in desktop_script: ' + String(tool)); const a = args && typeof args === 'object' ? args : {}; if (!Array.isArray(st.allow) || st.allow.length === 0) throw notListed(String(tool)); if (a.window_id !== undefined && a.window_id !== null) { const res = await st.origCall('list_windows', {}); const w = ((res && res.windows) || []).find((x) => x.window_id === a.window_id); if (!w) throw notListed('window ' + a.window_id + ' is not on the desktop'); return judge(w); } if (TARGET.some((k) => a[k] !== undefined && a[k] !== null)) throw notListed(String(tool) + ' needs a window_id'); const res = await st.origCall('focused_window', {}); const w = res && res.focused_window; if (!w) throw notListed('no window has focus'); return judge(w); };",
-	"d.call = async (tool, args, options) => { await gate(tool, args); return st.origCall(tool, args, options); };",
+	"const judgeId = async (wid) => { const res = await st.origCall('list_windows', {}); const w = ((res && res.windows) || []).find((x) => x.window_id === wid); if (!w) throw notListed('window ' + wid + ' is not on the desktop'); judge(w); return w; };",
+	"const gate = async (tool, args) => { const a = args && typeof args === 'object' ? args : {}; const has = a.window_id !== undefined && a.window_id !== null; if (READ.has(tool)) { if (has) st.lastTarget = a.window_id; return; } if (!INPUT.has(tool)) throw new Error('tool not allowed in desktop_script: ' + String(tool)); if (!Array.isArray(st.allow) || st.allow.length === 0) throw notListed(String(tool)); if (has) { await judgeId(a.window_id); st.lastTarget = a.window_id; return; } if (TARGET.some((k) => a[k] !== undefined && a[k] !== null)) throw notListed(String(tool) + ' needs a window_id'); if (st.lastTarget === null || st.lastTarget === undefined) throw new Error(" + JSON.stringify(TOP_HINT) + "); await judgeId(st.lastTarget); };",
+	"const gcNote = (msg) => { if (!st.noted) { st.noted = true; console.log(msg); } };",
+	"st.gcPause = async () => { const ch = st.channel; if (!ch) { gcNote(" + JSON.stringify(NO_CHANNEL_NOTE) + "); return; } let heartbeat = false; for (;;) { const manual = ch.paused(); let reply; try { reply = await ch.query({ op: 'check', wait: heartbeat, manual }); } catch (err) { reply = { ok: false, error: String((err && err.message) || err) }; } if (!reply || typeof reply !== 'object') reply = { ok: false, error: 'bad reply' }; if (reply.ok === false) gcNote('takeover pause unavailable: ' + String(reply.error || 'no answer')); const takeover = reply.ok !== false && reply.remaining > 0; if (!manual && !takeover) return; if (Date.now() >= st.deadline) throw new Error('paused by the user; run the script again'); heartbeat = true; await sleep(200); } };",
+	"st.gcFocus = async (wid) => { const cur = await st.origCall('focused_window', {}); if (cur && cur.focused_window && cur.focused_window.window_id === wid) return; await st.origCall('activate_window', { window_id: wid }); const after = await st.origCall('focused_window', {}); if (!(after && after.focused_window && after.focused_window.window_id === wid)) throw new Error('could not focus the window the script targets (focus not verified); no input sent'); };",
+	"st.inputCall = async (tool, args, options) => { const a = args && typeof args === 'object' ? args : {}; const target = (a.window_id !== undefined && a.window_id !== null) ? a.window_id : st.lastTarget; await st.gcPause(); const began = Date.now() / 1000; try { await st.gcFocus(target); return await st.origCall(tool, args, options); } finally { if (st.channel) st.channel.span(began, Date.now() / 1000); } };",
+	"d.call = async (tool, args, options) => { await gate(tool, args); if (READ.has(tool)) return st.origCall(tool, args, options); return st.inputCall(tool, args, options); };",
 ];
 
 /** Terminal guard (GAME_CONTROL_ALLOW_TERMINAL unset): refuses terminal windows on every path. */
@@ -106,16 +131,19 @@ const TERMINAL_LINES = [
 	"if (typeof d.getWindow === 'function') d.getWindow = async (q) => refuse(await origWindow(q));",
 	"d.windows = async () => (await origWindows()).map(shield);",
 	"d.focused = async () => shield(await origFocused());",
-	"for (const k of ['click', 'doubleClick', 'rightClick', 'drag', 'hotkey']) { const orig = d[k]; if (typeof orig !== 'function') continue; d[k] = async (...args) => { refuse(await origFocused()); return orig.apply(d, args); }; }",
 ];
 
-function guardLines(guardTerminals: boolean, windows: string[]): string[] {
+function guardLines(guardTerminals: boolean, windows: string[], limitMs: number): string[] {
 	return [
 		"const d = g.desktop;",
 		"if (!d || typeof d.window !== 'function' || typeof d.windows !== 'function' || typeof d.focused !== 'function' || typeof d.call !== 'function') throw new Error('desktop API missing: guard not installed');",
 		"if (!d.__gcState) Object.defineProperty(d, '__gcState', { value: { allow: null, origCall: d.call.bind(d) } });",
 		"const st = d.__gcState;",
 		`st.allow = ${JSON.stringify(windows)};`,
+		"st.lastTarget = null; st.noted = false;",
+		`st.deadline = Date.now() + ${Math.max(0, Math.round(limitMs) - PAUSE_BUDGET_RESERVE_MS)};`,
+		"if (!st.channel && typeof __gcChannel !== 'undefined') st.channel = __gcChannel;",
+		"try { delete globalThis.__gcChannel; } catch (e) { }",
 		`const GUARD_TERM = ${guardTerminals ? "true" : "false"};`,
 		"const OFF = 'terminal windows are off limits';",
 		"const TERM = /konsole|kitty|alacritty|foot|wezterm|gnome-terminal|xterm/i;",
@@ -134,9 +162,10 @@ function guardLines(guardTerminals: boolean, windows: string[]): string[] {
 /**
  * The prelude as one line of JavaScript, ready to put in front of a script.
  * `windows` is the allow-list for this call: titles or app ids, already validated.
+ * `limitMs` is the REPL timeout of this call: the takeover pause must leave room for the script.
  */
-export function buildPrelude(guardTerminals: boolean, windows: string[]): string {
-	return ";" + [...PRELUDE_CORE, ...guardLines(guardTerminals, windows)].join(" ") + " })();";
+export function buildPrelude(guardTerminals: boolean, windows: string[], limitMs: number = REPL_MAX_MS): string {
+	return ";" + [...PRELUDE_CORE, ...guardLines(guardTerminals, windows, limitMs)].join(" ") + " })();";
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +555,22 @@ export function parseWindows(value: unknown): WindowsParse {
 // Tool registration
 // ---------------------------------------------------------------------------
 
+/** The takeover watch as the host sees it: ok, or why not (input/takeover.py ensure). */
+export interface WatchStatus {
+	ok: boolean;
+	error?: string;
+}
+
+export interface DesktopScriptOptions {
+	/** Starts the takeover watcher before a run. Never throws; a failure is reported in the result. */
+	ensureWatch?: () => Promise<WatchStatus>;
+}
+
+/** The REPL timeout for a run of timeoutS seconds: the REPL clamps to this range. */
+export function replTimeoutMs(timeoutS: number): number {
+	return Math.min(REPL_MAX_MS, Math.max(REPL_MIN_MS, Math.round(timeoutS * 1000)));
+}
+
 export interface DesktopScriptDetails {
 	ok: boolean;
 	timedOut: boolean;
@@ -533,7 +578,7 @@ export interface DesktopScriptDetails {
 	timeoutS?: number;
 }
 
-export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox): void {
+export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: DesktopScriptOptions = {}): void {
 	// Read at load time: GAME_CONTROL_ALLOW_TERMINAL=1 turns the terminal guard off.
 	const guardTerminals = process.env.GAME_CONTROL_ALLOW_TERMINAL !== "1";
 	let repl: DesktopRepl | null = null;
@@ -585,14 +630,17 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox): void {
 				};
 			}
 			const timeoutS = clampTimeoutS(params.timeout_s);
-			const prelude = buildPrelude(guardTerminals, allowed.windows);
+			const replMs = replTimeoutMs(timeoutS);
+			const prelude = buildPrelude(guardTerminals, allowed.windows, replMs);
+			const watch: WatchStatus = options.ensureWatch ? await options.ensureWatch() : { ok: true };
 			const client = repl ?? (repl = new DesktopRepl({ command: resolveCommand }));
-			const outcome = await client.run(prelude + code, timeoutS * 1000, signal);
+			const outcome = await client.run(prelude + code, replMs, signal);
 			// The REPL stops every run at 120 s, so that is the limit the model must hear about.
 			const effectiveS = Math.min(timeoutS, REPL_MAX_MS / 1000);
+			const watchNote = watch.ok ? "" : `takeover watch: ${watch.error ?? "not running"}\n`;
 			return {
 				content: [
-					{ type: "text" as const, text: formatOutcome(outcome, effectiveS, prelude) },
+					{ type: "text" as const, text: watchNote + formatOutcome(outcome, effectiveS, prelude) },
 					...outcome.images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })),
 				],
 				details: { ok: outcome.ok, timedOut: outcome.timedOut, elapsedMs: outcome.elapsedMs, timeoutS },

@@ -70,6 +70,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+# Same folder: the takeover watcher's journal writer (input/takeover.py).
+from takeover import append_span
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
@@ -118,6 +121,9 @@ REL_HWHEEL = 0x06
 REL_WHEEL = 0x08
 INT32_MIN = -(2**31)  # ydotool's absolute move starts with this relative value
 DEFAULT_YDOTOOLD_SOCKET = os.path.join(STATE_DIR, ".ydotool_socket")
+# Ops that send input. Each one is recorded as a span in the takeover journal, so the
+# takeover watcher does not take our own input for the operator's (input/takeover.py).
+INJECTING_OPS = frozenset({"key", "chord", "hold", "type", "move_rel", "move_abs", "button", "scroll", "release_all", "shutdown"})
 
 
 class CommandError(ValueError):
@@ -453,8 +459,14 @@ class Controller:
     releases them in reverse press order. A refused command sends no event.
     """
 
-    def __init__(self, backend: Backend, log: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        backend: Backend,
+        log: Callable[[str], None] | None = None,
+        mark: Callable[[float, float], None] | None = None,
+    ) -> None:
         self._b = backend
+        self._mark = mark  # records (begin, end) of each injection; None in tests
         self._keys: dict[int, str] = {}  # press order; value: "json" or "ydotool"
         self._buttons: dict[str, str] = {}
         self._frame: dict[int, int] = {}  # relative axes of the ydotool frame being built
@@ -490,6 +502,22 @@ class Controller:
 
     def handle(self, msg: object) -> dict[str, Any]:
         """Run one command. Never raises except Shutdown."""
+        started = time.time()
+        reply = self._handle(msg)
+        if isinstance(msg, dict) and msg.get("op") in INJECTING_OPS:
+            self.span(started, time.time())
+        return reply
+
+    def span(self, begin: float, end: float) -> None:
+        """Record one injection in the takeover journal. Never raises."""
+        if self._mark is None:
+            return
+        try:
+            self._mark(begin, end)
+        except Exception:  # the journal must never stop input
+            pass
+
+    def _handle(self, msg: object) -> dict[str, Any]:
         try:
             if not isinstance(msg, dict):
                 raise CommandError("a command is a JSON object with an 'op' field")
@@ -529,6 +557,7 @@ class Controller:
         """
         if not self._keys and not self._buttons:
             return
+        started = time.time()
         try:
             result = self.release_all(source)
         except EISLost as exc:
@@ -537,6 +566,8 @@ class Controller:
         except InputError as exc:
             self._log(f"{reason}: release failed: {exc}")
             return
+        finally:
+            self.span(started, time.time())
         self._log(f"{reason}: released {result['released']}")
         for failure in result["failed"]:
             self._log(f"{reason}: could not release {failure}")
@@ -1318,6 +1349,7 @@ class YdotoolReceiver:
     def drain(self, controller: Controller) -> int:
         """Apply every queued datagram. Returns how many were read."""
         count = 0
+        started = time.time()
         while count < self.MAX_PER_CALL:
             try:
                 data = self._sock.recv(256)
@@ -1330,6 +1362,8 @@ class YdotoolReceiver:
             event = parse_input_event(data)
             if event is not None:
                 controller.ydotool_event(*event)
+        if count:
+            controller.span(started, time.time())
         return count
 
 
@@ -1537,6 +1571,11 @@ def _log(message: str) -> None:
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} eis: {message}", file=sys.stderr, flush=True)
 
 
+def _journal_mark(begin: float, end: float) -> None:
+    """One injection span for the takeover watcher (input/takeover.py). Fails soft."""
+    append_span(begin, end, "eis")
+
+
 def run_daemon(socket_path: str, idle_exit_s: float, ydotoold_path: str | None = None) -> int:
     """Run the daemon in the foreground. Returns the exit status.
 
@@ -1563,7 +1602,7 @@ def run_daemon(socket_path: str, idle_exit_s: float, ydotoold_path: str | None =
         if ydotoold_path is not None:
             ensure_private_dir(os.path.dirname(ydotoold_path))
             ydotoold_sock = bind_ydotoold(ydotoold_path)
-        controller = Controller(backend, log=_log)
+        controller = Controller(backend, log=_log, mark=_journal_mark)
 
         def on_signal(signum: int, _frame: object) -> None:
             raise Shutdown(signal.Signals(signum).name)

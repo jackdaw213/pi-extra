@@ -46,6 +46,12 @@
  *
  * Part 2: the desktop_script tool. The model writes one JavaScript plan; it
  * runs in the computer-use-linux REPL (desktop-script.ts). See README.
+ *
+ * Part 3: the takeover pause. When the operator uses the input during a run, the
+ * run waits. The idle watch (input/idlewatch.c, built here at load), the watcher
+ * (input/takeover.py, started here and before each run) and the REPL channel
+ * (input/repl-channel-preload.mjs, through the node wrapper set in the launcher).
+ * See takeover-setup.ts and the README section "Takeover pause".
  */
 
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -55,6 +61,8 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerDesktopScript } from "./desktop-script.ts";
+import type { WatchStatus } from "./desktop-script.ts";
+import { buildIdlewatch, ensureTakeoverWatch, findNode, isExecutable, nodeReplScript, writeNodeRepl } from "./takeover-setup.ts";
 
 const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "game-control");
 const BIN_DIR = join(CACHE_DIR, "bin");
@@ -62,6 +70,11 @@ const SHIM_DIR = join(CACHE_DIR, "shim");
 const RUNTIME_DIR = join(CACHE_DIR, "runtime");
 const STATE_DIR = join(CACHE_DIR, "state");
 const SPECTACLE_CONFIG_DIR = join(CACHE_DIR, "spectacle-config");
+// The takeover pause (see README): the idle watch binary, its build folder, and the node
+// wrapper that gives the REPL worker the takeover channel.
+const IDLEWATCH_BIN = join(BIN_DIR, "idlewatch");
+const IDLEWATCH_BUILD_DIR = join(CACHE_DIR, "build", "idlewatch");
+const NODE_REPL = join(BIN_DIR, "node-repl");
 // The input daemon (input/eis.py) keeps its state here, and serves this socket.
 // Same value as STATE_DIR and DEFAULT_YDOTOOLD_SOCKET in eis.py.
 const EIS_STATE_DIR = "/tmp/game-control";
@@ -147,14 +160,14 @@ fi
 `;
 }
 
-export function launcherScript(spectacleShim: boolean, kdeRun: string | null, eis: EisRoute | null = null): string {
+export function launcherScript(spectacleShim: boolean, kdeRun: string | null, eis: EisRoute | null = null, nodeRepl: string | null = null): string {
 	return `#!/bin/sh
 # game-control: computer-use-linux launcher. Written by
 # pi-extra/game-control/index.ts; edits here are overwritten.
 pkg="${PACKAGE_BIN_DIR}"
 [ -n "$COMPUTER_USE_LINUX_INDICATOR_BIN" ] || [ ! -x "$pkg/computer-use-linux-indicator" ] || export COMPUTER_USE_LINUX_INDICATOR_BIN="$pkg/computer-use-linux-indicator"
 [ -n "$COMPUTER_USE_LINUX_COSMIC_HELPER" ] || [ ! -x "$pkg/computer-use-linux-cosmic" ] || export COMPUTER_USE_LINUX_COSMIC_HELPER="$pkg/computer-use-linux-cosmic"
-# Remember the RemoteDesktop portal grant across processes (one dialog, not
+${nodeRepl ? `# The takeover pause: the REPL worker runs under this node wrapper (channel to the watcher).\n[ -n "$COMPUTER_USE_LINUX_NODE_BIN" ] || [ ! -x "${nodeRepl}" ] || export COMPUTER_USE_LINUX_NODE_BIN="${nodeRepl}"\n` : ""}# Remember the RemoteDesktop portal grant across processes (one dialog, not
 # one per pi session). The restore token lives in $XDG_STATE_HOME, mode 0600.
 export COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP="\${COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP:-1}"
 if [ ! -w "\${XDG_STATE_HOME:-$HOME/.local/state}" ]; then
@@ -208,7 +221,7 @@ function isExecutableFile(path: string): boolean {
 	}
 }
 
-function setupLauncher(): void {
+function setupLauncher(nodeRepl: string | null): void {
 	if (process.env.GAME_CONTROL_LAUNCHER === "off") return;
 	if (process.env.COMPUTER_USE_LINUX_BIN?.trim()) return; // user choice wins
 	if (!isExecutableFile(REAL_BINARY)) return; // package or its binary missing
@@ -223,16 +236,74 @@ function setupLauncher(): void {
 			writeIfChanged(join(SPECTACLE_CONFIG_DIR, "spectaclerc"), SPECTACLE_RC);
 			writeIfChanged(join(SHIM_DIR, "gnome-screenshot"), SCREENSHOT_SHIM, 0o755);
 		}
-		writeIfChanged(launcher, launcherScript(spectacleShim, findKdeRun(), eisRoute()), 0o755);
+		writeIfChanged(launcher, launcherScript(spectacleShim, findKdeRun(), eisRoute(), nodeRepl), 0o755);
 	} catch {
 		return; // leave the package defaults in place
 	}
 	process.env.COMPUTER_USE_LINUX_BIN = launcher;
 }
 
+export interface TakeoverSetup {
+	/** The node wrapper for the REPL worker, or null when the channel is off. */
+	nodeRepl: string | null;
+	/** Starts the watcher before a desktop_script run; undefined when the pause is off. */
+	ensureWatch?: () => Promise<WatchStatus>;
+}
+
+/**
+ * The takeover pause at load: build input/idlewatch when it is missing or older than
+ * its source, write the node wrapper, and start the watcher. Each step fails soft, and
+ * says why on stderr. GAME_CONTROL_TAKEOVER=off turns the whole pause off.
+ */
+/**
+ * Whether the takeover pause is wanted in this process. The REPL channel comes from the
+ * launcher, so without it (launcher off, or the user's own COMPUTER_USE_LINUX_BIN) there is
+ * nothing to build or start. Our own launcher in COMPUTER_USE_LINUX_BIN, left by an earlier
+ * load in this process (/reload), is not the user's choice.
+ */
+export function takeoverWanted(env: NodeJS.ProcessEnv, ownLauncher: string = join(BIN_DIR, "computer-use-linux")): boolean {
+	if (env.GAME_CONTROL_TAKEOVER === "off" || env.GAME_CONTROL_LAUNCHER === "off") return false;
+	const bin = env.COMPUTER_USE_LINUX_BIN?.trim() ?? "";
+	return bin === "" || bin === ownLauncher;
+}
+
+export function setupTakeover(): TakeoverSetup {
+	if (!takeoverWanted(process.env)) return { nodeRepl: null };
+	const source = findGameControlFile("input/idlewatch.c", isFile);
+	const preload = findGameControlFile("input/repl-channel-preload.mjs", isFile);
+	const watcher = findGameControlFile("input/takeover.py", isFile);
+	const python = onPath("python3") ? "python3" : null;
+
+	let built: { ok: true } | { ok: false; error: string } = { ok: false, error: "input/idlewatch.c not found" };
+	if (source) {
+		const result = buildIdlewatch({ source, binary: IDLEWATCH_BIN, buildDir: IDLEWATCH_BUILD_DIR });
+		built = result.ok ? { ok: true } : { ok: false, error: result.error };
+	}
+	if (!built.ok) process.stderr.write(`game-control: idlewatch not built: ${built.error}. The takeover pause is off.\n`);
+
+	let nodeRepl: string | null = null;
+	const node = findNode(process.execPath, process.env.PATH);
+	if (preload && node && writeNodeRepl(NODE_REPL, nodeReplScript({ node, preload, stateDir: EIS_STATE_DIR }))) {
+		nodeRepl = NODE_REPL;
+	} else if (!node) {
+		process.stderr.write("game-control: no node binary found for the REPL channel. The takeover pause is off.\n");
+	}
+	if (!python || !watcher) {
+		process.stderr.write(`game-control: takeover watcher not available (${!python ? "python3 not on PATH" : "input/takeover.py not found"}). The takeover pause is off.\n`);
+		return { nodeRepl };
+	}
+	const ensureWatch = (): Promise<WatchStatus> => {
+		if (!built.ok) return Promise.resolve({ ok: false, error: `idlewatch is not built (${built.error})` });
+		return ensureTakeoverWatch({ python, script: watcher, binary: IDLEWATCH_BIN });
+	};
+	if (built.ok) void ensureWatch(); // start it now, so the first desktop_script run finds it up
+	return { nodeRepl, ensureWatch };
+}
+
 export default function (pi: ExtensionAPI) {
 	// computer-use-linux reads COMPUTER_USE_LINUX_BIN when its first tool call
 	// starts the desktop process, so setting it at load time is early enough.
-	setupLauncher();
-	registerDesktopScript(pi, Type);
+	const takeover = setupTakeover();
+	setupLauncher(takeover.nodeRepl);
+	registerDesktopScript(pi, Type, { ensureWatch: takeover.ensureWatch });
 }

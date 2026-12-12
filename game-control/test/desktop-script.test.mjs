@@ -21,8 +21,13 @@ import { KCALC, ZEN, KONSOLE, fakeDesktop, inputsSince } from "./fake-desktop.mj
 
 // index.ts imports "typebox", which pi provides at runtime. Map it to a stub here.
 register("./hooks.mjs", import.meta.url);
+// Loading the extension builds idlewatch and starts the takeover watcher. These tests start
+// no watcher: takeover.test.mjs covers the build and the watcher with fakes, and the ensure
+// step of desktop_script is covered below with a fake.
+process.env.GAME_CONTROL_TAKEOVER = "off";
 const { default: extension } = await import("../index.ts");
-const { DesktopRepl, DESCRIPTION, MAX_WINDOWS, buildPrelude, clampTimeoutS, formatOutcome, hintFor, parseReply, parseWindows, tidyError } = await import("../desktop-script.ts");
+const { DesktopRepl, DESCRIPTION, MAX_WINDOWS, buildPrelude, clampTimeoutS, formatOutcome, hintFor, parseReply, parseWindows, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
+const { Type: StubType } = await import("./typebox-stub.mjs");
 
 const FAKE_SERVER = fileURLToPath(new URL("./fake-mcp.mjs", import.meta.url));
 
@@ -105,7 +110,8 @@ describe("extension wiring", () => {
 	});
 
 	test("description is short and teaches the one-plan, await, title and matcher rules", () => {
-		assert.ok(DESCRIPTION.length < 1200, `description is ${DESCRIPTION.length} chars`);
+		// The cap grew from 1200 when the top-level input rule was added (takeover pause, WP2).
+		assert.ok(DESCRIPTION.length < 1300, `description is ${DESCRIPTION.length} chars`);
 		assert.match(DESCRIPTION, /check\(cond, msg\)/);
 		assert.match(DESCRIPTION, /return \{/);
 		assert.match(DESCRIPTION, /off limits/);
@@ -162,6 +168,44 @@ describe("windows parameter (parseWindows)", () => {
 
 	test("refuses an entry over 200 characters", () => {
 		assert.match(parseWindows(["x".repeat(201)]).error, /longer than 200/);
+	});
+});
+
+describe("execute() asks the takeover watch before a run", () => {
+	/** A run that cannot start its REPL: no desktop process is touched. */
+	async function runWith(ensureWatch) {
+		const saved = process.env.COMPUTER_USE_LINUX_BIN;
+		process.env.COMPUTER_USE_LINUX_BIN = "/nonexistent/computer-use-linux";
+		try {
+			const pi = fakePi();
+			registerDesktopScript(pi, StubType, { ensureWatch });
+			const tool = pi.tools.find((t) => t.name === "desktop_script");
+			return await tool.execute("watch", { code: "return 1", windows: ["KCalc"] }, undefined, undefined, {});
+		} finally {
+			if (saved === undefined) delete process.env.COMPUTER_USE_LINUX_BIN;
+			else process.env.COMPUTER_USE_LINUX_BIN = saved;
+		}
+	}
+
+	test("a failing watch is noted in the result, and the run still goes ahead", async () => {
+		let calls = 0;
+		const result = await runWith(async () => {
+			calls += 1;
+			return { ok: false, error: "idlewatch is not built" };
+		});
+		assert.equal(calls, 1, "one ensure per run");
+		assert.match(textOf(result), /^takeover watch: idlewatch is not built\n/);
+		assert.match(textOf(result), /ERROR: desktop process did not start/, "the run was attempted");
+	});
+
+	test("a working watch adds no note", async () => {
+		const result = await runWith(async () => ({ ok: true }));
+		assert.doesNotMatch(textOf(result), /takeover watch/);
+	});
+
+	test("without an ensure step (takeover off) the result has no note", async () => {
+		const result = await runWith(undefined);
+		assert.doesNotMatch(textOf(result), /takeover watch/);
 	});
 });
 
@@ -317,17 +361,21 @@ describe("desktop_script on the real REPL", { skip: realReady ? false : "compute
  * script; `prelude(windows)` runs the prelude again, as a later call does, with
  * a new allow-list.
  */
-function runtime(api, { guard = true, windows = ["KCalc"] } = {}) {
+function runtime(api, { guard = true, windows = ["KCalc"], limitMs, channel, logs = [] } = {}) {
 	const sandbox = createContext({
 		desktop: api,
 		cua: api,
 		sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 		setTimeout,
+		console: { log: (...args) => logs.push(args.map(String).join(" ")) },
+		...(channel ? { __gcChannel: channel } : {}),
 	});
-	runInContext(buildPrelude(guard, windows), sandbox);
+	const limit = limitMs ?? undefined;
+	runInContext(buildPrelude(guard, windows, limit), sandbox);
 	return {
+		logs,
 		run: (code) => runInContext(`(async () => { ${code} })()`, sandbox),
-		prelude: (next, withGuard = guard) => runInContext(buildPrelude(withGuard, next), sandbox),
+		prelude: (next, withGuard = guard) => runInContext(buildPrelude(withGuard, next, limit), sandbox),
 	};
 }
 
@@ -357,6 +405,8 @@ describe("prelude: check and waitUntil", () => {
 		assert.equal(buildPrelude(false, ["KCalc"]).includes("\n"), false);
 	});
 });
+
+const TOP_HINT_RE = /top-level input needs a window the script has targeted first/;
 
 describe("prelude: window allow-list on input paths", () => {
 	test("reads work everywhere, listed or not", async () => {
@@ -461,11 +511,20 @@ describe("prelude: window allow-list on input paths", () => {
 	];
 
 	for (const call of TOP_INPUTS) {
-		test(`top-level ${call.slice(6, 40)} is refused, with or without a window outside the list focused`, async () => {
-			const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
+		test(`top-level ${call.slice(6, 40)} is refused when the script has not targeted a window`, async () => {
+			const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
 			const run = runtime(fake.desktop, { windows: LIST }).run;
 			const from = fake.rpcs.length;
-			await assert.rejects(run(call), /window not in allow-list: /);
+			// Element selectors are refused first, as "needs a window_id"; the rest need a target.
+			await assert.rejects(run(call), /top-level input needs a window the script has targeted first|needs a window_id/);
+			assert.deepEqual(inputsSince(fake.rpcs, from), [], "nothing was sent");
+		});
+
+		test(`top-level ${call.slice(6, 40)} is refused when the targeted window is outside the list`, async () => {
+			const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+			const run = runtime(fake.desktop, { windows: LIST }).run;
+			const from = fake.rpcs.length;
+			await assert.rejects(run(`await desktop.call('get_app_state', { window_id: ${ZEN.window_id} }); ${call}`), /window not in allow-list|needs a window_id/);
 			assert.deepEqual(inputsSince(fake.rpcs, from), [], "nothing was sent");
 		});
 	}
@@ -480,19 +539,21 @@ describe("prelude: window allow-list on input paths", () => {
 		assert.deepEqual(inputsSince(fake.rpcs, from), []);
 	});
 
-	test("the same top-level input goes through when the focused window is listed", async () => {
-		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+	test("a top-level input goes to the window the script last targeted, focused first", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
 		const run = runtime(fake.desktop, { windows: LIST }).run;
 		const from = fake.rpcs.length;
-		await run("await desktop.hotkey(['Shift']); await desktop.click(3, 4);");
-		const sent = inputsSince(fake.rpcs, from).map((r) => r.tool);
-		assert.deepEqual(sent, ["press_key", "click"]);
+		await run("await desktop.call('get_app_state', { window_id: " + KCALC.window_id + " }); await desktop.hotkey(['Shift']); await desktop.click(3, 4);");
+		const inputs = inputsSince(fake.rpcs, from);
+		assert.deepEqual(inputs.map((r) => r.tool), ["activate_window", "press_key", "click"]);
+		assert.equal(inputs[0].args.window_id, KCALC.window_id, "the focus goes to the target first");
 	});
 
 	test("cua is the same object as desktop, so cua is guarded too", async () => {
 		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
 		const run = runtime(fake.desktop, { windows: LIST }).run;
-		await assert.rejects(run("await cua.hotkey(['Ctrl', 'Shift', 'N'])"), OFF_LIST);
+		await assert.rejects(run("await cua.hotkey(['Ctrl', 'Shift', 'N'])"), TOP_HINT_RE);
+		await assert.rejects(run(`await cua.call('get_app_state', { window_id: ${ZEN.window_id} }); await cua.hotkey(['Ctrl'])`), OFF_LIST);
 		assert.equal(await run("return cua === desktop"), true);
 	});
 
@@ -502,17 +563,21 @@ describe("prelude: window allow-list on input paths", () => {
 		const from = fake.rpcs.length;
 		for (const code of [
 			"await desktop.call('click', { window_id: 3518511013205108, x: 1, y: 1 })",
-			"await desktop.call('press_key', { key: 'Enter' })",
 			"await cua.call('activate_window', { window_id: 3518511013205108 })",
+			"await desktop.call('set_value', { window_id: 3518511013205108, element_index: 0, value: 'x' })",
+			"await desktop.call('perform_action', { window_id: 3518511013205108, element_index: 0 })",
+			"await desktop.call('move_window', { window_id: 3518511013205108, x: 0, y: 0 })",
+			"await desktop.call('resize_window', { window_id: 3518511013205108, width: 9, height: 9 })",
+		]) {
+			await assert.rejects(run(code), OFF_LIST, code);
+		}
+		for (const code of [
+			"await desktop.call('press_key', { key: 'Enter' })",
 			"await desktop.call('type_text', { text: 'x' })",
 			"await desktop.call('scroll', { direction: 'down', pages: 1 })",
 			"await desktop.call('drag', { start_x: 1, start_y: 1, end_x: 2, end_y: 2 })",
-			"await desktop.call('move_window', { window_id: 3518511013205108, x: 0, y: 0 })",
-			"await desktop.call('resize_window', { window_id: 3518511013205108, width: 9, height: 9 })",
-			"await desktop.call('set_value', { window_id: 3518511013205108, element_index: 0, value: 'x' })",
-			"await desktop.call('perform_action', { window_id: 3518511013205108, element_index: 0 })",
 		]) {
-			await assert.rejects(run(code), OFF_LIST, code);
+			await assert.rejects(run(code), TOP_HINT_RE, code);
 		}
 		assert.deepEqual(inputsSince(fake.rpcs, from), [], "no input reached the server");
 	});
@@ -568,22 +633,26 @@ describe("prelude: window allow-list on input paths", () => {
 		await session.run("await (await desktop.window('KCalc')).focus()");
 	});
 
-	test("the gate is installed once: one focus lookup per input, even after many preludes", async () => {
+	test("the gate is installed once: one lookup per step after many preludes", async () => {
 		const fake = fakeDesktop([KCALC]);
 		const session = runtime(fake.desktop, { windows: LIST, guard: false });
 		session.prelude(LIST);
 		session.prelude(LIST);
 		session.prelude(LIST);
+		await session.run("await desktop.call('get_app_state', { window_id: " + KCALC.window_id + " })");
 		const from = fake.rpcs.length;
 		await session.run("await desktop.hotkey(['Shift'])");
 		const tools = fake.rpcs.slice(from).map((r) => r.tool);
-		assert.deepEqual(tools, ["focused_window", "press_key"], "one lookup, one send");
+		assert.deepEqual(tools, ["list_windows", "focused_window", "press_key"], "allow-list check, focus check, one send");
 	});
 
-	test("an input with the focused window missing is refused", async () => {
-		const fake = fakeDesktop([KCALC], { focused: null });
+	test("an input whose target cannot be focused (focus not verified) is refused, and nothing is typed", async () => {
+		const fake = fakeDesktop([KCALC], { focused: null, focusable: false });
 		const run = runtime(fake.desktop, { windows: LIST }).run;
-		await assert.rejects(run("await desktop.hotkey(['Shift'])"), /no window has focus/);
+		await run("await desktop.call('get_app_state', { window_id: " + KCALC.window_id + " })");
+		const from = fake.rpcs.length;
+		await assert.rejects(run("await desktop.hotkey(['Shift'])"), /could not focus the window the script targets \(focus not verified\); no input sent/);
+		assert.equal(inputsSince(fake.rpcs, from).some((r) => r.tool === "press_key"), false);
 	});
 });
 
@@ -632,7 +701,7 @@ describe("prelude: terminal guard (with the allow-list)", () => {
 		const run = runtime(fake.desktop, { windows: ["Konsole"] }).run;
 		const from = fake.rpcs.length;
 		await assert.rejects(run("await desktop.call('press_key', { window_id: 4732136258403296, key: 'Enter' })"), /off limits/);
-		await assert.rejects(run("await desktop.hotkey(['Ctrl', 'L'])"), /off limits/);
+		await assert.rejects(run(`await desktop.call('get_app_state', { window_id: ${KONSOLE.window_id} }); await desktop.hotkey(['Ctrl', 'L'])`), /off limits/);
 		assert.deepEqual(inputsSince(fake.rpcs, from), []);
 	});
 
@@ -646,6 +715,204 @@ describe("prelude: terminal guard (with the allow-list)", () => {
 	test("fails closed when the desktop API is missing", () => {
 		const sandbox = createContext({ desktop: { window() {} } });
 		assert.throws(() => runInContext(buildPrelude(true, ["KCalc"]), sandbox), /desktop API missing: guard not installed/);
+	});
+});
+
+describe("prelude: takeover pause, focus and spans", () => {
+	/**
+	 * A fake of the takeover channel (input/repl-channel.mjs). `replies` are the
+	 * watcher's answers, one per query (the last one repeats). `paused` gives the
+	 * manual flag per check. `queryError` makes every query fail.
+	 */
+	function fakeChannel({ replies = [{ ok: true, state: "idle", last_user: null, remaining: 0 }], paused = [], queryError = null } = {}) {
+		const calls = { queries: [], spans: [], paused: 0 };
+		const left = [...replies];
+		return {
+			calls,
+			span(begin, end) {
+				calls.spans.push([begin, end]);
+				return true;
+			},
+			paused() {
+				calls.paused += 1;
+				return paused.length > 0 ? paused.shift() : false;
+			},
+			async query(request) {
+				calls.queries.push(request);
+				if (queryError) throw queryError;
+				return left.length > 1 ? left.shift() : { ...left[0] };
+			},
+		};
+	}
+
+	const KC_TARGET = `await desktop.call('get_app_state', { window_id: ${KCALC.window_id} });`;
+
+	test("with nothing to wait for: one check (no heartbeat), the input, then one span", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: LIST, channel }).run;
+		await run(`${KC_TARGET} await desktop.hotkey(['Shift']);`);
+		assert.equal(channel.calls.queries.length, 1);
+		assert.equal(channel.calls.queries[0].wait, false, "not waiting: no countdown heartbeat");
+		assert.equal(channel.calls.spans.length, 1, "one injection, one span");
+		const [begin, end] = channel.calls.spans[0];
+		assert.ok(begin <= end && end - begin < 60, "the span is the input call");
+	});
+
+	test("a pause waits until the watcher says go, then the input goes through", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel({
+			replies: [
+				{ ok: true, remaining: 0.45 },
+				{ ok: true, remaining: 0.2 },
+				{ ok: true, remaining: 0 },
+			],
+		});
+		const run = runtime(fake.desktop, { windows: LIST, channel }).run;
+		const from = fake.rpcs.length;
+		const started = Date.now();
+		await run(`${KC_TARGET} await desktop.hotkey(['Shift']);`);
+		assert.ok(Date.now() - started >= 350, "the script waited for the operator");
+		assert.deepEqual(channel.calls.queries.map((q) => q.wait), [false, true, true], "the first check is not a heartbeat; the rest are");
+		assert.deepEqual(inputsSince(fake.rpcs, from).map((r) => r.tool), ["press_key"]);
+	});
+
+	test("the pause counts against the REPL limit: with under 10 s left it ends the script with a clear error", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		// A 10.5 s limit leaves 0.5 s of pause budget: the wait runs out of it at once.
+		const channel = fakeChannel({ replies: [{ ok: true, remaining: 3 }] });
+		const run = runtime(fake.desktop, { windows: LIST, channel, limitMs: 10_500 }).run;
+		const from = fake.rpcs.length;
+		await assert.rejects(run(`${KC_TARGET} await desktop.hotkey(['Shift']);`), /paused by the user; run the script again/);
+		assert.equal(inputsSince(fake.rpcs, from).length, 0, "no input was sent during or after the pause");
+		assert.equal(channel.calls.spans.length, 0, "no span: nothing was injected");
+	});
+
+	test("with the limit far away, the same pause is allowed to run", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel({ replies: [{ ok: true, remaining: 0 }] });
+		const run = runtime(fake.desktop, { windows: LIST, channel, limitMs: 120_000 }).run;
+		await run(`${KC_TARGET} await desktop.hotkey(['Shift']);`);
+		assert.equal(channel.calls.spans.length, 1);
+	});
+
+	test("the budget is the REPL limit minus 10 s, in the prelude", () => {
+		assert.match(buildPrelude(true, ["KCalc"], 90_000), /st\.deadline = Date\.now\(\) \+ 80000;/);
+		assert.match(buildPrelude(true, ["KCalc"]), /st\.deadline = Date\.now\(\) \+ 110000;/);
+	});
+
+	test("a manual pause flag holds the script while it is set, even when the watcher says go", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel({ paused: [true, true, false], replies: [{ ok: true, remaining: 0 }] });
+		const run = runtime(fake.desktop, { windows: LIST, channel }).run;
+		const from = fake.rpcs.length;
+		await run(`${KC_TARGET} await desktop.hotkey(['Shift']);`);
+		assert.equal(channel.calls.queries.length, 3);
+		assert.deepEqual(channel.calls.queries.map((q) => q.manual), [true, true, false]);
+		assert.deepEqual(inputsSince(fake.rpcs, from).map((r) => r.tool), ["press_key"]);
+	});
+
+	test("a manual pause still holds when the watcher is down", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel({ paused: [true, false], queryError: new Error("the takeover watcher is not reachable (ENOENT)") });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: LIST, channel, logs }).run;
+		await run(`${KC_TARGET} await desktop.hotkey(['Shift']); await desktop.hotkey(['Shift']);`);
+		assert.equal(channel.calls.paused, 3, "the flag was read before each check: two for the first input, one for the second");
+		assert.equal(logs.filter((l) => /takeover pause unavailable: the takeover watcher is not reachable/.test(l)).length, 1, "reported once per script");
+	});
+
+	test("a watcher that is down: the script runs without a pause, and says why once", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel({ queryError: new Error("the takeover watcher is not reachable (ENOENT)") });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: LIST, channel, logs }).run;
+		const from = fake.rpcs.length;
+		await run(`${KC_TARGET} await desktop.hotkey(['Shift']); await desktop.hotkey(['Shift']);`);
+		assert.equal(inputsSince(fake.rpcs, from).filter((r) => r.tool === "press_key").length, 2, "both inputs went through");
+		assert.equal(logs.filter((l) => l.startsWith("takeover pause unavailable")).length, 1);
+		assert.equal(channel.calls.spans.length, 2);
+	});
+
+	test("a watcher that reports an error (idlewatch missing) runs the script and says the reason", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel({ replies: [{ ok: false, error: "idlewatch is not built (/x/idlewatch)" }] });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: LIST, channel, logs }).run;
+		await run(`${KC_TARGET} await desktop.hotkey(['Shift']);`);
+		assert.ok(logs.some((l) => l.includes("takeover pause unavailable: idlewatch is not built")));
+	});
+
+	test("no channel in this REPL: the script runs, and the log says so", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: LIST, logs }).run;
+		await run(`${KC_TARGET} await desktop.hotkey(['Shift']);`);
+		assert.ok(logs.some((l) => l.startsWith("takeover pause unavailable: no takeover channel")));
+	});
+
+	test("the channel global is taken and removed: user code cannot see it", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: LIST, channel }).run;
+		assert.equal(await run("return typeof __gcChannel"), "undefined");
+	});
+
+	test("reads never pause and never leave a span", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel({ replies: [{ ok: true, remaining: 5 }] });
+		const run = runtime(fake.desktop, { windows: LIST, channel }).run;
+		await run("await desktop.windows(); await (await desktop.window('KCalc')).state(); await desktop.focused();");
+		assert.equal(channel.calls.queries.length, 0);
+		assert.equal(channel.calls.spans.length, 0);
+	});
+
+	test("every input leaves exactly one span, even when it fails", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: null, focusable: false });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: LIST, channel }).run;
+		await assert.rejects(run(`${KC_TARGET} await desktop.hotkey(['Shift']);`), /could not focus/);
+		assert.equal(channel.calls.spans.length, 1);
+	});
+
+	test("focus moves to the target before the input, and the input follows only after focus is verified", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: ["KCalc", "Zen"], channel }).run;
+		const from = fake.rpcs.length;
+		await run(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 5, y: 5 });`);
+		const tools = inputsSince(fake.rpcs, from).map((r) => r.tool);
+		assert.deepEqual(tools, ["activate_window", "click"]);
+		const seq = fake.rpcs.slice(from).map((r) => r.tool);
+		assert.deepEqual(seq, ["list_windows", "focused_window", "activate_window", "focused_window", "click"], "allow-list, focus check, focus, verify, then the input");
+	});
+
+	test("an input whose window cannot take focus is refused, and the click is not sent", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1, focusable: false });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: ["KCalc", "Zen"], channel }).run;
+		const from = fake.rpcs.length;
+		await assert.rejects(run(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 5, y: 5 });`), /could not focus the window the script targets/);
+		assert.equal(inputsSince(fake.rpcs, from).some((r) => r.tool === "click"), false);
+	});
+
+	test("a window handle's input uses that handle's window, not the last one targeted", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: ["KCalc", "Zen"], channel }).run;
+		const from = fake.rpcs.length;
+		await run(`${KC_TARGET} await desktop.call('click', { window_id: ${ZEN.window_id}, x: 1, y: 1 });`);
+		const activate = inputsSince(fake.rpcs, from).find((r) => r.tool === "activate_window");
+		assert.equal(activate.args.window_id, ZEN.window_id);
+	});
+
+	test("the pause is per input: each input checks again", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: LIST, channel }).run;
+		await run(`${KC_TARGET} await desktop.hotkey(['Shift']); await desktop.click(1, 1); await desktop.hotkey(['Shift']);`);
+		assert.equal(channel.calls.queries.length, 3);
+		assert.equal(channel.calls.spans.length, 3);
 	});
 });
 

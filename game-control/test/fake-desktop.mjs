@@ -146,6 +146,12 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 				const w = state.focused === null ? undefined : windows[state.focused];
 				return { focused_window: w ? listing(w) : null };
 			}
+			case "activate_window": {
+				// Focus moves to the window, unless the fake is told focus cannot be taken.
+				const i = windows.findIndex((x) => x.window_id === args.window_id);
+				if (i >= 0 && options.focusable !== false) state.focused = i;
+				return { ok: true, tool };
+			}
 			case "get_app_state": {
 				const w = windows.find((x) => x.window_id === args.window_id);
 				return { snapshot_id: `snap-${w?.window_id ?? "desktop"}`, window_context: { window_id: w?.window_id ?? null }, accessibility_tree: w ? state.nodes[w.title] ?? [] : [] };

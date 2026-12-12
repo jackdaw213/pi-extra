@@ -63,8 +63,10 @@ Input is refused unless its window matches `windows`.
   `drag`, `move`, `resize`.
 - Element actions need the element's window to match: `click`, `doubleClick`,
   `rightClick`, `setValue`, `type`, `press`, `performAction`.
-- Top-level input (`desktop.click()`, `desktop.hotkey()` and so on) needs the
-  focused window to match. The check reads the focus again at each call.
+- Top-level input (`desktop.click()`, `desktop.hotkey()` and so on) goes to the
+  window the script targeted last. A call that carries a `window_id` (a window
+  handle's `click`, `focus`, `state`, ...) sets the target. The target must match.
+  Without a target, top-level input is refused. See "Takeover pause" for the focus.
 - A match is checked by title or app id at each call. A window that opens
   during the script is checked when it is used.
 
@@ -121,13 +123,14 @@ un-awaited desktop call gets its own hint.
 
 ### Known gaps
 
-- A top-level coordinate click, drag or scroll uses the focused window. It does
-  not check the window under the pointer. A click can reach another window.
+- A top-level input is focused on its target first, and the focus is checked.
+  Coordinate input still lands wherever the pointer is: the target window is
+  focused, but the pointer position is not checked against it.
 - The title match can hit a page title. A tab titled "Kate ..." in a browser
   matches `Kate`. Use distinct names: the app id, or a full window title.
 - The focus check and the send are two steps. Focus can change between them.
-  This applies to top-level input only. Window-targeted input waits for the
-  server to verify focus.
+  The server verifies focus for window-targeted input, and the prelude verifies it
+  before each input.
 - The guard runs in the REPL's own JavaScript heap. A script can read or change
   its state. It stops mistakes. It is not a sandbox. The REPL is not a sandbox
   either.
@@ -147,12 +150,136 @@ Prelude helpers. Each script gets these before its own code:
 - `waitUntil(fn, {timeout = 10000, interval = 250})`: calls `fn` until it
   returns a truthy value. It throws on timeout. An error from `fn` stops the wait.
 
-Tests (from this folder): `npm test`. It runs `node --test test/desktop-script.test.mjs`.
+Tests (from this folder): `npm test`: the Node and Python suites (see "Takeover pause" for the takeover ones).
 Node 22 does not accept a folder as the `--test` argument. The real-REPL tests
 run only when the launcher exists and read the desktop only. The example's
 lookup test skips when KCalc is not open. The other tests use a fake MCP
 server and a fake desktop (`test/fake-desktop.mjs`), so no input reaches the
 desktop.
+
+## Takeover pause
+
+While a `desktop_script` run is going, the operator may use the keyboard or the
+mouse. The run then waits. It resumes 5 s after the last operator input. The pill
+shows the countdown: "No input detected — resuming in N s".
+
+### How it works
+
+- **Idle watch.** `input/idlewatch.c` is a Wayland client. It uses
+  `ext-idle-notify-v1` (protocol version 2, input-idle) with a 200 ms timeout. It
+  prints `<time> input` when input comes after an idle period, and `<time> idle`
+  after 200 ms without input. It is built at extension load into
+  `~/.cache/game-control/bin/idlewatch`, only when missing or older than the source.
+  The build needs gcc, `wayland-scanner`, and pkg-config with `wayland-client` and
+  `wayland-protocols`. The protocol headers are generated into
+  `~/.cache/game-control/build/`, not committed. A failed build turns the pause off
+  and prints the reason on stderr at load.
+- **Our own input.** All input reaches KWin, so ours and the operator's both show
+  as `input`. Every injection is recorded as a span in the journal
+  `/tmp/game-control/takeover.journal`, one JSON line with a begin and an end time:
+  - `input/eis.py` for each op that sends input, and for each batch of ydotool
+    datagrams (`mark` in the `Controller`).
+  - the REPL, around each input call of a `desktop_script` run (`span` in the
+    channel, below).
+  An input event inside a span, or up to `INJECT_GRACE_S` (0.3 s) after it, is ours.
+- **The watcher.** `input/takeover.py` runs one process, started by `ensure` at
+  extension load and before each `desktop_script` run. It runs idlewatch, reads the
+  journal, and answers queries on `/tmp/game-control/takeover.sock`. A query first
+  reads the journal, so a span written before a query always counts. It exits after
+  an hour without a request. The pill datagrams come from the watcher: the
+  countdown, sent each second while the REPL is waiting, and
+  `{"kind":"status","state":"acting"}` when the wait ends.
+- **The REPL.** The REPL worker has no file, socket or `require`. The launcher
+  sets `COMPUTER_USE_LINUX_NODE_BIN` to `~/.cache/game-control/bin/node-repl`, which
+  starts the worker's node with `input/repl-channel-preload.mjs`. The preload gives
+  each REPL context one global, `__gcChannel`, with three functions: `span`,
+  `paused` (the manual flag) and `query` (the watcher). The prelude takes the global
+  and deletes it, so user code cannot see it. Node's `--permission` stays on: the
+  wrapper grants read access to the `input` folder and read/write access to
+  `/tmp/game-control/*`, and nothing else.
+- **The gate.** Before each input call the prelude:
+  1. waits while the watcher says the operator used the input less than 5 s ago,
+     or while `/tmp/game-control/pause` exists (checked before each query);
+  2. focuses the target window if it is not focused, and checks that it is;
+  3. sends the input;
+  4. records the span in the `finally`, so a failed input is recorded too.
+  Reads never wait and never record a span.
+
+### Manual pause
+
+    touch /tmp/game-control/pause     # the next input waits
+    rm /tmp/game-control/pause        # the run goes on
+
+The overlay's Pause button (WP1) is meant to set this flag. Nothing in this package
+sets it yet.
+
+### The budget
+
+The wait counts against the script's timeout (`timeout_s`, at most 120 s). A wait
+that would leave less than 10 s of that limit ends the script with
+`paused by the user; run the script again`. The model can then run it again.
+
+### Fail-soft
+
+- No channel (the launcher is off, or `COMPUTER_USE_LINUX_BIN` is set by you): the
+  script runs with no pause. The log says `takeover pause unavailable: no takeover
+  channel`.
+- The watcher is not running or does not answer: the script runs with no pause, and
+  the log says why (once per script). The result begins with `takeover watch: ...`
+  when the watcher could not be started.
+- idlewatch is missing or exits: the watcher reports `idlewatch is not built` (or
+  the exit status), and the script runs with no pause. idlewatch restarts after 2 s.
+- The compositor offers ext-idle-notify version 1 only, or sends no events: no pause.
+
+### Constants
+
+| Where | Name | Value | Meaning |
+|---|---|---|---|
+| `input/takeover.py` | `IDLE_TIMEOUT_S` | 0.2 | idle after this long without input (passed to idlewatch) |
+| `input/takeover.py` | `INJECT_GRACE_S` | 0.3 | an input event this long after an injection is ours |
+| `input/takeover.py` | `RESUME_S` | 5.0 | resume after this long without operator input |
+| `input/takeover.py` | `WAIT_FRESH_S` | 1.0 | a wait heartbeat older than this is no longer a wait |
+| `desktop-script.ts` | `PAUSE_BUDGET_RESERVE_MS` | 10000 ms | the wait must leave this much of the REPL limit |
+
+### Environment
+
+- `GAME_CONTROL_TAKEOVER=off`: no build, no node wrapper, no watcher.
+- `GAME_CONTROL_IDLEWATCH`: the watcher's idlewatch binary (default: the cache path).
+
+### Limits
+
+- Input that comes within the span, or within 0.3 s after it, is taken as ours.
+  Typing while the script injects is masked for as long as the injection lasts.
+- Continuous input with no 200 ms gap produces no events. The watcher still knows
+  the operator is active (no idle event has come), so the pause holds while the
+  operator types, and the countdown starts when they stop.
+- The watcher follows the first seat the compositor offers.
+- Typing in pi's own terminal is operator input too: a run pauses while you type
+  there. Use `GAME_CONTROL_TAKEOVER=off` to run without the pause.
+- A run stopped in the middle of an input call (timeout, Stop) leaves that call's
+  span unwritten. The next run may then wait up to 5 s for it.
+- Input sent by the package's own tools, outside `desktop_script`, is not marked.
+  The watcher takes it for the operator's, so the next `desktop_script` run waits
+  until 5 s after it. Pointer input in a run is marked by the prelude; keyboard input
+  is marked by the EIS daemon and by the prelude.
+- The pause checks the operator's input only. It does not check what is on screen.
+
+### Checking it live
+
+1. `/reload` pi. Watch stderr for `idlewatch not built`.
+2. `python3 input/takeover.py status` (from `game-control/`): `state` is `idle` or
+   `active`, and `remaining` is 0 with no input in the last 5 s.
+3. Run a `desktop_script` with several inputs and no mouse or keyboard use: no pause.
+4. Run one with the mouse moving: the run waits, and the pill counts down after it stops.
+5. `touch /tmp/game-control/pause`, run a script, `rm` the file: the run waits.
+6. `tail /tmp/game-control/takeover.journal`: one span per input call.
+
+### Tests
+
+`npm test` runs the Node tests (`test/takeover.test.mjs`, and the prelude's pause
+tests in `test/desktop-script.test.mjs`) and the Python tests (`input/test_takeover.py`,
+and the journal marks in `input/test_eis.py`). The tests use fakes: a fake
+idlewatch, a fake channel, a fake desktop. Nothing sends input.
 
 ## host-run: start apps in the normal session
 

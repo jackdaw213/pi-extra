@@ -12,6 +12,7 @@ import socket
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from typing import Any
 
@@ -661,6 +662,79 @@ class KeyCodeTableTests(unittest.TestCase):
         self.assertEqual(eis._CHAR_KEYS["`"][0], eis._EVDEV_KEYS["KEY_GRAVE"])
         self.assertEqual(eis._CHAR_KEYS["/"][0], eis._EVDEV_KEYS["KEY_SLASH"])
         self.assertEqual(eis._CHAR_KEYS["="][0], eis._EVDEV_KEYS["KEY_EQUAL"])
+
+
+class JournalMarkTests(unittest.TestCase):
+    """Every injection is recorded as a takeover span (input/takeover.py), and nothing else is."""
+
+    def setUp(self) -> None:
+        self.spans: list[tuple[float, float]] = []
+        self.backend = FakeBackend()
+        self.controller = eis.Controller(self.backend, mark=lambda b, e: self.spans.append((b, e)))
+
+    def test_injecting_ops_are_recorded_as_spans(self) -> None:
+        self.controller.handle({"op": "key", "code": 30, "action": "tap"})
+        self.controller.handle({"op": "type", "text": "ab"})
+        self.controller.handle({"op": "move_rel", "dx": 1, "dy": 0})
+        self.assertEqual(len(self.spans), 3)
+        for begin, end in self.spans:
+            self.assertLessEqual(begin, end)
+
+    def test_queries_are_not_recorded(self) -> None:
+        for op in ("ping", "status"):
+            self.controller.handle({"op": op})
+        self.assertEqual(self.spans, [])
+
+    def test_a_refused_injection_is_still_recorded(self) -> None:
+        # A refused op sent no key, but recording it costs nothing and keeps the rule simple.
+        self.controller.handle({"op": "key", "code": "not-a-key"})
+        self.assertEqual(len(self.spans), 1)
+
+    def test_a_hold_span_covers_the_hold(self) -> None:
+        self.backend.wait_hook = lambda seconds: time.sleep(seconds)  # the fake does not really wait
+        self.controller.handle({"op": "hold", "keys": ["shift"], "ms": 120})
+        (begin, end), = self.spans
+        self.assertGreaterEqual(end - begin, 0.1)
+
+    def test_a_failing_mark_never_stops_input(self) -> None:
+        def broken(_b: float, _e: float) -> None:
+            raise OSError("disk full")
+
+        controller = eis.Controller(FakeBackend(), mark=broken)
+        reply = controller.handle({"op": "key", "code": 30, "action": "tap"})
+        self.assertTrue(reply["ok"])
+
+    def test_ydotool_datagrams_are_one_span_per_batch(self) -> None:
+        client, server = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            receiver = eis.YdotoolReceiver(server)
+            for etype, code, value in [(eis.EV_KEY, 30, 1), (eis.EV_SYN, eis.SYN_REPORT, 0), (eis.EV_KEY, 30, 0)]:
+                client.send(eis.YDOTOOL_EVENT.pack(0, 0, etype, code, value))
+            self.assertEqual(receiver.drain(self.controller), 3)
+            self.assertEqual(len(self.spans), 1)
+            self.assertEqual(self.backend.events, [("key", 30, True), ("key", 30, False)])
+            self.assertEqual(receiver.drain(self.controller), 0)
+            self.assertEqual(len(self.spans), 1, "an empty drain records nothing")
+        finally:
+            client.close()
+            server.close()
+
+    def test_the_stale_key_watchdog_release_is_recorded(self) -> None:
+        self.controller.ydotool_event(eis.EV_KEY, 30, 1)  # a ydotool client presses a key
+        self.spans.clear()
+        self.controller.release_stale_ydotool(now=time.monotonic() + eis.DGRAM_HOLD_TIMEOUT_S + 1)
+        self.assertEqual(len(self.spans), 1)
+        self.assertEqual(self.backend.events[-1], ("key", 30, False))
+
+    def test_the_daemon_writes_eis_spans_to_the_journal(self) -> None:
+        written: list[tuple[float, float, str]] = []
+        original = eis.append_span
+        eis.append_span = lambda b, e, source, journal=None: written.append((b, e, source))
+        try:
+            eis._journal_mark(1.0, 2.0)
+        finally:
+            eis.append_span = original
+        self.assertEqual(written, [(1.0, 2.0, "eis")])
 
 
 if __name__ == "__main__":
