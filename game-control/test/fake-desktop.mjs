@@ -10,7 +10,8 @@
 // Options (fakeDesktop(windows, options)):
 //   nodes        accessibility nodes per window title (default: NODES)
 //   focusable    false: activate_window never changes the focus
-//   refuseFocus  window ids that activate_window does not focus (a stale duplicate window)
+//   refuseFocus  window ids that activate_window does not focus (a stale duplicate window). A function
+//                (windowId, state) => boolean decides per call (a modal dialog refuses its parent).
 //   size         {width, height} of a window capture (default 1200 x 800)
 //   deviceScale  image pixels per capture pixel (default 1; 2 for a HiDPI screen)
 //   app          an app model: nodes(win, state) gives the tree of a window, and
@@ -150,7 +151,7 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 		title: w.title,
 		app_id: w.app_id,
 		wm_class: w.wm_class,
-		pid: 4242,
+		pid: w.pid ?? 4242,
 		focused: false,
 		hidden: false,
 		backend: "kwin",
@@ -172,7 +173,7 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 			case "activate_window": {
 				// Focus moves to the window, unless the fake is told focus cannot be taken.
 				const i = windows.findIndex((x) => x.window_id === args.window_id);
-				const refused = (options.refuseFocus ?? []).includes(args.window_id);
+				const refused = typeof options.refuseFocus === "function" ? Boolean(options.refuseFocus(args.window_id, state)) : (options.refuseFocus ?? []).includes(args.window_id);
 				if (i >= 0 && options.focusable !== false && !refused) state.focused = i;
 				return { ok: true, tool };
 			}

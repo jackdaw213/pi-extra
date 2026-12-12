@@ -211,15 +211,21 @@ g.waitWindow = async (m, opts) => {
   return hits[0];
 };
 
+// A modal dialog keeps its window from the focus: while one of the same app holds it, win.focus() is refused. That
+// case is named, so the script closes the dialog (or lists it) instead of reading the REPL's refusal.
 g.focusAndCheck = async (win, opts) => {
   const tries = (opts && opts.tries) || 3;
   let last = '';
+  let f = null;
   for (let i = 0; i < tries; i += 1) {
     try { await win.focus(); } catch (e) { last = String((e && e.message) || e).slice(0, 160); }
     await sleep(150 * (i + 1));
-    const f = await d.focused();
+    f = await d.focused();
     if (f && f.window_id === win.window_id) return win;
     last = last || 'focused: ' + (f ? f.title : 'nothing');
+  }
+  if (f && f.window_id !== win.window_id && sameAppAs(f, win)) {
+    throw new Error('focus not on "' + win.title + '": "' + f.title + '", a window of the same app, has it (a dialog is open over it; close that dialog first)');
   }
   throw new Error('focus not on "' + win.title + '" (' + last + ')');
 };
@@ -400,26 +406,86 @@ g.menu = async (win, path, opts) => {
     if (!leaf) throw new Error('menu item "' + leafName + '" not found (' + names.join(' > ') + '). Names here: ' + await menuNames(win));
     return leaf;
   };
+  // The result is a boolean: the check item's state after the action. A plain item (no check state) is chosen, and
+  // the result is true. A state that cannot be read after the click is an error, not a guess.
   const leaf = await reveal();
-  const was = hasState(leaf, 'checked') ? true : hasState(leaf, 'checkable') ? false : null;
+  const checkable = hasState(leaf, 'checkable') || hasState(leaf, 'checked');
+  const was = hasState(leaf, 'checked');
   if (typeof o.set === 'boolean') {
-    if (was === null) {
+    if (!checkable) {
       await win.press('Escape');
       throw new Error('"' + leafName + '" is not a check item');
     }
     if (was === o.set) {
       await win.press('Escape');
-      return { item: leafName, checked: was, changed: false };
+      return was;
     }
   }
   await leaf.click();
   await sleep(300);
-  if (typeof o.set !== 'boolean') return { item: leafName, checked: was, changed: true };
-  const again = await reveal();
+  if (!checkable) return true;
+  // The menu is opened again when the click closed it, the item is read, and the menu is closed with Escape.
+  let again = null;
+  try {
+    again = await reveal();
+  } catch (e) {
+    await win.press('Escape');
+    throw new Error('the checked state of "' + leafName + '" cannot be read after the click: ' + String((e && e.message) || e));
+  }
+  const readable = hasState(again, 'checkable') || hasState(again, 'checked');
   const now = hasState(again, 'checked');
   await win.press('Escape');
-  if (now !== o.set) throw new Error('"' + leafName + '" is ' + (now ? 'on' : 'off') + ' after the click; wanted ' + (o.set ? 'on' : 'off'));
-  return { item: leafName, checked: now, changed: true };
+  if (!readable) throw new Error('the checked state of "' + leafName + '" cannot be read after the click (the item shows no check state)');
+  if (typeof o.set === 'boolean' && now !== o.set) throw new Error('"' + leafName + '" is ' + (now ? 'on' : 'off') + ' after the click; wanted ' + (o.set ? 'on' : 'off'));
+  return now;
+};
+
+// The window's editor: the editable text area that is shown and largest (else the largest editable one; a tie goes to
+// the focused one). Kate's editor has no bounds and no showing state, so it is picked as the only editable text area.
+const EDITOR_ROLES = ['text', 'entry', 'text box', 'document text', 'editable text', 'password text'];
+const editorOf = (nodes) => {
+  const eds = nodes.filter((n) => EDITOR_ROLES.indexOf(norm(n.role)) >= 0 && hasState(n, 'editable'));
+  if (!eds.length) return null;
+  const shown = eds.filter((n) => hasState(n, 'showing') || hasState(n, 'visible'));
+  const pool = shown.length ? shown : eds;
+  const area = (n) => (n.bounds ? n.bounds.width * n.bounds.height : 0);
+  return pool.slice().sort((a, b) => (area(b) - area(a)) || (Number(hasState(b, 'focused')) - Number(hasState(a, 'focused'))))[0];
+};
+// The character count the text interface reports (Kate reports it without the text), or null.
+const countOf = (n) => (n.text && typeof n.text === 'object' && typeof n.text.character_count === 'number' ? n.text.character_count : null);
+const occurrences = (s, t) => (s ? s.split(t).length - 1 : 0);
+// Types text into the window's editor. The editor is clicked when it has bounds, the text is typed into the window (the
+// focus is on the editor), and the result is checked: the editor's text holds one more copy of the text, or its character
+// count grew, or the window title changed (Kate marks a changed document with a star). Otherwise it throws.
+g.typeInto = async (win, text, opts) => {
+  const o = opts || {};
+  const want = text === undefined || text === null ? '' : String(text);
+  if (!want) throw new Error('typeInto needs some text');
+  const timeout = o.timeout === undefined ? 5000 : o.timeout;
+  await g.focusAndCheck(win);
+  let seen = [];
+  const el = await pollFor(async () => { seen = await treeOf(win); return editorOf(seen); }, timeout);
+  if (!el) throw new Error('no editable text area in "' + win.title + '". Names here: ' + namesHere(seen, null));
+  const snapshot = async () => {
+    const e = editorOf(await treeOf(win));
+    const me = await winById(win.window_id);
+    return { text: e ? textOf(e) : null, count: e ? countOf(e) : null, title: me ? String(me.title) : String(win.title) };
+  };
+  const before = await snapshot();
+  if (el.bounds) await el.click();
+  await sleep(200);
+  await win.type(want);
+  const end = Date.now() + (o.verifyMs === undefined ? 4000 : o.verifyMs);
+  let now = before;
+  for (;;) {
+    await sleep(300);
+    now = await snapshot();
+    if (now.text !== null && occurrences(now.text, want) > occurrences(before.text, want)) return { typed: want, verified: 'text' };
+    if (before.count !== null && now.count !== null && now.count > before.count) return { typed: want, verified: 'count' };
+    if (now.title !== before.title) return { typed: want, verified: 'title' };
+    if (Date.now() >= end) break;
+  }
+  throw new Error('typeInto: the text did not show in "' + win.title + '" (the editor text, its count and the title did not change; the title is "' + now.title + '")');
 };
 
 g.saveAs = async (win, path, opts) => {
@@ -431,8 +497,7 @@ g.saveAs = async (win, path, opts) => {
   const before = await g.windowIds();
   await win.hotkey('Ctrl+S');
   // The dialog is new, has "save" in its title, and belongs to the same app as the document.
-  const sameApp = (w) => (w.app_id || '') === (win.app_id || '') && (w.pid === undefined || win.pid === undefined || w.pid === win.pid);
-  const dlg = await pollFor(async () => (await d.windows()).find((w) => before.indexOf(w.window_id) < 0 && /save/i.test(String(w.title || '')) && sameApp(w)) || null, 1500);
+  const dlg = await pollFor(async () => (await d.windows()).find((w) => before.indexOf(w.window_id) < 0 && /save/i.test(String(w.title || '')) && sameAppAs(w, win)) || null, 1500);
   if (dlg) {
     await g.focusAndCheck(dlg, { tries: 2 }).catch(() => null);
     await dlg.press('Control+a');
@@ -523,9 +588,28 @@ g.dolphinRename = async (win, from, to, opts) => {
   }
 };
 
+// A Create New Folder dialog that an earlier run left open holds the focus (a modal dialog keeps its window from the
+// focus), so the folder cannot start. When the task names that dialog, it is cancelled with Escape first.
+const closeLeftover = async (win, title) => {
+  const left = (await d.windows()).find((w) => w.window_id !== win.window_id && title.test(String(w.title || '')) && sameAppAs(w, win));
+  if (!left) return null;
+  try {
+    await g.focusAndCheck(left, { tries: 2 });
+    await left.press('Escape');
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/not in allow-list/.test(msg)) throw new Error('"' + left.title + '" is still open from an earlier run and holds the focus: add its title to windows, so this run can close it. ' + msg);
+    throw e;
+  }
+  const gone = await pollFor(async () => !(await winById(left.window_id)), 3000);
+  if (!gone) throw new Error('"' + left.title + '" did not close after Escape');
+  console.log('closed "' + left.title + '" left open by an earlier run');
+  return left.title;
+};
 g.dolphinNewFolder = async (win, name, opts) => {
   const o = opts || {};
   const timeout = o.timeout === undefined ? 5000 : o.timeout;
+  await closeLeftover(win, /create new folder/i);
   await g.focusAndCheck(win);
   const since = await g.windowIds();
   await win.hotkey(['Control', 'Shift', 'N']);
@@ -880,6 +964,7 @@ const addHelpers = (w) => {
     expectText: (text, opts) => g.expectText(w, text, opts),
     dolphinRename: (from, to, opts) => g.dolphinRename(w, from, to, opts),
     dolphinNewFolder: (name, opts) => g.dolphinNewFolder(w, name, opts),
+    typeInto: (text, opts) => g.typeInto(w, text, opts),
     focusAndCheck: (opts) => g.focusAndCheck(w, opts),
     shot: (opts) => g.shot(Object.assign({}, opts || {}, { win: w })),
   };
@@ -927,7 +1012,7 @@ if (!d.__gcHandles) {
     d[key] = async (q) => addHelpers(await prev(q));
   }
 }
-const HELPER_NAMES = ['waitWindow', 'focusAndCheck', 'dialog', 'clickByName', 'fill', 'menu', 'expectText', 'saveAs', 'dolphinRename', 'dolphinNewFolder', 'shot', 'changed', 'show', 'windowIds', 'look', 'clickTree'];
+const HELPER_NAMES = ['waitWindow', 'focusAndCheck', 'dialog', 'clickByName', 'fill', 'menu', 'expectText', 'saveAs', 'dolphinRename', 'dolphinNewFolder', 'typeInto', 'shot', 'changed', 'show', 'windowIds', 'look', 'clickTree'];
 for (const name of HELPER_NAMES) setOwn(d, name, g[name]);
 `;
 

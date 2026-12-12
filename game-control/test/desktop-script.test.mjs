@@ -725,6 +725,98 @@ describe("prelude: window allow-list on input paths", () => {
 	});
 });
 
+describe("prelude: a dialog of a listed app that opens during the run is allowed", () => {
+	const PARENT = { window_id: 501, title: "cul-test — Dolphin", app_id: "org.kde.dolphin", wm_class: "org.kde.dolphin" };
+	const DIALOG = { window_id: 502, title: "Create New Folder — Dolphin", app_id: "org.kde.dolphin", wm_class: "org.kde.dolphin" };
+	/** The parent's Ctrl+Shift+N opens `opened` (a window object) and makes it the focus. */
+	function appOpening(windows, opened, nodesOf = (w) => (w.window_id === DIALOG.window_id ? [{ index: 0, role: "dialog", name: DIALOG.title }] : [{ index: 0, role: "frame", name: w.title }])) {
+		return {
+			nodes: nodesOf,
+			onInput({ tool, args, state }) {
+				if (tool === "press_key" && args.key === "Control+Shift+N") {
+					windows.push(opened);
+					state.focused = windows.length - 1;
+				}
+				return { ok: true, tool };
+			},
+		};
+	}
+	const NOTE = "allowed dialog: Create New Folder — Dolphin (same app as cul-test — Dolphin)";
+
+	test("the model's own code can send input to the dialog, and the result notes it once", async () => {
+		const windows = [PARENT];
+		const fake = fakeDesktop(windows, { focused: 0, app: appOpening(windows, DIALOG) });
+		const session = runtime(fake.desktop, { windows: ["cul-test"] });
+		const from = fake.rpcs.length;
+		await session.run("const p = await desktop.window('cul-test'); await p.hotkey(['Control', 'Shift', 'N']); const d = await desktop.window('Create New Folder'); await d.press('Escape'); await d.press('Escape');");
+		assert.ok(inputsSince(fake.rpcs, from).some((r) => r.tool === "press_key" && r.args.window_id === DIALOG.window_id), "the dialog got the key");
+		assert.equal(session.logs.filter((l) => l === NOTE).length, 1, "noted once");
+	});
+
+	test("a dialog that existed before the run is not allowed: it was not opened by this run", async () => {
+		const windows = [PARENT, DIALOG];
+		const fake = fakeDesktop(windows, { focused: 0, app: appOpening(windows, DIALOG) });
+		const run = runtime(fake.desktop, { windows: ["cul-test"] }).run;
+		const from = fake.rpcs.length;
+		await assert.rejects(run("const d = await desktop.window('Create New Folder'); await d.press('Escape')"), /window not in allow-list: Create New Folder — Dolphin \(allowed: cul-test\)/);
+		assert.deepEqual(inputsSince(fake.rpcs, from), [], "nothing was sent");
+	});
+
+	test("a dialog opened in an earlier run is not allowed in the next run", async () => {
+		const windows = [PARENT];
+		const fake = fakeDesktop(windows, { focused: 0, app: appOpening(windows, DIALOG) });
+		const session = runtime(fake.desktop, { windows: ["cul-test"] });
+		await session.run("const p = await desktop.window('cul-test'); await p.hotkey(['Control', 'Shift', 'N']); await (await desktop.window('Create New Folder')).press('Escape')");
+		session.prelude(["cul-test"]);
+		await assert.rejects(session.run("await (await desktop.window('Create New Folder')).press('Escape')"), /window not in allow-list: Create New Folder/);
+	});
+
+	test("a new window of the same app that is not a dialog is refused", async () => {
+		const second = { window_id: 503, title: "Second window — Dolphin", app_id: "org.kde.dolphin", wm_class: "org.kde.dolphin" };
+		const windows = [PARENT];
+		const fake = fakeDesktop(windows, { focused: 0, app: appOpening(windows, second) });
+		const run = runtime(fake.desktop, { windows: ["cul-test"] }).run;
+		await run("await desktop.window('cul-test').then((p) => p.hotkey(['Control', 'Shift', 'N']))");
+		await assert.rejects(run("await (await desktop.window('Second window')).press('Escape')"), /window not in allow-list: Second window — Dolphin/);
+	});
+
+	test("a dialog of another app is refused, even when it opened during the run", async () => {
+		const other = { window_id: 504, title: "Save changes? — Other", app_id: "org.other.app", wm_class: "org.other.app" };
+		const windows = [PARENT];
+		const fake = fakeDesktop(windows, { focused: 0, app: appOpening(windows, other, () => [{ index: 0, role: "dialog", name: other.title }]) });
+		const run = runtime(fake.desktop, { windows: ["cul-test"] }).run;
+		await run("await desktop.window('cul-test').then((p) => p.hotkey(['Control', 'Shift', 'N']))");
+		await assert.rejects(run("await (await desktop.window('Save changes')).press('Escape')"), /window not in allow-list: Save changes\? — Other/);
+	});
+
+	test("a dialog of the same app name but another process (pid) is refused", async () => {
+		const elsewhere = { ...DIALOG, pid: 99999 };
+		const windows = [PARENT];
+		const fake = fakeDesktop(windows, { focused: 0, app: appOpening(windows, elsewhere) });
+		const run = runtime(fake.desktop, { windows: ["cul-test"] }).run;
+		await run("await desktop.window('cul-test').then((p) => p.hotkey(['Control', 'Shift', 'N']))");
+		await assert.rejects(run("await (await desktop.window('Create New Folder')).press('Escape')"), /window not in allow-list: Create New Folder — Dolphin/);
+	});
+
+	test("a terminal is never allowed this way, even as a dialog of a listed terminal", async () => {
+		const rename = { window_id: 505, title: "Rename Tab", app_id: "org.kde.konsole", wm_class: "org.kde.konsole" };
+		const windows = [KONSOLE];
+		const fake = fakeDesktop(windows, { focused: 0, app: appOpening(windows, rename, () => [{ index: 0, role: "dialog", name: rename.title }]) });
+		const run = runtime(fake.desktop, { guard: false, windows: ["systemd-run"] }).run;
+		await run("await desktop.window('systemd-run').then((p) => p.hotkey(['Control', 'Shift', 'N']))");
+		await assert.rejects(run("await (await desktop.window('Rename Tab')).press('Escape')"), /window not in allow-list: Rename Tab/);
+	});
+
+	test("the title of a listed window is matched with runs of spaces as one space", async () => {
+		const spaced = { window_id: 601, title: "Welcome  — Kate", app_id: "org.kde.kate", wm_class: "org.kde.kate" };
+		const fake = fakeDesktop([spaced]);
+		const run = runtime(fake.desktop, { windows: ["Welcome — Kate"] }).run;
+		const from = fake.rpcs.length;
+		await run(`await desktop.call('activate_window', { window_id: ${spaced.window_id} })`);
+		assert.deepEqual(inputsSince(fake.rpcs, from).map((r) => r.tool), ["activate_window"]);
+	});
+});
+
 describe("prelude: terminal guard (with the allow-list)", () => {
 	const TERM_WINDOW = (title, appId, wmClass = appId, id = title.length) => ({ window_id: id, title, app_id: appId, wm_class: wmClass });
 

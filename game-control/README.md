@@ -94,8 +94,15 @@ Input is refused unless its window matches `windows`.
   window the script targeted last. A call that carries a `window_id` (a window
   handle's `click`, `focus`, `state`, ...) sets the target. The target must match.
   Without a target, top-level input is refused. See "Takeover pause" for the focus.
-- A match is checked by title or app id at each call. A window that opens
-  during the script is checked when it is used.
+- A match is checked by title or app id at each call. A title matches with each run
+  of spaces counted as one space. A window that opens during the script is checked
+  when it is used.
+- A dialog that opens during the run is allowed too, as the result notes it once
+  (`allowed dialog: <title> (same app as <listed title>)`). Its window must be of the
+  same app as a listed window (the same app id, and the same pid when both report
+  one), not a terminal, and its accessibility tree must have a dialog, alert or file
+  chooser node named as its title. A window that was open before the run is not
+  allowed this way. A dialog of another app is refused.
 
 A refused call throws before anything is sent:
 
@@ -235,7 +242,8 @@ Prelude helpers. Each script gets these before its own code:
 - `waitUntil(fn, {timeout = 10000, interval = 250})`: calls `fn` until it
   returns a truthy value. It throws on timeout. An error from `fn` stops the wait.
 - The helper library (`waitWindow`, `clickByName`, `fill`, `menu`, `saveAs`,
-  `dolphinRename`, `dolphinNewFolder`, `expectText`, `shot`, `changed`, `show`, ...).
+  `dolphinRename`, `dolphinNewFolder`, `typeInto`, `expectText`, `shot`, `changed`,
+  `show`, ...).
   See "Helpers and region screenshots".
 
 Tests (from this folder): `npm test`: the Node and Python suites (see "Takeover pause" for the takeover ones).
@@ -386,14 +394,15 @@ Each is documented in one line in the tool description.
 | `waitWindow(m, {timeout})` | the first window that matches (title, app id, RegExp or function), polled | `desktop.window(/re/)` returned the first window: sl01 #2–3 read Zen's tree for KCalc. Five waitFor or waitUntil timeouts in the set |
 | `windowIds()` | the ids of all windows, to take a "since" snapshot | sl02/sl03: a second "Save File" or "Create New Folder" window was picked up |
 | `dialog(m, {since, timeout})` | a new window that matches; the one that takes focus wins | sl02: two copies of "Save File — Kate", one of them stale |
-| `focusAndCheck(win, {tries})` | focus and verify with `desktop.focused()`, retried | sl03 #3, sl05 #4: focus not on the exact window |
+| `focusAndCheck(win, {tries})` | focus and verify with `desktop.focused()`, retried. A modal dialog of the same app keeps its parent from the focus, and the error names that dialog | sl03 #3, sl05 #4: focus not on the exact window; p303: the focus error with a dialog open |
 | `clickByName(win, name, {role})` | the visible node with that name, re-read before the click; retries once on a stale snapshot | sl05 #4: "snapshot_id is not the cached snapshot"; sl07 #8 and sl08 #10: "KWin element coordinate mapping failed" |
 | `fill(win, {Label: 'text' or true/false})` | fields and check boxes; each value is written, read back, and retried by click, select-all and type; returns `ok` or `unverified` per field | sl07 #6: `setValue` returned success but the text did not match; sl07 needed 22 calls for one form, with 6 screenshots |
 | `expectText(win, text)` | the text in the window title or in any tree node, else an error with the title | sl07 #21 read the result by a regex over the whole tree; sl06 checked the title and a heading |
-| `menu(win, ['View', 'Show Line Numbers'], {set})` | the path of menu names; with `set`, the check state is read back and the item is clicked only when it must change | sl05: 7 calls; #2 a waitFor timeout, #4 a stale snapshot; #5 ran 13 s and returned `{}` (the states were lost) |
+| `menu(win, ['View', 'Show Line Numbers'], {set})` | the path of menu names; returns a boolean, the check item's state after the action (read back with the menu opened again, then Escape). With `set`, the item is clicked only when it must change, and a mismatch throws. A plain item is chosen and returns true. A state that cannot be read throws | sl05: 7 calls; #2 a waitFor timeout, #4 a stale snapshot; #5 ran 13 s and returned `{}` (the states were lost); p305: the result was an object, not `true` |
 | `saveAs(win, path)` | Ctrl+S, the dialog of the same app, type the path, read it back, Return, overwrite if asked, check the title | sl02: 22 calls, 380 s, a 120 s timeout in the Save dialog |
 | `dolphinRename(win, from, to)` | select, F2, replace the name, Return; checks that the old name is gone | sl04: 14 calls, 2 errors, a `waitFor` that timed out |
-| `dolphinNewFolder(win, name)` | Ctrl+Shift+N, the New Folder dialog, the name, OK; checks that the dialog closed | sl03 #3: `focus not verified`; sl03 #4 needed the dialog's title in `windows` |
+| `dolphinNewFolder(win, name)` | Ctrl+Shift+N, the New Folder dialog, the name, OK; checks that the dialog closed. A New Folder dialog an earlier run left open holds the focus, so it is cancelled first when it is listed | sl03 #3: `focus not verified`; sl03 #4 needed the dialog's title in `windows`; p303: the leftover dialog made the next run's focus fail |
+| `typeInto(win, text)` | the editor (the editable text area that is shown and largest, else the only one), clicked when it has bounds, then the text typed into the window; checked by the editor's text, its character count, or the title (Kate's star) | p302: `setValue` on Kate's editor failed; `findAll({role: 'text'})[0]` was not clickable |
 | `shot`, `changed`, `show` | screenshot files and pixel checks (below) | sl04/sl07/sl08: 18 images went into the model |
 
 `clickByName` matches a name exactly first, then ignoring case, and only then as a
@@ -419,7 +428,7 @@ handle from `desktop.window()`, `desktop.windows()`, `desktop.focused()`,
 `waitWindow()` or `dialog()` has `win.fill(values)`, `win.menu(path, opts)`,
 `win.saveAs(path)`, `win.clickByName(name, opts)`, `win.expectText(text)`,
 `win.shot(opts)`, `win.look(opts)`, `win.clickTree(x, y)`, `win.dolphinRename(a, b)`,
-`win.dolphinNewFolder(name)` and `win.focusAndCheck()`. The window is the handle's own.
+`win.dolphinNewFolder(name)`, `win.typeInto(text)` and `win.focusAndCheck()`. The window is the handle's own.
 The methods use the same gated calls, so the allow-list and the terminal guard apply.
 They do not appear in the handle's JSON.
 
@@ -523,10 +532,11 @@ pixel ops on real Pillow images in a temporary shots folder: a diff in a box, a
 symlink out of the folder, a crop that refuses to replace a file, and the watcher's
 dispatch. No test sends input or captures the real desktop.
 
-`test/desktop-script.test.mjs` (207 tests, 1 skipped without the launcher) covers the `windows` parameter, the `label` parameter, the window allow-list,
-the takeover pause, `autoAwait` (each rule, the compile check, the line count), the
+`test/desktop-script.test.mjs` (217 tests, 1 skipped without the launcher) covers the `windows` parameter, the `label` parameter, the window allow-list
+(including a dialog of a listed app that opens during the run), the takeover pause, `autoAwait` (each rule, the compile check, the line count), the
 send list (the last three files, a failed run, markers taken out of the logs), `show`
-inputs, and the `tool_call` block for shot files.
+inputs, and the `tool_call` block for shot files. `test/helpers.test.mjs` (143 tests) runs the helpers
+against the fake desktop: the Dolphin New Folder flow (a leftover dialog), focus, `menu`'s boolean, and `typeInto`.
 
 ## host-run: start apps in the normal session
 

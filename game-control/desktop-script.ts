@@ -18,6 +18,8 @@
  * - Screenshots are files in <state dir>/shots. The images a run sends (shot, show, and
  *   the screenshots the script takes itself) come back in its result, at most three;
  *   the REPL's own image attachments do not.
+ * - A dialog that opens during the run from the same app as a listed window (same app id and pid) is
+ *   allowed too, once it is checked to be a dialog. Terminals are never allowed this way.
  * - Before each input the prelude waits while the operator is using the input
  *   (the takeover pause), focuses the target window and checks the focus, then
  *   sends the input and records its span. See takeover-setup.ts and the README.
@@ -61,31 +63,32 @@ export const DESCRIPTION = [
 	"Run ONE JavaScript plan on the KDE desktop: the whole task, one call.",
 	"",
 	"Rules:",
-	"- windows: only the windows the task names, and a dialog it opens by its title. Other windows refuse input. Reads are free.",
-	"- await every desktop call (a missing await is added for you; the result says so). win.title is a property, not a method.",
+	"- windows: only the windows the task names, and a dialog that opens during the run from one of them (noted in the result). Other windows refuse input. Reads are free.",
+	"- await every desktop call (a missing await is added, and the result says so). win.title is a property, not a method.",
 	"- Matchers {role, name, text, state}: case-insensitive substrings (exactName, exactRole: exact). No wildcards. Menu, label and list items need {interactive_only: false}.",
-	"- Find a window with waitWindow('part of the title or app id'): desktop.window(/re/) needs an exact match.",
-	"- Top-level input (desktop.click, hotkey) goes to the last window handle used: name one first.",
+	"- Find a window: waitWindow('part of the title or app id'); desktop.window(/re/) needs an exact match.",
+	"- Top-level input (desktop.click, hotkey) goes to the last window used: name one first.",
 	"- check(cond, msg) throws msg if cond is false. End with return {...}. Terminal windows are off limits. Runs stop at 120 s.",
 	"",
 	"Recipes: use these helpers FIRST; write low-level steps only when no helper fits or the helper failed (its error lists what it saw).",
 	"- save a file: await saveAs(win, '/path/file.txt')",
 	"- menu item on/off: await menu(win, ['View', 'Show Line Numbers'], {set: true})",
 	"- fill a form: await fill(win, {Name: 'Ada', 'I agree': true}); then await clickByName(win, 'Send')",
+	"- type into the editor: await typeInto(win, 'text'); it checks the text landed.",
 	"- rename in Dolphin: await dolphinRename(win, 'a.txt', 'b.txt'); new folder: await dolphinNewFolder(win, 'x')",
-	"- see the window: return await look(win) (text outline), or await shot({win}) (the image comes back in this result)",
-	"- click an element: await clickByName(win, 'OK') or el.click(); a point from el.bounds: await clickTree(win, x, y)",
-	"- Images from shot() and win.screenshot() come back in the result (the last 3). Do not read or present a shot file.",
+	"- see: return await look(win) (text outline), or await shot({win}) (the image comes back in the result)",
+	"- click: await clickByName(win, 'OK') or el.click(); a point from el.bounds: await clickTree(win, x, y)",
+	"- shot() and win.screenshot() images come back in the result (the last 3); never read or present a shot file.",
 	"",
-	"Helpers (each waits and retries; each reads the tree before it acts):",
+	"Helpers (each waits, retries and reads the tree first):",
 	"- waitWindow(m, {timeout}) -> win. dialog(m, {since: await windowIds()}) -> win. focusAndCheck(win).",
-	"- clickByName(win, name, {role}). fill(win, {Label: 'text' | true/false}) -> ok | unverified per field.",
-	"- menu(win, path, {set}) -> checked. expectText(win, text) throws unless the title or tree has it.",
+	"- clickByName(win, name, {role}). fill(win, {Label: 'text' | true/false}) -> ok | unverified.",
+	"- menu(win, path, {set}) -> true|false (check item's state after). expectText(win, text) throws unless the title or tree has it.",
 	"- shot({win, region, scale, afterMs}) -> {file}. show(file or shot result) sends an image. changed(win, region, fn) -> true/false.",
-	"- look(win, {role, max}) -> text outline. clickTree(win, x, y): a point in tree coordinates.",
-	"Verify with text first: expectText, window titles, names and states. Use shot and changed only when text cannot tell.",
+	"- look(win, {role, max}) -> text outline. clickTree(win, x, y): a tree point.",
+	"Verify with text first (expectText, titles, names, states); shot, changed only when text cannot tell.",
 	"",
-	"API: desktop.windows()|focused(); win.focus|find|findAll|waitFor(m, {timeoutMs}); el.click|setValue(v)|type(t)|press(k); win.type|hotkey(keys). Helpers: check, waitUntil(fn), sleep(ms). More: return desktop.help().",
+	"API: desktop.windows()|focused(); win.focus|find|findAll|waitFor(m, {timeoutMs}); el.click|setValue(v)|type(t)|press(k); win.type|hotkey(keys). Helpers: check, waitUntil(fn), sleep(ms). More: desktop.help().",
 	"",
 	"Example (windows: [\"KCalc\"]):",
 	"// bash first: host-run kcalc",
@@ -119,6 +122,17 @@ const NO_CHANNEL_NOTE = "takeover pause unavailable: no takeover channel in this
 const TOP_HINT = "top-level input needs a window the script has targeted first: use a window handle (const win = await desktop.window(...); then win.click(...)).";
 
 /**
+ * Identity lines, top level of the prelude (outside the gate block), so the helpers use the same
+ * test for "the same app". A window is the same app as another when its app ids match and, when both
+ * have a pid, the pids match too (sameAppAs).
+ */
+const IDENTITY_LINES = [
+	"const lc = (s) => String(s === undefined || s === null ? '' : s).toLowerCase();",
+	"const squeezeKey = (s) => lc(s).split(' ').filter((p) => p !== '').join(' ');",
+	"const sameAppAs = (x, w) => { const xa = String(x.app_id || ''); const wa = String(w.app_id || ''); if (xa && wa && xa !== wa) return false; if (x.pid !== undefined && x.pid !== null && w.pid !== undefined && w.pid !== null) return x.pid === w.pid; return xa !== '' && xa === wa; };",
+];
+
+/**
  * Guard lines, run in the same REPL call as the user's code. Every desktop call
  * reaches api.call(tool, args): the RPC that window handles, element handles,
  * the top-level input functions, clickAll, fillForm and desktop.call() all use.
@@ -133,19 +147,24 @@ const TOP_HINT = "top-level input needs a window the script has targeted first: 
  * handle's window_id, or for top-level input the window the script last targeted.
  */
 const GATE_LINES = [
-	"const lc = (s) => String(s === undefined || s === null ? '' : s).toLowerCase();",
 	"const INPUT = new Set(['click', 'type_text', 'press_key', 'perform_action', 'set_value', 'scroll', 'drag', 'activate_window', 'move_window', 'resize_window']);",
 	"const READ = new Set(['list_windows', 'focused_window', 'list_apps', 'doctor', 'get_app_state', 'get_tree_page', 'screenshot', 'setup_accessibility', 'setup_window_targeting']);",
 	"const TARGET = ['element_index', 'element_identifier', 'name', 'role', 'states', 'title', 'app_id', 'wm_class', 'pid', 'window_title', 'app_name_or_bundle_identifier', 'tty', 'terminal_pid', 'terminal_command', 'terminal_cwd', 'browser_tab', 'snapshot_id'];",
 	"const notListed = (what) => new Error('window not in allow-list: ' + what + ' (allowed: ' + (st.allow || []).join(', ') + '). tip: use a short stable part of the title or the app id (e.g. \"org.kde.kate\")');",
-	"const judge = (w) => { if (GUARD_TERM && isTerm(w)) throw new Error(OFF + ' (' + (w.app_id || w.wm_class || 'unknown app') + ')'); if (!st.allow.some((p) => lc(w.title).includes(lc(p)) || lc(w.app_id).includes(lc(p)))) throw notListed(String(w.title || w.app_id || 'unknown window')); };",
-	"const judgeId = async (wid) => { const res = await st.origCall('list_windows', {}); const w = ((res && res.windows) || []).find((x) => x.window_id === wid); if (!w) throw notListed('window ' + wid + ' is not on the desktop'); judge(w); return w; };",
+	"const DLG_ROLE = /dialog|alert|file chooser/;",
+	"const listed = (w) => st.allow.some((p) => squeezeKey(w.title).indexOf(squeezeKey(p)) >= 0 || lc(w.app_id).indexOf(lc(p)) >= 0);",
+	"const isDialogWin = async (w) => { try { const res = await st.origCall('get_app_state', { window_id: w.window_id, interactive_only: false, include_screenshot: false, max_nodes: 10000 }); const nodes = (res && res.accessibility_tree) || []; const want = squeezeKey(w.title); return nodes.some((n) => !!n && DLG_ROLE.test(lc(n.role)) && squeezeKey(n.name) === want); } catch (e) { return false; } };",
+	"const newDialogOf = async (w, list) => { if (st.dlgOk[w.window_id]) return true; if (!st.baseline || st.baseline.indexOf(w.window_id) >= 0 || isTerm(w)) return false; const parent = list.find((x) => x.window_id !== w.window_id && !isTerm(x) && listed(x) && sameAppAs(x, w)); if (!parent || !(await isDialogWin(w))) return false; st.dlgOk[w.window_id] = true; console.log('allowed dialog: ' + String(w.title) + ' (same app as ' + String(parent.title) + ')'); return true; };",
+	"const judge = async (w, list) => { if (GUARD_TERM && isTerm(w)) throw new Error(OFF + ' (' + (w.app_id || w.wm_class || 'unknown app') + ')'); if (listed(w) || (await newDialogOf(w, list))) return; throw notListed(String(w.title || w.app_id || 'unknown window')); };",
+	"const judgeId = async (wid) => { const res = await st.listWindows(); const list = (res && res.windows) || []; const w = list.find((x) => x.window_id === wid); if (!w) throw notListed('window ' + wid + ' is not on the desktop'); await judge(w, list); return w; };",
 	"const gate = async (tool, args) => { const a = args && typeof args === 'object' ? args : {}; const has = a.window_id !== undefined && a.window_id !== null; if (READ.has(tool)) { if (has) st.lastTarget = a.window_id; return; } if (!INPUT.has(tool)) throw new Error('tool not allowed in desktop_script: ' + String(tool)); if (!Array.isArray(st.allow) || st.allow.length === 0) throw notListed(String(tool)); if (has) { await judgeId(a.window_id); st.lastTarget = a.window_id; return; } if (TARGET.some((k) => a[k] !== undefined && a[k] !== null)) throw notListed(String(tool) + ' needs a window_id'); if (st.lastTarget === null || st.lastTarget === undefined) throw new Error(" + JSON.stringify(TOP_HINT) + "); await judgeId(st.lastTarget); };",
 	"const gcNote = (msg) => { if (!st.noted) { st.noted = true; console.log(msg); } };",
 	"st.gcPause = async () => { const ch = st.channel; if (!ch) { gcNote(" + JSON.stringify(NO_CHANNEL_NOTE) + "); return; } let heartbeat = false; for (;;) { const manual = ch.paused(); let reply; try { reply = await ch.query({ op: 'check', wait: heartbeat, manual, pill: !!st.pillShown }); } catch (err) { reply = { ok: false, error: String((err && err.message) || err) }; } if (!reply || typeof reply !== 'object') reply = { ok: false, error: 'bad reply' }; if (reply.ok === false) gcNote('takeover pause unavailable: ' + String(reply.error || 'no answer')); const takeover = reply.ok !== false && reply.remaining > 0; if (!manual && !takeover) return; if (Date.now() >= st.deadline) throw new Error('paused by the user; run the script again'); heartbeat = true; await sleep(200); } };",
 	"st.gcFocus = async (wid) => { const cur = await st.origCall('focused_window', {}); if (cur && cur.focused_window && cur.focused_window.window_id === wid) return; await st.origCall('activate_window', { window_id: wid }); const after = await st.origCall('focused_window', {}); if (!(after && after.focused_window && after.focused_window.window_id === wid)) throw new Error('could not focus the window the script targets (focus not verified); no input sent'); };",
 	"st.inputCall = async (tool, args, options) => { const a = args && typeof args === 'object' ? args : {}; const target = (a.window_id !== undefined && a.window_id !== null) ? a.window_id : st.lastTarget; await st.gcPause(); const began = Date.now() / 1000; try { await st.gcFocus(target); return await st.origCall(tool, args, options); } finally { if (st.channel) st.channel.span(began, Date.now() / 1000); } };",
-	"d.call = async (tool, args, options) => { await gate(tool, args); if (READ.has(tool)) return tool === 'screenshot' ? st.rawShot(args, options) : st.origCall(tool, args, options); return st.inputCall(tool, args, options); };",
+	"st.noteList = (res) => { if (!st.baseline) st.baseline = ((res && res.windows) || []).map((x) => x.window_id); return res; };",
+	"st.listWindows = async () => st.noteList(await st.origCall('list_windows', {}));",
+	"d.call = async (tool, args, options) => { await gate(tool, args); if (READ.has(tool)) { if (tool === 'screenshot') return st.rawShot(args, options); const reply = await st.origCall(tool, args, options); if (tool === 'list_windows') st.noteList(reply); return reply; } return st.inputCall(tool, args, options); };",
 ];
 
 /**
@@ -170,7 +189,7 @@ function guardLines(guardTerminals: boolean, windows: string[], limitMs: number,
 		"if (!d.__gcState) Object.defineProperty(d, '__gcState', { value: { allow: null, origCall: d.call.bind(d) } });",
 		"const st = d.__gcState;",
 		`st.allow = ${JSON.stringify(windows)};`,
-		"st.lastTarget = null; st.noted = false;",
+		"st.lastTarget = null; st.noted = false; st.baseline = null; st.dlgOk = {};",
 		"st.sent = []; st.sendFile = (file) => { const f = String(file); st.sent.push(f); console.log(" + JSON.stringify(SEND_MARK) + " + f); };",
 		`st.deadline = Date.now() + ${Math.max(0, Math.round(limitMs) - PAUSE_BUDGET_RESERVE_MS)};`,
 		// The takeover countdown goes to the island only for an agent run (or a terminal session with GAME_CONTROL_PILL=on).
@@ -181,6 +200,7 @@ function guardLines(guardTerminals: boolean, windows: string[], limitMs: number,
 		"const OFF = 'terminal windows are off limits';",
 		"const TERM = /konsole|kitty|alacritty|foot|wezterm|gnome-terminal|xterm/i;",
 		"const isTerm = (w) => !!w && (TERM.test((w.app_id || '') + ' ' + (w.wm_class || '')) || /konsole/i.test(String(w.title || '')));",
+		...IDENTITY_LINES,
 		"if (!d.__gcChoke) {",
 		"Object.defineProperty(d, '__gcChoke', { value: true });",
 		...GATE_LINES,
@@ -778,13 +798,13 @@ const AWAIT_METHODS = new Set([
 	"focus", "activate", "type", "press", "hotkey", "key", "setValue", "performAction", "screenshot", "state",
 	"summary", "tree", "scroll", "drag", "help",
 	// the window-handle helpers (desktop-helpers.ts)
-	"fill", "menu", "saveAs", "clickByName", "expectText", "shot", "look", "clickTree", "dolphinRename", "dolphinNewFolder", "focusAndCheck",
+	"fill", "menu", "saveAs", "clickByName", "expectText", "shot", "look", "clickTree", "dolphinRename", "dolphinNewFolder", "typeInto", "focusAndCheck",
 ]);
 
 /** The global helpers (desktop-helpers.ts) and prelude functions that return a promise. */
 const AWAIT_HELPERS = new Set([
 	"waitWindow", "clickByName", "fill", "menu", "saveAs", "shot", "changed", "expectText", "dialog", "focusAndCheck",
-	"windowIds", "dolphinRename", "dolphinNewFolder", "look", "clickTree", "sleep", "waitUntil",
+	"windowIds", "dolphinRename", "dolphinNewFolder", "typeInto", "look", "clickTree", "sleep", "waitUntil",
 ]);
 
 /** Words after which a "(" or an operator starts a new expression (they do not end one). */

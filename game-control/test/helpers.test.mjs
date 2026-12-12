@@ -117,13 +117,13 @@ describe("the prelude carries the helpers", () => {
 
 	test("every helper is defined in the script's global scope", async () => {
 		const { run } = runtime(fakeDesktop([KCALC, ZEN]).desktop, { windows: ["KCalc"] });
-		const names = ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "expectText", "menu", "saveAs", "dolphinRename", "dolphinNewFolder", "shot", "changed", "show", "windowIds", "look", "clickTree"];
+		const names = ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "expectText", "menu", "saveAs", "dolphinRename", "dolphinNewFolder", "typeInto", "shot", "changed", "show", "windowIds", "look", "clickTree"];
 		const found = await run(`return [${names.map((n) => `typeof ${n}`).join(", ")}]`);
 		assert.deepEqual(found, names.map(() => "function"));
 	});
 
 	test("the description names every helper, once, in one line each", () => {
-		for (const name of ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "menu", "expectText", "saveAs", "dolphinRename", "dolphinNewFolder", "shot", "changed", "show", "windowIds", "look", "clickTree"]) {
+		for (const name of ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "menu", "expectText", "saveAs", "dolphinRename", "dolphinNewFolder", "typeInto", "shot", "changed", "show", "windowIds", "look", "clickTree"]) {
 			assert.match(DESCRIPTION, new RegExp(`${name}\\(`), name);
 		}
 		assert.match(DESCRIPTION, /Verify with text first/);
@@ -396,7 +396,7 @@ describe("menu", () => {
 		const fake = fakeDesktop([MENU_WIN], { focused: 0, app: model });
 		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
 		const out = await run(`const w = await waitWindow('note4.txt'); return menu(w, ['View', 'Show Line Numbers'], { set: true });`);
-		assert.deepEqual(out, { item: "Show Line Numbers", checked: true, changed: true });
+		assert.equal(out, true, "a boolean: the item is on after the action");
 		assert.equal(model.m.lineNumbers, true);
 	});
 
@@ -406,17 +406,17 @@ describe("menu", () => {
 		const fake = fakeDesktop([MENU_WIN], { focused: 0, app: model });
 		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
 		const out = await run(`const w = await waitWindow('note4.txt'); return menu(w, ['View', 'Show Line Numbers'], { set: true });`);
-		assert.deepEqual(out, { item: "Show Line Numbers", checked: true, changed: false });
+		assert.equal(out, true);
 		assert.equal(model.m.clicks.includes("Show Line Numbers"), false);
 		assert.equal(model.m.lineNumbers, true);
 	});
 
-	test("without set, the menu item is simply chosen and its earlier state is returned", async () => {
+	test("without set, the check item is chosen and the result is its state after the click (a boolean)", async () => {
 		const model = menuApp();
 		const fake = fakeDesktop([MENU_WIN], { focused: 0, app: model });
 		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
 		const out = await run(`const w = await waitWindow('note4.txt'); return menu(w, ['View', 'Show Line Numbers']);`);
-		assert.deepEqual(out, { item: "Show Line Numbers", checked: false, changed: true });
+		assert.equal(out, true);
 		assert.equal(model.m.lineNumbers, true);
 	});
 
@@ -566,6 +566,7 @@ function dolphinApp(windows, { items = ["note4.txt", "other.txt"], ignoreReturn 
 				return numbered(rows);
 			}
 			if (w.window_id === DOLPHIN_DLG.window_id) return numbered([
+				{ role: "dialog", name: DOLPHIN_DLG.title, states: ["active", "showing", "visible"] },
 				{ role: "text", name: "", states: ["editable", "enabled", "focusable", "showing", "visible"], text: { content: d.dlgField } },
 				{ role: "push button", name: "OK", states: ["enabled", "showing", "visible"] },
 				{ role: "push button", name: "Cancel", states: ["enabled", "showing", "visible"] },
@@ -594,6 +595,12 @@ function dolphinApp(windows, { items = ["note4.txt", "other.txt"], ignoreReturn 
 			if (id === DOLPHIN_DLG.window_id) {
 				if (tool === "set_value") d.dlgField = args.value;
 				else if (tool === "type_text") d.dlgField += args.text;
+				else if (tool === "press_key" && args.key === "Escape") {
+					// Cancel: the dialog closes, the main window takes the focus back.
+					windows.splice(windows.indexOf(DOLPHIN_DLG), 1);
+					state.focused = windows.indexOf(DOLPHIN);
+					d.dlgField = "";
+				}
 				else if ((tool === "click" && element(args).name === "OK") || (tool === "press_key" && args.key === "Return")) {
 					d.folderAdded = d.dlgField;
 					d.items.push(d.dlgField);
@@ -640,6 +647,196 @@ describe("dolphinRename, dolphinNewFolder", () => {
 		assert.deepEqual(out, { created: "folder4", seen: true });
 		assert.equal(model.d.folderAdded, "folder4");
 		assert.equal(windows.some((w) => w.window_id === DOLPHIN_DLG.window_id), false);
+	});
+});
+
+describe("dolphinNewFolder: its own dialog, and a dialog an earlier run left open", () => {
+	const modalOver = (windows) => (id) => windows.includes(DOLPHIN_DLG) && id === DOLPHIN.window_id;
+
+	test("with only the main window listed, the dialog it opens is allowed (same app) and the folder is made", async () => {
+		const windows = [DOLPHIN];
+		const model = dolphinApp(windows);
+		const fake = fakeDesktop(windows, { focused: 0, app: model });
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["cul-test"], logs });
+		assert.deepEqual(await run("const w = await waitWindow('cul-test'); return dolphinNewFolder(w, 'folder4');"), { created: "folder4", seen: true });
+		assert.equal(model.d.folderAdded, "folder4");
+		assert.equal(logs.filter((l) => l === "allowed dialog: Create New Folder — Dolphin (same app as cul-test — Dolphin)").length, 1, "noted once");
+	});
+
+	test("a dialog left open by an earlier run, listed now: it is cancelled, and the new folder is made", async () => {
+		const windows = [DOLPHIN, DOLPHIN_DLG];
+		const model = dolphinApp(windows);
+		const fake = fakeDesktop(windows, { focused: 1, app: model, refuseFocus: modalOver(windows) });
+		const { run, logs } = runtime(fake.desktop, { windows: ["cul-test", "Create New Folder"] });
+		assert.deepEqual(await run("const w = await waitWindow('cul-test'); return dolphinNewFolder(w, 'folder4');"), { created: "folder4", seen: true });
+		assert.equal(model.d.folderAdded, "folder4");
+		assert.equal(windows.filter((w) => w.window_id === DOLPHIN_DLG.window_id).length, 0, "the dialog closed");
+		assert.ok(logs.some((l) => l === 'closed "Create New Folder — Dolphin" left open by an earlier run'), "the close is logged");
+	});
+
+	test("the same leftover, not listed: nothing is sent, and the error says to list it", async () => {
+		const windows = [DOLPHIN, DOLPHIN_DLG];
+		const model = dolphinApp(windows);
+		const fake = fakeDesktop(windows, { focused: 1, app: model, refuseFocus: modalOver(windows) });
+		const { run } = runtime(fake.desktop, { windows: ["cul-test"] });
+		const from = fake.rpcs.length;
+		await assert.rejects(
+			run("const w = await waitWindow('cul-test'); return dolphinNewFolder(w, 'folder4');"),
+			/"Create New Folder — Dolphin" is still open from an earlier run and holds the focus: add its title to windows, so this run can close it\./,
+		);
+		assert.equal(model.d.folderAdded, null);
+		assert.deepEqual(inputsSince(fake.rpcs, from), [], "no input was sent");
+	});
+});
+
+describe("focusAndCheck: a dialog of the same app that holds the focus", () => {
+	test("the error names the window that has the focus and says a dialog is open over the window", async () => {
+		const windows = [DOLPHIN, DOLPHIN_DLG];
+		const fake = fakeDesktop(windows, { focused: 1, app: dolphinApp(windows), refuseFocus: (id) => id === DOLPHIN.window_id });
+		const { run } = runtime(fake.desktop, { windows: ["cul-test", "Create New Folder"] });
+		await assert.rejects(
+			run("const w = await waitWindow('cul-test'); return focusAndCheck(w, { tries: 1 });"),
+			/^Error: focus not on "cul-test — Dolphin": "Create New Folder — Dolphin", a window of the same app, has it \(a dialog is open over it; close that dialog first\)$/,
+		);
+	});
+
+	test("another app holding the focus keeps the plain message", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1, focusable: false });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await assert.rejects(run("const w = await waitWindow('KCalc'); return focusAndCheck(w, { tries: 1 });"), /^Error: focus not on "KCalc" \(/);
+	});
+});
+
+describe("menu: the result is a boolean, and an unreadable state is an error", () => {
+	test("a plain item (no check state) is chosen, and the result is true", async () => {
+		const model = menuApp();
+		const fake = fakeDesktop([MENU_WIN], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.equal(await run("const w = await waitWindow('note4.txt'); return menu(w, ['View', 'Edit']);"), true);
+		assert.deepEqual(model.m.clicks, ["Edit"]);
+	});
+
+	test("set true on an item the click left off is an error that says so (a boolean is never guessed)", async () => {
+		const model = menuApp();
+		const stuck = model.onInput;
+		model.onInput = (ctx) => {
+			if (ctx.tool === "click" && ctx.args.element_index !== undefined && ctx.element(ctx.args).name === "Show Line Numbers") {
+				model.m.clicks.push("Show Line Numbers");
+				model.m.open = false;
+				return ok(ctx.tool);
+			}
+			return stuck(ctx);
+		};
+		const fake = fakeDesktop([MENU_WIN], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		await assert.rejects(run("const w = await waitWindow('note4.txt'); return menu(w, ['View', 'Show Line Numbers'], { set: true });"), /"Show Line Numbers" is off after the click; wanted on/);
+	});
+
+	test("a check item whose state cannot be read after the click throws, and does not return a guess", async () => {
+		const model = menuApp();
+		const base = model.nodes;
+		model.nodes = (w, st) => base(w, st).map((n) => (n.name === "Show Line Numbers" && model.m.clicks.includes("Show Line Numbers") ? { ...n, states: ["enabled", "sensitive", "showing", "visible"] } : n));
+		const fake = fakeDesktop([MENU_WIN], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		await assert.rejects(run("const w = await waitWindow('note4.txt'); return menu(w, ['View', 'Show Line Numbers'], { set: true });"), /the checked state of "Show Line Numbers" cannot be read after the click/);
+	});
+});
+
+// A Kate-like document: one editable text area. Its text reads as a character count only (no text), and that count
+// stays 0 (as Kate's did in the live runs; countTracks: true makes it follow the text). The title marks the change
+// with a star, as Kate does. `clicks` records the bounds of each element click.
+const DOC_WIN = { window_id: 620, title: "Untitled — Kate", app_id: "org.kde.kate", wm_class: "org.kde.kate" };
+function kateDocApp(win, areas = [{}], { readableText = false, titleTracks = true, countTracks = false, ignoreTyping = false } = {}) {
+	const doc = { text: "", focused: null, clicks: [] };
+	return {
+		doc,
+		nodes(w) {
+			if (w.window_id !== win.window_id) return [];
+			const rows = [{ role: "frame", name: w.title, states: ["active", "showing", "visible"] }];
+			areas.forEach((area, i) => {
+				const states = ["editable", "enabled", "focusable", "multi-line", "sensitive", ...(doc.focused === i ? ["focused"] : []), ...(area.showing ? ["showing", "visible"] : [])];
+				rows.push({ role: "text", name: "", states, ...(area.bounds ? { bounds: area.bounds } : {}), text: readableText ? { content: doc.text } : { caret_offset: 0, character_count: countTracks ? doc.text.length : 0 } });
+			});
+			return numbered(rows);
+		},
+		onInput({ tool, args, element, windows }) {
+			if (tool === "click" && args.element_index !== undefined) {
+				const el = element(args);
+				doc.clicks.push(el.bounds ? el.bounds : null);
+				doc.focused = areas.findIndex((a) => a.bounds && el.bounds && a.bounds.x === el.bounds.x && a.bounds.y === el.bounds.y);
+				if (doc.focused < 0) doc.focused = 0;
+			} else if (tool === "type_text" && args.window_id === win.window_id && !ignoreTyping) {
+				doc.text += args.text;
+				if (titleTracks) win.title = `Untitled (${doc.text}) * — Kate`;
+			}
+			return ok(tool);
+		},
+	};
+}
+
+describe("typeInto: type into the editor and check that the text landed", () => {
+	test("an editor with no bounds: the text is typed, and the title's star shows the change", async () => {
+		const win = { ...DOC_WIN };
+		const model = kateDocApp(win);
+		const fake = fakeDesktop([win], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const w = await waitWindow('Untitled'); return typeInto(w, 'hello');"), { typed: "hello", verified: "title" });
+		assert.equal(model.doc.text, "hello");
+		assert.equal(model.doc.clicks.length, 0, "no bounds, so no click");
+	});
+
+	test("an editor whose character count grows verifies the typing (no text, no title change)", async () => {
+		const win = { ...DOC_WIN };
+		const model = kateDocApp(win, [{}], { countTracks: true, titleTracks: false });
+		const fake = fakeDesktop([win], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const w = await waitWindow('Untitled'); return typeInto(w, 'four');"), { typed: "four", verified: "count" });
+	});
+
+	test("an editor with bounds is clicked first; the text read back from the editor verifies it", async () => {
+		const win = { ...DOC_WIN };
+		const model = kateDocApp(win, [{ bounds: { x: 10, y: 40, width: 800, height: 500 }, showing: true }], { readableText: true, titleTracks: false });
+		const fake = fakeDesktop([win], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const w = await waitWindow('Untitled'); return typeInto(w, 'hi there');"), { typed: "hi there", verified: "text" });
+		assert.deepEqual(model.doc.clicks, [{ x: 10, y: 40, width: 800, height: 500 }], "the editor was clicked once, before the typing");
+	});
+
+	test("of several editors, the largest shown one gets the text", async () => {
+		const win = { ...DOC_WIN };
+		const small = { bounds: { x: 0, y: 0, width: 100, height: 20 }, showing: true };
+		const big = { bounds: { x: 10, y: 40, width: 800, height: 500 }, showing: true };
+		const model = kateDocApp(win, [small, big], { readableText: true, titleTracks: false });
+		const fake = fakeDesktop([win], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		await run("const w = await waitWindow('Untitled'); return typeInto(w, 'x');");
+		assert.deepEqual(model.doc.clicks, [big.bounds]);
+	});
+
+	test("when nothing changes (no text, no count, no title change) it throws, and says so", async () => {
+		const win = { ...DOC_WIN };
+		const model = kateDocApp(win, [{}], { ignoreTyping: true, titleTracks: false });
+		const fake = fakeDesktop([win], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		await assert.rejects(run("const w = await waitWindow('Untitled'); return typeInto(w, 'lost', { verifyMs: 400 });"), /typeInto: the text did not show in "Untitled — Kate" \(the editor text, its count and the title did not change; the title is "Untitled — Kate"\)/);
+	});
+
+	test("a window with no editable text area throws, and names what it saw", async () => {
+		const win = { ...DOC_WIN };
+		const fake = fakeDesktop([win], { focused: 0, app: { nodes: (w) => (w.window_id === win.window_id ? numbered([{ role: "frame", name: w.title }, { role: "label", name: "Read only" }]) : []), onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		await assert.rejects(run("const w = await waitWindow('Untitled'); return typeInto(w, 'x', { timeout: 300 });"), /no editable text area in "Untitled — Kate"\. Names here: "Untitled — Kate", "Read only"/);
+	});
+
+	test("the helper is a method of a window handle and of desktop, and the description names it", async () => {
+		const win = { ...DOC_WIN };
+		const model = kateDocApp(win);
+		const fake = fakeDesktop([win], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const w = await desktop.window('Untitled'); return w.typeInto('ok');"), { typed: "ok", verified: "title" });
+		assert.equal(await run("return typeof desktop.typeInto"), "function");
+		assert.match(DESCRIPTION, /await typeInto\(win, 'text'\)/);
 	});
 });
 
@@ -1025,8 +1222,8 @@ function fakePi() {
 const OFF_LIST = /window not in allow-list: Zen Browser \(allowed: KCalc\)/;
 
 describe("helpers as methods: desktop.X and win.X", () => {
-	const HANDLE_HELPERS = ["fill", "menu", "saveAs", "clickByName", "expectText", "dolphinRename", "dolphinNewFolder", "focusAndCheck", "shot", "look", "clickTree"];
-	const DESKTOP_HELPERS = ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "menu", "expectText", "saveAs", "dolphinRename", "dolphinNewFolder", "shot", "changed", "show", "windowIds", "look", "clickTree"];
+	const HANDLE_HELPERS = ["fill", "menu", "saveAs", "clickByName", "expectText", "dolphinRename", "dolphinNewFolder", "typeInto", "focusAndCheck", "shot", "look", "clickTree"];
+	const DESKTOP_HELPERS = ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "menu", "expectText", "saveAs", "dolphinRename", "dolphinNewFolder", "typeInto", "shot", "changed", "show", "windowIds", "look", "clickTree"];
 
 	test("every helper is also a method of desktop, and it is the same function", async () => {
 		const { run } = runtime(fakeDesktop([KCALC]).desktop, { windows: ["KCalc"] });
@@ -1059,7 +1256,7 @@ describe("helpers as methods: desktop.X and win.X", () => {
 		const model = menuApp();
 		const fake = fakeDesktop([MENU_WIN], { focused: 0, app: model });
 		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
-		assert.deepEqual(await run("const w = await desktop.window('note4.txt'); return w.menu(['View', 'Show Line Numbers'], { set: true });"), { item: "Show Line Numbers", checked: true, changed: true });
+		assert.equal(await run("const w = await desktop.window('note4.txt'); return w.menu(['View', 'Show Line Numbers'], { set: true });"), true);
 	});
 
 	test("the helper methods go through the allow-list: a window not listed is refused, nothing is sent", async () => {
@@ -1496,7 +1693,7 @@ describe("window scope: a handle sees its own window, not the application", () =
 		});
 		const fake = fakeDesktop([w.main], { focused: 0, app: { nodes: tree, onInput: ({ tool }) => ok(tool) } });
 		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
-		assert.deepEqual(await run("const win = await waitWindow('Untitled'); return menu(win, ['Show Line Numbers']);"), { item: "Show Line Numbers", checked: false, changed: true });
+		assert.equal(await run("const win = await waitWindow('Untitled'); return menu(win, ['Show Line Numbers']);"), false, "a check item the action did not change reads false");
 	});
 });
 
