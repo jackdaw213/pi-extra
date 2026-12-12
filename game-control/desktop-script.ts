@@ -148,10 +148,13 @@ const GATE_LINES = [
 	"d.call = async (tool, args, options) => { await gate(tool, args); if (READ.has(tool)) return tool === 'screenshot' ? st.rawShot(args, options) : st.origCall(tool, args, options); return st.inputCall(tool, args, options); };",
 ];
 
-/** Terminal guard (GAME_CONTROL_ALLOW_TERMINAL unset): refuses terminal windows on every path. */
+/**
+ * Terminal guard (GAME_CONTROL_ALLOW_TERMINAL unset): refuses terminal windows on every path. A terminal handle's
+ * methods throw, but its text (String(handle), a regex test) is its title: a scan of the window list reads it, and runs on.
+ */
 const TERMINAL_LINES = [
 	"const refuse = (w) => { if (isTerm(w)) throw new Error(OFF + ' (' + (w.app_id || w.wm_class || 'unknown app') + ')'); return w; };",
-	"const shield = (w) => !isTerm(w) ? w : new Proxy(w, { get: (t, p) => (typeof t[p] === 'function' && p !== 'toJSON') ? () => { throw new Error(OFF); } : t[p] });",
+	"const shield = (w) => !isTerm(w) ? w : new Proxy(w, { get: (t, p) => (p === Symbol.toPrimitive || p === 'toString' || p === 'valueOf') ? () => String(t.title || '') : (typeof t[p] === 'function' && p !== 'toJSON') ? () => { throw new Error(OFF); } : t[p] });",
 	"const origWindow = d.window.bind(d), origWindows = d.windows.bind(d), origFocused = d.focused.bind(d);",
 	"d.window = async (q) => refuse(await origWindow(q));",
 	"if (typeof d.app === 'function') d.app = async (q) => refuse(await origWindow(q));",

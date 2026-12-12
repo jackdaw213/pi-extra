@@ -16,6 +16,9 @@
 //   app          an app model: nodes(win, state) gives the tree of a window, and
 //                onInput({tool, args, state, windows, element}) handles input tools.
 //                It may change `windows` and `state.focused`. It returns the reply.
+//   snapshotCache  true: the REPL's one snapshot cache. Every get_app_state replaces the
+//                latest snapshot, and an element action whose snapshot_id is not the latest
+//                is refused with the REPL's own "not the cached snapshot" error.
 // Screenshots with screenshot_file_path write a file (mode 0600, never replacing one),
 // as the computer-use-linux server does. The bytes are a stand-in, not an image.
 
@@ -79,13 +82,13 @@ function elementHandle(api, node, windowId, snapshotId) {
 		_node: node,
 		_windowId: wid,
 		_snapshotId: snapshotId,
-		click: async (opts = {}) => api.click({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index }),
-		doubleClick: async (opts = {}) => api.click({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, click_count: 2 }),
-		rightClick: async (opts = {}) => api.click({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, button: "right" }),
-		performAction: async (action, opts = {}) => api.performAction({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, ...(action ? { action } : {}) }),
-		setValue: async (value, opts = {}) => api.setValue({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, value: String(value) }),
-		type: async (text, opts = {}) => api.typeText({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, text: String(text) }),
-		press: async (key, opts = {}) => api.pressKey({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, key: normalizeHotkey(key) }),
+		click: async (opts = {}) => api.click({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, snapshot_id: snapshotId }),
+		doubleClick: async (opts = {}) => api.click({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, click_count: 2, snapshot_id: snapshotId }),
+		rightClick: async (opts = {}) => api.click({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, button: "right", snapshot_id: snapshotId }),
+		performAction: async (action, opts = {}) => api.performAction({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, ...(action ? { action } : {}), snapshot_id: snapshotId }),
+		setValue: async (value, opts = {}) => api.setValue({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, value: String(value), snapshot_id: snapshotId }),
+		type: async (text, opts = {}) => api.typeText({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, text: String(text), snapshot_id: snapshotId }),
+		press: async (key, opts = {}) => api.pressKey({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, key: normalizeHotkey(key), snapshot_id: snapshotId }),
 		toJSON: () => node,
 	};
 	return el;
@@ -140,7 +143,7 @@ function windowHandle(api, win) {
  * the focused one (null for none). `rpcs` lists every call that reached the server.
  */
 export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
-	const state = { focused: options.focused === undefined ? 0 : options.focused, nodes: options.nodes ?? NODES, captures: [], lastTree: {} };
+	const state = { focused: options.focused === undefined ? 0 : options.focused, nodes: options.nodes ?? NODES, captures: [], lastTree: {}, reads: 0, latestSnapshot: null, refusals: [] };
 	const rpcs = [];
 	const listing = (w) => ({
 		window_id: w.window_id,
@@ -155,6 +158,10 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 		...(w.bounds ? { bounds: w.bounds } : {}),
 	});
 	const server = async (tool, args) => {
+		if (options.snapshotCache && ELEMENT_INPUT.has(tool) && args.element_index !== undefined && args.snapshot_id !== undefined && args.snapshot_id !== state.latestSnapshot) {
+			state.refusals.push({ tool, snapshot_id: args.snapshot_id });
+			throw new Error(`${tool} was not sent: snapshot_id "${args.snapshot_id}" is not the cached snapshot: a later get_app_state, include_tree or perform_action recovery replaced it, and its element indices could name other elements now. Call get_app_state and use the element_index values and snapshot_id it returns.`);
+		}
 		switch (tool) {
 			case "list_windows":
 				return { windows: windows.map(listing) };
@@ -173,7 +180,10 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 				const w = windows.find((x) => x.window_id === args.window_id);
 				const tree = !w ? [] : options.app?.nodes ? options.app.nodes(w, state) : state.nodes[w.title] ?? [];
 				if (w) state.lastTree[w.window_id] = tree;
-				return { snapshot_id: `snap-${w?.window_id ?? "desktop"}-${state.captures.length}`, window_context: { window_id: w?.window_id ?? null }, accessibility_tree: tree };
+				state.reads += 1;
+				const snapshot_id = `snap-${w?.window_id ?? "desktop"}-${state.reads}`;
+				state.latestSnapshot = snapshot_id;
+				return { snapshot_id, window_context: { window_id: w?.window_id ?? null }, accessibility_tree: tree };
 			}
 			case "screenshot": {
 				const w = windows.find((x) => x.window_id === args.window_id) ?? windows[state.focused] ?? null;
@@ -326,6 +336,8 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 
 /** The input tools: the ones the allow-list must stop. */
 export const INPUT_TOOLS = new Set(["click", "type_text", "press_key", "perform_action", "set_value", "scroll", "drag", "activate_window", "move_window", "resize_window"]);
+/** The input tools that take an element index (and so a snapshot). */
+const ELEMENT_INPUT = new Set(["click", "type_text", "press_key", "perform_action", "set_value"]);
 
 /** Input calls the server received after index `from` of the rpc log. */
 export function inputsSince(rpcs, from = 0) {

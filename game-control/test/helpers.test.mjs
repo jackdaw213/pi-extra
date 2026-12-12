@@ -1587,6 +1587,294 @@ describe("helper input goes through the guard", () => {
 	});
 });
 
+// --- 8. Fixes: files out of view, stale handles, terminal scans, title spaces ---
+
+/** Dolphin's view: 60 files in a grid of five columns under the toolbar. The tree keeps the files out of view. */
+const VIEW_WIN = { window_id: 410, title: "files — Dolphin", app_id: "org.kde.dolphin", wm_class: "org.kde.dolphin", bounds: { x: 0, y: 0, width: 1316, height: 903 } };
+const VIEW_BOX = { x: 216, y: 88, width: 909, height: 771 };
+const ROW_H = 119;
+const FILES = Array.from({ length: 60 }, (_, i) => `item-${String(i + 1).padStart(2, "0")}.txt`);
+
+/** A Dolphin-like view model. Each item's box moves with the scroll; typing a name selects the file while the view has the focus. */
+function dolphinViewApp({ ignoreTypeAhead = false, places = [] } = {}) {
+	const v = { names: [...FILES], scroll: 0, selected: null, viewFocused: false, renaming: null, buffer: "", selectAll: false, clicks: [], points: [], typed: [], ignoreTypeAhead };
+	const boxAt = (i) => ({ x: 249 + (i % 5) * 175, y: 101 + Math.floor(i / 5) * ROW_H - v.scroll, width: 142, height: 106 });
+	const visible = (b) => b.x >= VIEW_BOX.x && b.y >= VIEW_BOX.y && b.x + b.width <= VIEW_BOX.x + VIEW_BOX.width && b.y + b.height <= VIEW_BOX.y + VIEW_BOX.height;
+	return {
+		v,
+		nodes(w) {
+			if (w.window_id !== VIEW_WIN.window_id) return [];
+			const rows = [
+				{ role: "frame", name: VIEW_WIN.title, bounds: { x: 0, y: 0, width: 1308, height: 859 }, states: ["active", "showing", "visible"] },
+				{ role: "layered pane", name: "Location View", bounds: VIEW_BOX, states: ["enabled", "showing", "visible"] },
+			];
+			// The Places panel (left of the view) lists folders; one of them may have the name of a file in the view.
+			places.forEach((name, k) => rows.push({ role: "list item", name, bounds: { x: 0, y: 300 + k * 40, width: 205, height: 32 }, states: ["enabled", "selectable", "showing", "visible"] }));
+			v.names.forEach((name, i) => {
+				const states = ["enabled", "focusable", "selectable", "showing", "visible"];
+				if (v.selected === name) states.push("selected");
+				if (v.selected === name && v.viewFocused) states.push("focused");
+				rows.push({ role: "list item", name, bounds: boxAt(i), states });
+			});
+			return numbered(rows);
+		},
+		onInput({ tool, args, element }) {
+			if (tool === "click" && args.element_index !== undefined) {
+				const el = element(args);
+				v.clicks.push(el.name);
+				// The REPL refuses an element whose box is outside the visible area (the coordinate mapping fails).
+				if (!visible(el.bounds)) throw new Error("No clickable bounds for element: it is outside the visible area");
+				v.selected = el.name;
+				v.viewFocused = true;
+				return ok(tool);
+			}
+			if (tool === "click") {
+				v.points.push({ x: args.x, y: args.y });
+				return ok(tool);
+			}
+			if (tool === "type_text" && args.window_id === VIEW_WIN.window_id && args.element_index === undefined) {
+				if (v.renaming) {
+					v.buffer = v.selectAll ? args.text : v.buffer + args.text;
+					v.selectAll = false;
+					return ok(tool);
+				}
+				v.typed.push(args.text);
+				const i = v.names.findIndex((n) => n.startsWith(args.text));
+				if (v.viewFocused && !v.ignoreTypeAhead && i >= 0) {
+					v.selected = v.names[i];
+					v.scroll = Math.max(0, Math.floor(i / 5) * ROW_H - 200);
+				}
+				return ok(tool);
+			}
+			if (tool === "press_key" && args.key === "F2" && v.selected) {
+				v.renaming = v.selected;
+				v.buffer = v.selected;
+			} else if (tool === "press_key" && args.key === "Control+a" && v.renaming) {
+				v.selectAll = true;
+			} else if (tool === "press_key" && args.key === "Return" && v.renaming) {
+				v.names = v.names.map((n) => (n === v.renaming ? v.buffer : n));
+				v.selected = v.buffer;
+				v.renaming = null;
+			}
+			return ok(tool);
+		},
+	};
+}
+
+/** True for a point the window does not cover (the window is 1316 x 903). */
+const outsideWindow = (points) => points.filter((p) => p.x < 0 || p.y < 0 || p.x >= 1316 || p.y >= 903);
+
+describe("dolphinRename of a file out of view: type-ahead, and no click outside the window", () => {
+	const session = (model) => {
+		const fake = fakeDesktop([VIEW_WIN], { focused: 0, app: model });
+		return { fake, ...runtime(fake.desktop, { windows: ["files"] }) };
+	};
+
+	test("a file scrolled out of view is selected by typing its name, renamed, and the new name is seen", async () => {
+		const model = dolphinViewApp();
+		const { run } = session(model);
+		const out = await run("const w = await waitWindow('files — Dolphin'); return dolphinRename(w, 'item-55.txt', 'renamed-55.txt', { timeout: 3000 });");
+		assert.deepEqual(out, { renamed: "renamed-55.txt", verified: true });
+		assert.equal(model.v.names.includes("renamed-55.txt"), true);
+		assert.equal(model.v.names.includes("item-55.txt"), false);
+		assert.deepEqual(model.v.typed, ["item-55.txt"], "the name was typed to select the file");
+		assert.deepEqual(model.v.clicks.filter((n) => n === "item-55.txt"), [], "the file out of view was not clicked");
+		assert.deepEqual(outsideWindow(model.v.points), [], "no click outside the window");
+	});
+
+	test("a file in view is clicked as before, with no type-ahead", async () => {
+		const model = dolphinViewApp();
+		const { run } = session(model);
+		assert.deepEqual(await run("const w = await waitWindow('files — Dolphin'); return dolphinRename(w, 'item-03.txt', 'x-03.txt', { timeout: 3000 });"), { renamed: "x-03.txt", verified: true });
+		assert.deepEqual(model.v.typed, []);
+		assert.deepEqual(model.v.clicks, ["item-03.txt"]);
+	});
+
+	test("when typing does not select the file, the rename stops and says what is selected; nothing is renamed or clicked outside", async () => {
+		const model = dolphinViewApp({ ignoreTypeAhead: true });
+		const { run } = session(model);
+		await assert.rejects(
+			run("const w = await waitWindow('files — Dolphin'); return dolphinRename(w, 'item-55.txt', 'x.txt', { timeout: 300 });"),
+			/"item-55\.txt" is out of view, and typing its name did not select it\. Selected: "item-01\.txt"/,
+		);
+		assert.equal(model.v.renaming, null, "F2 was not pressed");
+		assert.equal(model.v.names.includes("item-55.txt"), true);
+		assert.deepEqual(outsideWindow(model.v.points), []);
+	});
+
+	test("a Places entry with the name of a file in view does not stand for the file: the file in view is clicked", async () => {
+		const model = dolphinViewApp({ places: ["item-03.txt"] });
+		const { run } = session(model);
+		assert.deepEqual(await run("const w = await waitWindow('files — Dolphin'); return dolphinRename(w, 'item-03.txt', 'x-03.txt', { timeout: 3000 });"), { renamed: "x-03.txt", verified: true });
+		assert.deepEqual(model.v.clicks, ["item-03.txt"], "one click, on the file in the view (the Places entry is outside it)");
+	});
+
+	test("an element click the REPL refuses for a file out of view is not turned into a click outside the window", async () => {
+		const model = dolphinViewApp();
+		const { run } = session(model);
+		await assert.rejects(
+			run("const w = await waitWindow('files — Dolphin'); const el = await w.find({ exactName: 'item-58.txt' }); return el.click();"),
+			/"item-58\.txt" is not on screen \(scrolled out of view\), so it was not clicked: clickTree: the point \(-?\d+,-?\d+\) is outside the window/,
+		);
+		assert.deepEqual(model.v.points, [], "no point was clicked");
+	});
+});
+
+describe("element handles across reads (the REPL keeps one snapshot)", () => {
+	/**
+	 * KCalc-like buttons. From the third read on, one tick label sits above them, so the buttons' indexes move by one
+	 * (the tree is stable between two reads of one lookup, as in the REPL). Two buttons are the ones a test clicks.
+	 */
+	function movingCalc({ removeAt } = {}) {
+		const m = { reads: 0, clicked: [], removeAt };
+		return {
+			m,
+			nodes(w) {
+				if (w.window_id !== KCALC.window_id) return [];
+				m.reads += 1;
+				const ticks = m.reads > 2 ? [{ role: "label", name: "tick", states: ["showing", "visible"] }] : [];
+				const gone = m.removeAt !== undefined && m.reads > m.removeAt;
+				const buttons = [
+					{ role: "push button", name: "Two", states: ["enabled", "showing", "visible"] },
+					{ role: "push button", name: "Equals", states: ["enabled", "showing", "visible"] },
+				].filter((b) => !(gone && b.name === "Two"));
+				return numbered([...ticks, ...buttons]);
+			},
+			onInput({ tool, args, element }) {
+				if (tool === "click" && args.element_index !== undefined) m.clicked.push(element(args).name);
+				return ok(tool);
+			},
+		};
+	}
+
+	test("a find result is current: a click straight after the find is not refused", async () => {
+		const m = movingCalc();
+		const fake = fakeDesktop([KCALC], { snapshotCache: true, app: m });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await run("const w = await waitWindow('KCalc'); const el = await w.find({ exactName: 'Equals' }); await el.click();");
+		assert.deepEqual(m.m.clicked, ["Equals"]);
+		assert.deepEqual(fake.state.refusals, []);
+	});
+
+	test("findAll and waitFor results are current too", async () => {
+		const m = movingCalc();
+		const fake = fakeDesktop([KCALC], { snapshotCache: true, app: m });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await run("const w = await waitWindow('KCalc'); const all = await w.findAll({ role: 'push button' }); await all[1].click(); const wf = await w.waitFor({ exactName: 'Two' }, { timeoutMs: 500 }); await wf.click();");
+		assert.deepEqual(m.m.clicked, ["Equals", "Two"]);
+		assert.deepEqual(fake.state.refusals, []);
+	});
+
+	test("a handle held across another read is found again: the same element is clicked, and the refusal is retried once", async () => {
+		const m = movingCalc();
+		const fake = fakeDesktop([KCALC], { snapshotCache: true, app: m });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await run("const w = await waitWindow('KCalc'); const el = await w.find({ exactName: 'Equals' }); await look(w, { max: 5 }); await el.click();");
+		assert.deepEqual(m.m.clicked, ["Equals"], "Equals, not the button that now has its old index");
+		assert.equal(fake.state.refusals.length, 1, "the stale click was refused once, then sent again");
+	});
+
+	test("a handle held across waitUntil(find) is found again", async () => {
+		const m = movingCalc();
+		const fake = fakeDesktop([KCALC], { snapshotCache: true, app: m });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await run("const w = await waitWindow('KCalc'); const two = await w.find({ exactName: 'Two' }); await waitUntil(() => w.find({ exactName: 'Equals' }), { timeout: 2000 }); await two.click();");
+		assert.deepEqual(m.m.clicked, ["Two"]);
+	});
+
+	test("setValue on a held entry is found again after another read, and the value is written", async () => {
+		const model = formApp();
+		const fake = fakeDesktop([FORM], { snapshotCache: true, focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["CUL Test Form"] });
+		await run("const w = await waitWindow('CUL Test Form'); const name = await w.find({ role: 'entry', exactName: 'Name' }); await look(w, { max: 3 }); await name.setValue('Ada');");
+		assert.equal(model.f.values.Name, "Ada");
+		assert.equal(fake.state.refusals.length, 1);
+	});
+
+	test("a held handle whose element went away says so, and nothing is clicked", async () => {
+		const m = movingCalc({ removeAt: 2 });
+		const fake = fakeDesktop([KCALC], { snapshotCache: true, app: m });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await assert.rejects(
+			run("const w = await waitWindow('KCalc'); const two = await w.find({ exactName: 'Two' }); await look(w, { max: 2 }); return two.click();"),
+			/the element "Two" is no longer in the window/,
+		);
+		assert.deepEqual(m.m.clicked, []);
+	});
+});
+
+describe("a scan of the windows, and saveAs with the focus on a terminal", () => {
+	test("a scan that tests the titles over desktop.windows() works with a terminal in the list", async () => {
+		KATE.title = "note8.txt — Kate";
+		const fake = fakeDesktop([KATE, KONSOLE], { focused: 0 });
+		const { run } = runtime(fake.desktop, { windows: ["Kate", "Konsole"] });
+		assert.equal(await run("return (await desktop.windows()).filter((t) => /kate|save/i.test(t)).map((w) => w.title).join('|')"), "note8.txt — Kate");
+	});
+
+	test("a window handle reads as its title in a string, and its JSON keeps its keys", async () => {
+		const fake = fakeDesktop([KCALC, KONSOLE], { focused: 0 });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc", "Konsole"] });
+		assert.equal(await run("return String(await desktop.window('KCalc'))"), KCALC.title);
+		assert.equal(await run("return String((await desktop.windows())[1])"), KONSOLE.title);
+		assert.equal(await run("return Object.keys(await desktop.window('KCalc')).includes('toString')"), false);
+	});
+
+	test("saveAs returns cleanly when the focus lands on a terminal after the save, and nothing is sent to the terminal", async () => {
+		KATE.title = "Untitled — Kate";
+		const windows = [KATE, KONSOLE];
+		const model = kateApp(windows);
+		const onInput = model.onInput;
+		model.onInput = (ctx) => {
+			const reply = onInput(ctx);
+			// The save closes the dialog and the focus goes to the terminal that runs pi.
+			if (model.k.saved.length > 0 && ctx.state.focused === windows.indexOf(KATE)) ctx.state.focused = windows.indexOf(KONSOLE);
+			return reply;
+		};
+		const fake = fakeDesktop(windows, { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		const out = await run("const w = await waitWindow('Untitled'); return saveAs(w, '/tmp/work/konsole-focus.txt', { timeout: 3000 });");
+		assert.deepEqual(out, { saved: "/tmp/work/konsole-focus.txt", title: "konsole-focus.txt — Kate" });
+		assert.equal(await run("return (await desktop.focused()).title"), KONSOLE.title, "the focus is on the terminal now");
+		assert.equal(inputsSince(fake.rpcs).filter((r) => r.args.window_id === KONSOLE.window_id).length, 0, "no input to the terminal");
+	});
+});
+
+describe("window titles with runs of spaces", () => {
+	const SPACED = { window_id: 520, title: "Untitled  — Kate", app_id: "org.kde.kate", wm_class: "org.kde.kate" };
+	const OTHER = { window_id: 521, title: "Untitled (hello from strata) * — Kate", app_id: "org.kde.kate", wm_class: "org.kde.kate" };
+
+	test("waitWindow matches a title with two spaces for a query with one, and the other way round", async () => {
+		const fake = fakeDesktop([SPACED, ZEN]);
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.equal(await run("return (await waitWindow('Untitled — Kate')).window_id"), SPACED.window_id);
+		assert.equal(await run("return (await waitWindow('Untitled  — Kate')).window_id"), SPACED.window_id);
+		assert.equal(await run("return (await waitWindow('Untitled   —   Kate')).window_id"), SPACED.window_id);
+	});
+
+	test("desktop.window(title) matches the same way when the REPL's own match finds nothing", async () => {
+		const fake = fakeDesktop([SPACED, ZEN]);
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.equal(await run("return (await desktop.window('Untitled — Kate')).title"), SPACED.title);
+		assert.equal(await run("return (await desktop.app('Untitled — Kate')).window_id"), SPACED.window_id);
+	});
+
+	test("nothing else is loosened: another title does not match, and a RegExp is matched as it is", async () => {
+		const other = runtime(fakeDesktop([OTHER, ZEN]).desktop, { windows: ["Kate"] }).run;
+		assert.equal(await other("return (await waitWindow('Untitled (hello from strata) * — Kate')).window_id"), OTHER.window_id);
+		await assert.rejects(other("return waitWindow('Untitled — Kate', { timeout: 300 })"), /no window matches "Untitled — Kate" after 300 ms/);
+		const spaced = runtime(fakeDesktop([SPACED, ZEN]).desktop, { windows: ["Kate"] }).run;
+		await assert.rejects(spaced("return waitWindow(/Untitled — Kate/, { timeout: 300 })"), /no window matches \/Untitled — Kate\/ after 300 ms/);
+		await assert.rejects(spaced("return desktop.window('Zen Nothing')"), /No matching window found/);
+	});
+
+	test("a terminal whose title differs only in spaces is still refused by desktop.window", async () => {
+		const konsole = { ...KONSOLE, title: "pi-extra :  systemd-run — Konsole" };
+		const fake = fakeDesktop([konsole]);
+		const { run } = runtime(fake.desktop, { windows: ["Konsole"] });
+		await assert.rejects(run("return desktop.window('pi-extra : systemd-run — Konsole')"), /terminal windows are off limits/);
+	});
+});
+
 after(() => {
 	rmSync(STATE, { recursive: true, force: true });
 });

@@ -153,9 +153,12 @@ describe("extension wiring", () => {
 		assert.ok(DESCRIPTION.length < 3000, `description is ${DESCRIPTION.length} chars`);
 	});
 
-	test("agent/SYSTEM.md tells the model to check the recipes first and to compare window ids, not titles", () => {
+	test("agent/SYSTEM.md names each helper recipe inline and says to compare window ids, not titles", () => {
 		const system = readFileSync(new URL("../agent/SYSTEM.md", import.meta.url), "utf8");
-		assert.ok(system.includes("For a GUI task, first check the recipes in the desktop_script description (saveAs, menu, fill, clickByName, dolphinRename, dolphinNewFolder, look, shot). Use them before own steps. To check a result, compare window_id values or file contents, not a title change."));
+		for (const call of ["saveAs(win,", "menu(win,", "fill(win,", "clickByName(win,", "dolphinRename(win,", "dolphinNewFolder(win,", "look(win)", "shot({win})"]) {
+			assert.ok(system.includes(call), `SYSTEM.md names ${call}`);
+		}
+		assert.ok(system.includes("compare window_id values or file contents, not a title change"));
 	});
 
 	test("the description ends with an example of 10 lines or fewer", () => {
@@ -760,6 +763,14 @@ describe("prelude: terminal guard (with the allow-list)", () => {
 		await assert.rejects(run("const k = (await desktop.windows())[1]; return k.focus()"), /off limits/);
 		assert.equal(await run("return (await desktop.windows())[1].title"), KONSOLE.title);
 		assert.equal(await run("return JSON.parse(JSON.stringify((await desktop.windows())[1])).app_id"), "org.kde.konsole");
+	});
+
+	test("a terminal handle reads as its title in a string, so a title scan over windows() runs to the end", async () => {
+		const fake = fakeDesktop([ZEN, KONSOLE]);
+		const run = runtime(fake.desktop, { windows: ["Zen", "Konsole"] }).run;
+		assert.equal(await run("return String((await desktop.windows())[1])"), KONSOLE.title);
+		assert.equal(await run("return (await desktop.windows()).filter((t) => /zen|konsole/i.test(t)).map((w) => w.app_id).join(',')"), "zen,org.kde.konsole");
+		await assert.rejects(run("const k = (await desktop.windows())[1]; return k.focus()"), /off limits/);
 	});
 
 	test("a listed terminal is still refused for input", async () => {

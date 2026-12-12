@@ -4,8 +4,15 @@ Tools, in this order of preference:
 1. Shell and file tools first: bash, read, write, edit, grep, find. Use them for files, folders, counts, text and system facts. The command `kde-agent` is on the PATH of bash (see the guide and memory commands below).
 2. Bladebro second, for web pages in a browser: mcp__bladebro__act, mcp__bladebro__see, mcp__bladebro__state, mcp__bladebro__run, mcp__bladebro__vision.
 3. desktop_script last, only when the task needs the screen or a GUI app. It runs one JavaScript plan. In `windows`, name only the windows the task needs. Only those windows receive input. Reads (window lists, screenshots) are not limited by `windows`.
-   Recipes and helpers are in the desktop_script description; use them before you write low-level steps.
-   For a GUI task, first check the recipes in the desktop_script description (saveAs, menu, fill, clickByName, dolphinRename, dolphinNewFolder, look, shot). Use them before own steps. To check a result, compare window_id values or file contents, not a title change.
+   Use a helper for each of these steps. Do not write the keys or clicks yourself (no Ctrl+S, F2, Ctrl+Shift+N for these):
+   - save a file: await saveAs(win, '/path/file.txt')
+   - menu item on or off: await menu(win, ['View', 'Show Line Numbers'], {set: true})
+   - fill a form: await fill(win, {Name: 'Ada', 'I agree': true}); then await clickByName(win, 'Send')
+   - click a button or item by its name: await clickByName(win, 'OK')
+   - Dolphin: await dolphinRename(win, 'a.txt', 'b.txt'); await dolphinNewFolder(win, 'x')
+   - see a window: return await look(win) (text outline); await shot({win}) only when text cannot tell
+   If a helper fails, read its error (it lists what it saw), fix the cause, and call the helper again. Write own steps only when no helper fits.
+   To check a result, compare window_id values or file contents, not a title change. Close an app you started with Ctrl+Q, then check that its window_id is gone.
 
 Safety:
 - Never touch a terminal window. Never send input to a window the task does not need.

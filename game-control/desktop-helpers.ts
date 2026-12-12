@@ -31,12 +31,15 @@ const pollFor = async (fn, timeout) => {
 };
 const STALE = /snapshot|coordinate mapping|cached/;
 const FIELD_ROLES = ['entry', 'text box', 'text', 'combo box', 'spin button', 'password text'];
+// A title with each run of spaces as one space (no trim). A title match compares both sides this way.
+const squeeze = (s) => { let t = String(s === undefined || s === null ? '' : s); while (t.indexOf('  ') >= 0) t = t.split('  ').join(' '); return t; };
+const titleKey = (s) => squeeze(s).toLowerCase();
 const winTest = (m) => {
   if (!m) throw new Error('needs a window title, app id, RegExp or function');
   if (typeof m === 'function') return (w) => Boolean(m(w));
   if (isRegExp(m)) return (w) => { m.lastIndex = 0; return m.test(String(w.title || '')) || m.test(String(w.app_id || '')); };
-  const q = norm(m);
-  return (w) => [w.title, w.app_id, w.wm_class].some((v) => norm(v).indexOf(q) >= 0);
+  const q = titleKey(m);
+  return (w) => [w.title, w.app_id, w.wm_class].some((v) => titleKey(v).indexOf(q) >= 0);
 };
 // The node named name: exact first, then ignoring case, then (for names of 4+ characters only)
 // a substring. A short name such as OK must not match Book. A visible node wins over a hidden one.
@@ -163,11 +166,14 @@ const rawFinder = (win, key) => (win.__gcRaw && win.__gcRaw[key] ? win.__gcRaw[k
 // Every node of the application's tree (one read), as element handles. The raw finder: no scope.
 const allNodesOf = (win) => rawFinder(win, 'findAll').call(win, {}, { interactive_only: false });
 // The window's nodes (scope false: all the application's nodes), its top node, and every node read (all).
+// Each node remembers the lookup that finds it again (__gcFind), for an element that goes stale.
 const scopedTree = async (win, opts) => {
   const all = (await allNodesOf(win)) || [];
-  const sc = opts && opts.scope === false ? { nodes: all, top: null } : await scopeNodes(win, all);
+  const whole = !!opts && opts.scope === false;
+  const sc = whole ? { nodes: all, top: null } : await scopeNodes(win, all);
   if (sc.top) sc.nodes.forEach((el) => setOwn(el, '__gcTop', String(sc.top.role)));
-  return { all: all, nodes: sc.nodes.map((el) => fixEl(win, el)), top: sc.top };
+  const lookup = whole ? { interactive_only: false, scope: false } : { interactive_only: false };
+  return { all: all, nodes: tracked(win, {}, lookup, sc.nodes), top: sc.top };
 };
 const treeOf = async (win, opts) => (await scopedTree(win, opts)).nodes;
 // The names an error shows: up to 25 distinct names of the nodes that pass keep, in tree order.
@@ -450,17 +456,51 @@ g.saveAs = async (win, path, opts) => {
   return { saved: String(path), title: titled.title };
 };
 
+// The view of a file manager: the layered pane named Location View (Dolphin), else the window's frame. Tree coordinates.
+const viewRectOf = (nodes, top) => {
+  const view = nodes.find((n) => /location view/i.test(String(n.name || '')) && n.bounds);
+  if (view) return view.bounds;
+  return top && top.bounds ? top.bounds : null;
+};
+// True when the box b lies inside the box r (both in tree coordinates).
+const within = (b, r) => !!b && !!r && b.x >= r.x && b.y >= r.y && b.x + b.width <= r.x + r.width && b.y + b.height <= r.y + r.height;
+// The file is selected by a click when its box lies fully in the view. A file scrolled out of view is selected by
+// typing its name: the view's type-ahead selects it and scrolls it into view. No click is made outside the window.
 g.dolphinRename = async (win, from, to, opts) => {
   const o = opts || {};
   const timeout = o.timeout === undefined ? 5000 : o.timeout;
   await g.focusAndCheck(win);
   let seen = [];
-  const item = await pollFor(async () => { seen = await treeOf(win); return pickNode(seen, from, null); }, timeout);
+  let top = null;
+  // The file's node: the one in the view when there is one (a Places entry may have the same name), else any.
+  const findItem = async () => {
+    const sc = await scopedTree(win);
+    seen = sc.nodes;
+    top = sc.top;
+    const box = viewRectOf(sc.nodes, sc.top);
+    return pickNode(sc.nodes.filter((n) => within(n.bounds, box)), from, null) || pickNode(sc.nodes, from, null);
+  };
+  const item = await pollFor(findItem, timeout);
   if (!item) {
     const items = listNames(seen, (n) => /item|cell/.test(norm(n.role)));
     throw new Error('no item named "' + from + '" in the view (it may be off screen, or not in the accessibility tree). Names here: ' + (items !== '(none)' ? items : listNames(seen, () => true)));
   }
-  await item.click();
+  const view = viewRectOf(seen, top);
+  const offView = !!item.bounds && !!view && !within(item.bounds, view);
+  if (!offView) {
+    await item.click();
+  } else {
+    // A file in the view that has the keyboard focus gives the view the focus; otherwise one click on a shown file does.
+    const shown = seen.filter((n) => /item|cell|row/.test(norm(n.role)) && n.name !== from && within(n.bounds, view));
+    if (shown.length > 0 && !shown.some((n) => hasState(n, 'focused'))) await shown[0].click();
+    await win.type(String(from));
+    const picked = await pollFor(async () => { const hit = await findItem(); return hit && hasState(hit, 'selected') ? hit : null; }, 3000);
+    if (!picked) throw new Error('"' + from + '" is out of view, and typing its name did not select it. Selected: ' + listNames(seen, (n) => hasState(n, 'selected')));
+  }
+  // The names are counted before and after: a Places entry may keep the old name, so the old name being present is
+  // not the proof. The rename is applied when one node less has the old name and one more has the new name.
+  const countNamed = (nodes, name) => nodes.filter((n) => String(n.name || '') === String(name)).length;
+  const start = { from: countNamed(seen, from), to: countNamed(seen, to) };
   await sleep(300);
   await win.press('F2');
   await sleep(500);
@@ -472,11 +512,11 @@ g.dolphinRename = async (win, from, to, opts) => {
   const end = Date.now() + 4000;
   for (;;) {
     const nodes = await treeOf(win);
-    const sawTo = nodes.some((n) => String(n.name || '') === String(to));
-    const sawFrom = nodes.some((n) => String(n.name || '') === String(from));
-    if (sawTo && !sawFrom) return { renamed: String(to), verified: true };
+    const nowFrom = countNamed(nodes, from);
+    const nowTo = countNamed(nodes, to);
+    if (nowTo > start.to && nowFrom < start.from) return { renamed: String(to), verified: true };
     if (Date.now() >= end) {
-      if (sawFrom) throw new Error('rename not applied: "' + from + '" is still in the view');
+      if (nowFrom >= start.from) throw new Error('rename not applied: "' + from + '" is still in the view');
       return { renamed: String(to), verified: false };
     }
     await sleep(300);
@@ -703,52 +743,91 @@ const setOwn = (obj, key, value) => {
   try { Object.defineProperty(obj, key, { value: value, configurable: true, writable: true, enumerable: false }); } catch (e) { /* not extensible: no method */ }
 };
 // A click the REPL refuses for an element's bounds is retried at the element's centre, in tree
-// coordinates (clickTree), when the element has bounds. The log says so.
+// coordinates (clickTree), when the element has bounds. The log says so. A centre outside the window (the
+// element is scrolled out of view) is not clicked: the error says so.
 const CLICK_FALLBACK = /No clickable bounds|click-equivalent|coordinate mapping failed/;
+// The element actions that take an element index. The REPL refuses one whose snapshot a later read replaced.
+const ELEMENT_ACTIONS = ['click', 'doubleClick', 'rightClick', 'setValue', 'type', 'press', 'performAction'];
+const STALE_SNAPSHOT = /is not the cached snapshot/;
+// The lookup that found el, run again on a fresh read: the same role, name and bounds, the same index if it has one.
+const refindEl = async (el) => {
+  const meta = el.__gcFind;
+  const hits = await scopedFindAll(meta.win, meta.matcher, meta.opts);
+  const same = hits.filter((h) => h.role === el.role && h.name === el.name && JSON.stringify(h.bounds || null) === JSON.stringify(el.bounds || null));
+  if (!same.length) throw new Error('the element "' + String(el.name || el.role) + '" is no longer in the window (it changed or went away); look it up again');
+  return same.find((h) => typeof el.index === 'number' && h.index === el.index) || same[0];
+};
+const clickNode = async (w, el, args) => {
+  // A push button of a dialog is clicked at its centre with the pointer. The AT-SPI action of such a button
+  // can block the REPL when the action opens or closes a modal dialog. Without bounds, el.click is used.
+  if (args.length === 0 && el.__gcTop && DIALOG_TOP.test(norm(el.__gcTop)) && norm(el.role) === 'push button' && el.bounds) {
+    const pb = el.bounds;
+    console.log('pointer click: ' + String(el.name || ''));
+    return g.clickTree(w, Math.round(pb.x + pb.width / 2), Math.round(pb.y + pb.height / 2));
+  }
+  try {
+    return await el.__gcRawAct.click.apply(el, args);
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (!CLICK_FALLBACK.test(msg) || !el.bounds) throw e;
+    const b = el.bounds;
+    const x = Math.round(b.x + b.width / 2);
+    const y = Math.round(b.y + b.height / 2);
+    console.log('click fallback: tree point (' + x + ',' + y + ')');
+    try {
+      return await g.clickTree(w, x, y);
+    } catch (ce) {
+      throw new Error('"' + String(el.name || el.role) + '" is not on screen (scrolled out of view), so it was not clicked: ' + String((ce && ce.message) || ce));
+    }
+  }
+};
+const runAct = (w, el, key, args) => (key === 'click' ? clickNode(w, el, args) : el.__gcRawAct[key].apply(el, args));
 const fixEl = (w, el) => {
   if (!el || typeof el !== 'object' || typeof el.click !== 'function' || el.__gcClick) return el;
-  const click = el.click;
+  const raw = {};
+  for (const key of ELEMENT_ACTIONS) {
+    if (typeof el[key] === 'function') raw[key] = el[key];
+  }
   setOwn(el, '__gcClick', true);
-  setOwn(el, 'click', async (...args) => {
-    // A push button of a dialog is clicked at its centre with the pointer. The AT-SPI action of such a button
-    // can block the REPL when the action opens or closes a modal dialog. Without bounds, el.click is used.
-    if (args.length === 0 && el.__gcTop && DIALOG_TOP.test(norm(el.__gcTop)) && norm(el.role) === 'push button' && el.bounds) {
-      const pb = el.bounds;
-      console.log('pointer click: ' + String(el.name || ''));
-      return g.clickTree(w, Math.round(pb.x + pb.width / 2), Math.round(pb.y + pb.height / 2));
-    }
-    try {
-      return await click.apply(el, args);
-    } catch (e) {
-      const msg = String((e && e.message) || e);
-      if (!CLICK_FALLBACK.test(msg) || !el.bounds) throw e;
-      const b = el.bounds;
-      const x = Math.round(b.x + b.width / 2);
-      const y = Math.round(b.y + b.height / 2);
-      console.log('click fallback: tree point (' + x + ',' + y + ')');
-      return g.clickTree(w, x, y);
-    }
-  });
+  setOwn(el, '__gcRawAct', raw);
+  // An action the REPL refuses as stale runs once more on the element found again (a fresh read).
+  for (const key of Object.keys(raw)) {
+    setOwn(el, key, async (...args) => {
+      try {
+        return await runAct(w, el, key, args);
+      } catch (e) {
+        if (!STALE_SNAPSHOT.test(String((e && e.message) || e)) || !el.__gcFind) throw e;
+        const fresh = await refindEl(el);
+        return runAct(w, fresh, key, args);
+      }
+    });
+  }
   return el;
 };
+// The elements of one lookup, each with the lookup that found it (for refindEl) and the window's helpers.
+const tracked = (win, matcher, opts, list) => list.map((el) => {
+  if (el && typeof el === 'object') setOwn(el, '__gcFind', { win: win, matcher: matcher, opts: opts });
+  return fixEl(win, el);
+});
 // A node's key: its index when it has one, else its role, name and bounds.
 const keyOf = (n) => (typeof n.index === 'number' ? 'i' + n.index : 'r' + JSON.stringify([n.role, n.name, n.bounds || null]));
-// findAll keeps the matches whose index is in the window's scope. The tree is read twice (the matches, then
-// the tree), so each match is checked against the tree. A tree that changed between the reads is read again.
+// findAll keeps the matches whose index is in the window's scope. The scope is read first and the matches last, so
+// the handles returned are from the latest read (a read after them would make them stale). A tree that changed
+// between the two reads is read again.
 const scopedFindAll = async (win, matcher, opts) => {
   const o = opts || {};
   const pass = Object.assign({}, o);
   delete pass.scope;
   const findAllRaw = rawFinder(win, 'findAll');
-  if (o.scope === false) return ((await findAllRaw.call(win, matcher, pass)) || []).map((el) => fixEl(win, el));
+  if (o.scope === false) return tracked(win, matcher, o, (await findAllRaw.call(win, matcher, pass)) || []);
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const hits = (await findAllRaw.call(win, matcher, pass)) || [];
     const sc = await scopedTree(win);
+    const hits = (await findAllRaw.call(win, matcher, pass)) || [];
     if (!hits.every((h) => sc.all.some((n) => keyOf(n) === keyOf(h) && n.role === h.role && n.name === h.name))) continue;
     const kept = new Set(sc.nodes.map(keyOf));
     const out = hits.filter((h) => kept.has(keyOf(h)));
     if (sc.top) out.forEach((h) => setOwn(h, '__gcTop', String(sc.top.role)));
-    return out.map((h) => fixEl(win, h));
+    return tracked(win, matcher, o, out);
   }
   throw new Error('the window tree changed during the lookup; run it again');
 };
@@ -761,7 +840,10 @@ const scopedWaitFor = async (win, matcher, opts) => {
   const o = opts || {};
   const pass = Object.assign({}, o);
   delete pass.scope;
-  if (o.scope === false) return fixEl(win, await rawFinder(win, 'waitFor').call(win, matcher, pass));
+  if (o.scope === false) {
+    const hit = await rawFinder(win, 'waitFor').call(win, matcher, pass);
+    return hit ? tracked(win, matcher, o, [hit])[0] : hit;
+  }
   const timeout = o.timeoutMs !== undefined ? o.timeoutMs : o.timeout !== undefined ? o.timeout : 10000;
   const end = Date.now() + timeout;
   for (;;) {
@@ -786,6 +868,8 @@ const wrapFinders = (w) => {
 const addHelpers = (w) => {
   if (!w || typeof w !== 'object' || w.__gcAug) return w;
   setOwn(w, '__gcAug', true);
+  // A window handle reads as its title in a string (a scan of desktop.windows() that tests the titles works).
+  setOwn(w, 'toString', () => String(w.title || ''));
   const extra = {
     look: (opts) => g.look(w, opts),
     clickTree: (x, y) => g.clickTree(w, x, y),
@@ -805,6 +889,30 @@ const addHelpers = (w) => {
   wrapFinders(w);
   return w;
 };
+// desktop.window(title) (and app, getWindow) also match a title whose runs of spaces differ. The fallback runs only
+// when the REPL finds nothing, and a terminal window it finds is refused as the guard refuses it.
+const titleHit = async (q) => {
+  const want = titleKey(q);
+  return (await d.windows()).find((w) => [w.title, w.app_id, w.wm_class].some((v) => titleKey(v).indexOf(want) >= 0)) || null;
+};
+if (!d.__gcTitles) {
+  Object.defineProperty(d, '__gcTitles', { value: true });
+  for (const key of ['window', 'app', 'getWindow']) {
+    if (typeof d[key] !== 'function') continue;
+    const prev = d[key].bind(d);
+    d[key] = async (q) => {
+      try {
+        return await prev(q);
+      } catch (e) {
+        if (typeof q !== 'string' || !/no matching window/i.test(String((e && e.message) || e))) throw e;
+        const hit = await titleHit(q);
+        if (!hit) throw e;
+        if (GUARD_TERM && isTerm(hit)) throw new Error(OFF + ' (' + (hit.app_id || hit.wm_class || 'unknown app') + ')');
+        return hit;
+      }
+    };
+  }
+}
 if (!d.__gcHandles) {
   Object.defineProperty(d, '__gcHandles', { value: true });
   const prevWindow = d.window.bind(d);
