@@ -1,33 +1,53 @@
 /**
  * game-control — desktop and game control helpers for pi.
  *
- * Part 1 (screenshots): computer-use-linux captures through the
- * xdg-desktop-portal on KDE Plasma. The KDE portal writes every capture to
- * ~/Pictures/Screenshot_*.png, and the sandbox cannot delete it. This
- * extension routes captures through Spectacle (KDE's screenshot tool, trusted
- * by KWin) into the temp path that computer-use-linux asks for.
+ * Part 1: make computer-use-linux (npm:@avifen/computer-use-linux) work in the
+ * read-only sandbox on KDE Plasma. The extension writes a launcher script and
+ * points COMPUTER_USE_LINUX_BIN at it. Only the computer-use-linux process
+ * gets the changed environment; the pi process keeps its own.
  *
- * computer-use-linux has no Spectacle backend. Its only pluggable external
- * program is `gnome-screenshot -f <path>`, so the shim carries that name and
- * runs Spectacle. Spectacle gets its own config dir, so it never copies the
- * capture to the user's clipboard.
+ * The launcher fixes two problems:
  *
- * Set GAME_CONTROL_SCREENSHOT=portal to keep the stock portal route.
+ * 1. Runtime dir. computer-use-linux keeps its capture lock, indicator socket
+ *    and virtual-pen lock in $XDG_RUNTIME_DIR. /run/user/<uid> is read-only in
+ *    the sandbox, so every screenshot failed ("could not open indicator
+ *    capture lock"). When $XDG_RUNTIME_DIR is not writable, the launcher uses
+ *    ~/.cache/game-control/runtime (0700) and makes WAYLAND_DISPLAY absolute,
+ *    so the Wayland connection still finds the real socket.
+ *
+ * 2. Screenshots. On KDE the package captures through the desktop portal,
+ *    which writes every capture to ~/Pictures/Screenshot_*.png; the sandbox
+ *    cannot delete those. The package has no Spectacle backend. Its only
+ *    pluggable external program is `gnome-screenshot -f <path>`, so a shim
+ *    with that name runs Spectacle (KDE's screenshot tool, trusted by KWin)
+ *    straight into the temp path. Spectacle gets its own config dir, so a
+ *    capture never goes to the user's clipboard.
+ *
+ * Opt-outs: GAME_CONTROL_LAUNCHER=off (no launcher at all),
+ * GAME_CONTROL_SCREENSHOT=portal (keep the portal route). A
+ * COMPUTER_USE_LINUX_BIN or COMPUTER_USE_LINUX_SCREENSHOT_BACKEND that is
+ * already set wins.
  */
 
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "game-control");
 const BIN_DIR = join(CACHE_DIR, "bin");
+const SHIM_DIR = join(CACHE_DIR, "shim");
+const RUNTIME_DIR = join(CACHE_DIR, "runtime");
 const SPECTACLE_CONFIG_DIR = join(CACHE_DIR, "spectacle-config");
+
+const AGENT_DIR = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+const PACKAGE_BIN_DIR = join(AGENT_DIR, "npm", "node_modules", "@avifen", "computer-use-linux", "npm", "bin");
+const REAL_BINARY = join(PACKAGE_BIN_DIR, `computer-use-linux-${process.platform}-${process.arch}`);
 
 const SPECTACLE_RC = "[General]\nclipboardGroup=PostScreenshotDoNothing\n";
 
-// Called by computer-use-linux as: gnome-screenshot [-w] [-p] -f <path>
-const SHIM = `#!/bin/sh
+// Called by computer-use-linux as: gnome-screenshot [-w] -f <path>
+const SCREENSHOT_SHIM = `#!/bin/sh
 # game-control: gnome-screenshot interface, Spectacle capture. Written by
 # pi-extra/game-control/index.ts; edits here are overwritten.
 out=""
@@ -47,6 +67,33 @@ code=$?
 exit 0
 `;
 
+function launcherScript(spectacleShim: boolean): string {
+	return `#!/bin/sh
+# game-control: computer-use-linux launcher. Written by
+# pi-extra/game-control/index.ts; edits here are overwritten.
+pkg="${PACKAGE_BIN_DIR}"
+[ -n "$COMPUTER_USE_LINUX_INDICATOR_BIN" ] || [ ! -x "$pkg/computer-use-linux-indicator" ] || export COMPUTER_USE_LINUX_INDICATOR_BIN="$pkg/computer-use-linux-indicator"
+[ -n "$COMPUTER_USE_LINUX_COSMIC_HELPER" ] || [ ! -x "$pkg/computer-use-linux-cosmic" ] || export COMPUTER_USE_LINUX_COSMIC_HELPER="$pkg/computer-use-linux-cosmic"
+if [ -z "$XDG_RUNTIME_DIR" ] || [ ! -w "$XDG_RUNTIME_DIR" ]; then
+  case "$WAYLAND_DISPLAY" in
+    /*|"") ;;
+    *) [ -z "$XDG_RUNTIME_DIR" ] || export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ;;
+  esac
+  mkdir -p -m 700 "${RUNTIME_DIR}"
+  export XDG_RUNTIME_DIR="${RUNTIME_DIR}"
+fi
+${
+	spectacleShim
+		? `if [ -z "$COMPUTER_USE_LINUX_SCREENSHOT_BACKEND" ] && command -v spectacle >/dev/null 2>&1; then
+  export PATH="${SHIM_DIR}:$PATH"
+  export COMPUTER_USE_LINUX_SCREENSHOT_BACKEND=gnome-screenshot
+fi
+`
+		: ""
+}exec "${REAL_BINARY}" "$@"
+`;
+}
+
 function writeIfChanged(path: string, content: string, mode?: number): void {
 	let current: string | null = null;
 	try {
@@ -56,25 +103,40 @@ function writeIfChanged(path: string, content: string, mode?: number): void {
 	if (mode !== undefined) chmodSync(path, mode);
 }
 
-function setupScreenshotShim(): void {
-	if (process.env.GAME_CONTROL_SCREENSHOT === "portal") return;
-	if (process.env.XDG_CURRENT_DESKTOP?.split(":").includes("KDE") !== true) return;
-	if (process.env.COMPUTER_USE_LINUX_SCREENSHOT_BACKEND) return; // user choice wins
+function isExecutableFile(path: string): boolean {
+	try {
+		if (!statSync(path).isFile()) return false;
+		accessSync(path, constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function setupLauncher(): void {
+	if (process.env.GAME_CONTROL_LAUNCHER === "off") return;
+	if (process.env.COMPUTER_USE_LINUX_BIN?.trim()) return; // user choice wins
+	if (!isExecutableFile(REAL_BINARY)) return; // package or its binary missing
+	const kde = process.env.XDG_CURRENT_DESKTOP?.split(":").includes("KDE") === true;
+	const spectacleShim = kde && process.env.GAME_CONTROL_SCREENSHOT !== "portal";
+	const launcher = join(BIN_DIR, "computer-use-linux");
 	try {
 		mkdirSync(BIN_DIR, { recursive: true });
-		mkdirSync(SPECTACLE_CONFIG_DIR, { recursive: true });
-		writeIfChanged(join(SPECTACLE_CONFIG_DIR, "spectaclerc"), SPECTACLE_RC);
-		writeIfChanged(join(BIN_DIR, "gnome-screenshot"), SHIM, 0o755);
+		if (spectacleShim) {
+			mkdirSync(SHIM_DIR, { recursive: true });
+			mkdirSync(SPECTACLE_CONFIG_DIR, { recursive: true });
+			writeIfChanged(join(SPECTACLE_CONFIG_DIR, "spectaclerc"), SPECTACLE_RC);
+			writeIfChanged(join(SHIM_DIR, "gnome-screenshot"), SCREENSHOT_SHIM, 0o755);
+		}
+		writeIfChanged(launcher, launcherScript(spectacleShim), 0o755);
 	} catch {
-		return; // leave the stock portal route in place
+		return; // leave the package defaults in place
 	}
-	const path = (process.env.PATH ?? "").split(delimiter).filter((d) => d && d !== BIN_DIR);
-	process.env.PATH = [BIN_DIR, ...path].join(delimiter);
-	process.env.COMPUTER_USE_LINUX_SCREENSHOT_BACKEND = "gnome-screenshot";
+	process.env.COMPUTER_USE_LINUX_BIN = launcher;
 }
 
 export default function (_pi: ExtensionAPI) {
-	// computer-use-linux reads process.env when its first tool call starts the
-	// desktop process, so setting it at load time is early enough.
-	setupScreenshotShim();
+	// computer-use-linux reads COMPUTER_USE_LINUX_BIN when its first tool call
+	// starts the desktop process, so setting it at load time is early enough.
+	setupLauncher();
 }

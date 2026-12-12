@@ -6,23 +6,29 @@ Research: `REPORT-2026-12-12-research.md`.
 Desktop control for apps comes from the package `npm:@avifen/computer-use-linux`
 (installed in Pi settings). This extension adds what that package lacks.
 
-## Screenshots without files in ~/Pictures (KDE)
+## Sandbox launcher for computer-use-linux
 
-On KDE Plasma, computer-use-linux captures through the desktop portal. The
-portal writes every capture to `~/Pictures/Screenshot_*.png`, and the sandbox
-cannot delete it. At load time this extension:
+At load time the extension writes `~/.cache/game-control/bin/computer-use-linux`
+and sets `COMPUTER_USE_LINUX_BIN` to it. Only the computer-use-linux process
+gets the changed environment; the pi process keeps its own. The launcher fixes:
 
-- writes a shim `~/.cache/game-control/bin/gnome-screenshot`. It takes the
-  `gnome-screenshot -f <path>` interface (the only external screenshot program
-  computer-use-linux can call) and captures with Spectacle
-  (`spectacle -i -b -n -f -o <path>`), straight to the temp path;
-- gives Spectacle its own config (`~/.cache/game-control/spectacle-config/`),
-  so a capture never goes to the clipboard;
-- puts the shim dir first on `PATH` and sets
-  `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND=gnome-screenshot`.
+- **Runtime dir.** The package keeps its capture lock, indicator socket and
+  virtual-pen lock in `$XDG_RUNTIME_DIR`. `/run/user/1000` is read-only in the
+  sandbox, so every screenshot failed (`could not open indicator capture
+  lock`). When that dir is not writable, the launcher uses
+  `~/.cache/game-control/runtime` (0700) and makes `WAYLAND_DISPLAY` absolute.
+- **Screenshots (KDE).** The package captures through the desktop portal, which
+  writes every capture to `~/Pictures/Screenshot_*.png` (the sandbox cannot
+  delete them). The package has no Spectacle backend; its only pluggable
+  program is `gnome-screenshot -f <path>`. The shim
+  `~/.cache/game-control/shim/gnome-screenshot` has that name and runs
+  Spectacle (`spectacle -i -b -n -f -o <path>`) straight into the temp path,
+  with its own config (`~/.cache/game-control/spectacle-config/`), so a capture
+  never goes to the clipboard.
 
-It does nothing outside KDE, when `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND` is
-already set, or when `GAME_CONTROL_SCREENSHOT=portal`.
+Opt-outs: `GAME_CONTROL_LAUNCHER=off`, `GAME_CONTROL_SCREENSHOT=portal`. A
+`COMPUTER_USE_LINUX_BIN` or `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND` that is
+already set wins.
 
 ## Install
 
