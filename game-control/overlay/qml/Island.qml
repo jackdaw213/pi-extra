@@ -1,4 +1,4 @@
-// The Dynamic Island (DESIGN-dynamic-island.md): one surface at the top centre whose shape follows
+// The Dynamic Island: one surface at the top centre whose shape follows
 // what it shows. scene.py decides the state and the size (shapeW, shapeH, animated there, so the
 // input region and the blur region match every frame); this file only draws it.
 //

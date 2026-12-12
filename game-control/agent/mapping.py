@@ -1,7 +1,7 @@
 """Pi's RPC events as pill messages, and the agent's own state. Pure: no sockets, no processes.
 
-The pill messages follow the shared contract (PLAN-desktop-agent.md). The step lines are the action
-labels of DESIGN-dynamic-island.md section 2 (tool_label): what the island shows while a tool runs.
+The pill messages follow the contract in overlay/protocol.py. The step lines are the action
+labels (tool_label): what the island shows while a tool runs.
 The rules copy pill.ts (the terminal Pi's pill), so both show the same labels. Thinking is sent as
 its own kind and the island does not show it. Done, stopped and error end the run.
 """

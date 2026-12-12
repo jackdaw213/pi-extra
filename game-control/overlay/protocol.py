@@ -7,7 +7,7 @@ upstream computer-use-linux-indicator (agent-sh/computer-use-linux, src/indicato
 - {"capture": "begin"} and {"capture": "end"} around every screen capture. The overlay
   answers "begin" on the same socket with b"shown" or b"empty".
 
-Pill (shared contract, game-control/PLAN-desktop-agent.md):
+Pill (the contract between Pi, the KDE agent and the overlay):
 
 - in, on $GAME_CONTROL_PILL_DIR/pill.sock (default /tmp/game-control/pill.sock):
   {"kind": "status" | "thinking" | "text" | "step" | "takeover" | "clear",

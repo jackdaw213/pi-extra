@@ -291,7 +291,7 @@ def _typed_tail(text: str) -> str:
     return "…" + text[-TYPED_TAIL:]
 
 # ---------------------------------------------------------------------------------------------
-# The Dynamic Island (DESIGN-dynamic-island.md). One surface at the top centre. Its shape follows
+# The Dynamic Island. One surface at the top centre. Its shape follows
 # what it shows: the current action (Line), the last steps (Line, on hover), the answer (after the
 # agent is done: up to a cap, then it scrolls), and the idle line with the last result's title
 # (after the answer closes; hover shows the answer again). Thinking is never shown, and text is

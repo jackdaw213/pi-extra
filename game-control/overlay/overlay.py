@@ -5,7 +5,7 @@ Indicator (the upstream protocol, see protocol.py and capture.py): the same sock
 capture lock and acknowledgement, the same cursor, click ripple, keycaps and typing line, with
 no upstream "is using your computer" pill. Click-through everywhere.
 
-The island (DESIGN-dynamic-island.md, the shared contract in PLAN-desktop-agent.md): top centre, from
+The island (the message contract is in protocol.py): top centre, from
 $GAME_CONTROL_PILL_DIR/pill.sock. Its shape follows what it shows (scene.Island). Only its rectangle
 takes the pointer (the window mask), the play/pause, stop and close buttons send their events to
 pill-events.sock, and KWin blurs it behind (blur.py). It sits below the top panel (panel.py): the

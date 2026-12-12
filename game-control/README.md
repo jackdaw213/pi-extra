@@ -1,7 +1,6 @@
 # game-control
 
-Pi tools for desktop and game control. Plan: `REPORT-game-control.md`.
-Research: `REPORT-2026-12-12-research.md`.
+Pi tools for desktop and game control, and the KDE agent with its Dynamic Island.
 
 Desktop control for apps comes from the package `npm:@avifen/computer-use-linux`
 (installed in Pi settings). This extension adds what that package lacks.
@@ -723,7 +722,7 @@ already set wins.
 
 ### Dynamic Island
 
-The status pill is now the Dynamic Island (`DESIGN-dynamic-island.md`): one surface at the top
+The status pill is now the Dynamic Island: one surface at the top
 centre, under the top panel (or at the top edge while a full-screen window is active), whose shape
 follows what it shows. `scene.py` (`Island`) decides the state and the size; `qml/Island.qml` draws it.
 
@@ -1083,7 +1082,7 @@ names, facts only), and the quick-question recipe (a read-only screenshot of the
 Everything is in `GAME_CONTROL_PILL_DIR` (default `/tmp/game-control`, mode 0700): `agent.sock`
 (the CLI), `pill-events.sock` (the pill's clicks and asks), `agentd.lock`, `agentd.log` (the
 daemon), `pi.log` (the Pi process's stderr). The overlay's `pill.sock` is the shared contract
-(PLAN-desktop-agent.md).
+(`overlay/protocol.py`).
 
 - `KDE_AGENT_PI`: the pi-bolt program (default: `pi-bolt` on PATH).
 - `GAME_CONTROL_AGENT_HOME`: the Pi project folder of the agent (default

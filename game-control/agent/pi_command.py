@@ -31,7 +31,7 @@ from typing import Optional
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAME_CONTROL = os.path.dirname(HERE)
 
-# Shell and Pi file tools first, bladebro second, desktop_script last (PLAN-desktop-agent.md).
+# Shell and Pi file tools first, bladebro second, desktop_script last.
 SHELL_TOOLS = ["read", "write", "edit", "bash", "grep", "find"]
 BLADEBRO_TOOLS = ["act", "see", "state", "run", "vision"]
 DESKTOP_TOOL = "desktop_script"

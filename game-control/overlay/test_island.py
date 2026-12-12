@@ -2,7 +2,7 @@
 
 The island shows the current action, the last steps on hover, the answer after the agent is done
 (up to a cap, then it scrolls), and the idle line with the last result's title. It never shows
-thinking, and text is collected silently until the run is done (DESIGN-dynamic-island.md).
+thinking, and text is collected silently until the run is done.
 """
 
 import json

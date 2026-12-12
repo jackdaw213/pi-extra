@@ -46,7 +46,7 @@ export type PillEvent = (typeof PILL_EVENTS)[number];
 export type PillState = "idle" | "thinking" | "acting" | "paused" | "done" | "error" | "stopped";
 export type PillKind = "status" | "thinking" | "text" | "step" | "takeover" | "clear";
 
-/** One message for the pill (the shared contract in PLAN-desktop-agent.md). */
+/** One message for the pill (the contract is in overlay/protocol.py). */
 export interface PillMessage {
 	kind: PillKind;
 	state?: PillState;
@@ -97,7 +97,7 @@ const RESULT_LINE_CHARS = 160;
 const PATTERN_CHARS = 24;
 const BLADEBRO = "mcp__bladebro__";
 const IMAGE_FILE = /\.(png|jpe?g|webp|gif)$/i;
-// Friendly names of the programs `host-run` starts (DESIGN-dynamic-island.md, section 2). The same table as agent/mapping.py.
+// Friendly names of the programs `host-run` starts The same table as agent/mapping.py.
 const OPEN_NAMES: Record<string, string> = {
 	dolphin: "Dolphin",
 	kate: "Kate",
@@ -496,7 +496,7 @@ function humanize(name: string): string {
 }
 
 /**
- * The short action label of one tool call (DESIGN-dynamic-island.md, section 2): what the status
+ * The short action label of one tool call: what the status
  * pill's step line says while the tool runs. The same rules as agent/mapping.py (tool_label).
  */
 export function toolLabel(toolName: string, args: unknown): string {
