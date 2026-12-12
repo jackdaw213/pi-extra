@@ -19,6 +19,14 @@ KDE agent (game-control/agent): one more kind, "ask", for the ask panel under th
   {"kind": "ask", "state": "open" | "answer" | "close", "text": <question>}
   and the answer text in {"kind": "text"} messages. Out, to pill-events.sock:
   {"event": "ask", "text": <question>} (Enter) and {"event": "ask_hide"} (Esc).
+  Voice input (kde-agent talk) shows as status "acting" with a step line "Listening ...".
+
+Guide (WP3b): the result cards and the picture-in-picture player.
+  {"kind": "cards", "state": "show", "items": [{"n", "title", "channel", "duration", "thumb"}, ...]}
+  {"kind": "cards", "state": "hide"}
+  {"kind": "pip", "state": "play", "url": <stream URL>, "text": <title>, "corner": "tl"|"tr"|"bl"|"br"}
+  {"kind": "pip", "state": "pause" | "resume" | "close"}
+  {"kind": "pip", "state": "corner", "corner": ...}
 """
 
 from __future__ import annotations
@@ -52,8 +60,18 @@ PILL_SOCKET_NAME = "pill.sock"
 PILL_EVENTS_SOCKET_NAME = "pill-events.sock"
 
 MAX_DATAGRAM = 16_384
-PILL_KINDS = ("status", "thinking", "text", "step", "takeover", "clear", "ask")
+PILL_KINDS = ("status", "thinking", "text", "step", "takeover", "clear", "ask", "cards", "pip")
 PILL_STATES = ("idle", "thinking", "acting", "paused", "done", "error", "stopped")
+CARDS_STATES = ("show", "hide")
+PIP_STATES = ("play", "pause", "resume", "close", "corner")
+CORNERS = ("tl", "tr", "bl", "br")
+PIP_DEFAULT_CORNER = "br"
+CARDS_MAX = 9
+CARD_TITLE_CHARS = 200
+CARD_CHANNEL_CHARS = 120
+CARD_DURATION_CHARS = 32
+CARD_THUMB_CHARS = 600
+PIP_URL_CHARS = 4_000
 PILL_EVENTS = ("stop", "pause", "resume")
 ASK_STATES = ("open", "answer", "close")
 ASK_EVENTS = ("ask", "ask_hide")
@@ -170,6 +188,41 @@ class PillMessage:
     text: str = ""
     seconds: int = 0
     source: str = "extension"
+    items: list = field(default_factory=list)
+    url: str = ""
+    corner: str = ""
+
+
+def _web_url(value: Any, limit: int) -> Optional[str]:
+    """An http(s) URL no longer than `limit`, else None."""
+    if not isinstance(value, str) or len(value) > limit:
+        return None
+    return value if value.startswith(("http://", "https://")) and not any(c.isspace() for c in value) else None
+
+
+def parse_cards(raw: Any) -> list[dict]:
+    """The card items of a cards message: at most CARDS_MAX dicts with n 1..9. Bad items are dropped."""
+    if not isinstance(raw, list):
+        return []
+    items: list[dict] = []
+    for entry in raw:
+        if not isinstance(entry, dict) or len(items) >= CARDS_MAX:
+            continue
+        number = _int_or_none(entry.get("n"))
+        if number is None or not 1 <= number <= CARDS_MAX:
+            continue
+        items.append({
+            "n": number,
+            "title": _text(entry.get("title"), CARD_TITLE_CHARS),
+            "channel": _text(entry.get("channel"), CARD_CHANNEL_CHARS),
+            "duration": _text(entry.get("duration"), CARD_DURATION_CHARS),
+            "thumb": _web_url(entry.get("thumb"), CARD_THUMB_CHARS) or "",
+        })
+    return items
+
+
+def _text(value: Any, limit: int) -> str:
+    return value[:limit] if isinstance(value, str) else ""
 
 
 def parse_pill(data: bytes) -> Optional[PillMessage]:
@@ -190,6 +243,10 @@ def parse_pill(data: bytes) -> Optional[PillMessage]:
         return None
     if kind == "ask" and state not in ASK_STATES:
         return None
+    if kind == "cards" and state not in CARDS_STATES:
+        return None
+    if kind == "pip" and state not in PIP_STATES:
+        return None
     text = raw.get("text", "")
     if not isinstance(text, str):
         text = ""
@@ -198,12 +255,34 @@ def parse_pill(data: bytes) -> Optional[PillMessage]:
         source = "extension"
     seconds = _int_or_none(raw.get("seconds", 0)) or 0
     seconds = min(max(seconds, 0), TAKEOVER_MAX_SECONDS)
+    items: list[dict] = []
+    url = ""
+    corner = ""
+    if kind == "cards":
+        items = parse_cards(raw.get("items")) if state == "show" else []
+        if state == "show" and not items:
+            return None
+    if kind == "pip":
+        if state == "play":
+            # The stream URL is what the player opens: a bad one is refused, not played.
+            url = _web_url(raw.get("url"), PIP_URL_CHARS)
+            if url is None:
+                return None
+        corner_raw = raw.get("corner", "")
+        if state in ("play", "corner"):
+            corner = corner_raw if corner_raw in CORNERS else PIP_DEFAULT_CORNER
+            if state == "corner" and corner_raw not in CORNERS:
+                return None
+        text = text[:CARD_TITLE_CHARS]
     return PillMessage(
         kind=kind,
         state=state if isinstance(state, str) else "",
         text=text[:PILL_TEXT_LIMIT],
         seconds=seconds,
         source=source[:PILL_SOURCE_LIMIT],
+        items=items,
+        url=url,
+        corner=corner,
     )
 
 

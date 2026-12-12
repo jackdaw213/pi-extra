@@ -2,8 +2,18 @@
 """kde-agent: the command line of the KDE agent (bin/kde-agent runs this file).
 
     kde-agent toggle            show or hide the ask field on the pill (bind this to a shortcut)
+    kde-agent talk [--wav F]    one spoken question: record until the pause, transcribe, ask (bind to a shortcut)
     kde-agent ask "question"    ask the agent; prints the answer (--json for all fields)
-    kde-agent stop              stop the running answer (the pill's Stop button does the same)
+    kde-agent search "query" [-n 5] [--show]   find videos (yt-dlp); --show puts them on the pill as cards
+    kde-agent cards [--clear] [JSON|-]         show cards (the agent's list), or hide them
+    kde-agent pip choose N [--corner C]        play card N in the corner (default bottom right)
+    kde-agent pip play URL [--title T] [--corner C]
+    kde-agent pip pause|resume|close           control the picture-in-picture
+    kde-agent pip corner C                     move it: tl, tr, bl, br (or top left, bottom right, ...)
+    kde-agent remember "fact"   keep a fact for later questions (the operator's memory)
+    kde-agent forget KEY        forget a fact by its id (m3) or some of its words
+    kde-agent memory            list the remembered facts
+    kde-agent stop              stop the running answer (the pill's Stop does the same)
     kde-agent new               start a new conversation
     kde-agent status            the daemon's state, as JSON
     kde-agent start             start the daemon if it is not running
@@ -29,6 +39,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import guide  # noqa: E402
+import memory  # noqa: E402
 import pi_command  # noqa: E402
 from agentd import AGENT_SOCKET_NAME, DAEMON_LOG_NAME, DEFAULT_PILL_DIR, PILL_DIR_ENV, pill_directory  # noqa: E402
 
@@ -123,12 +135,41 @@ def read_question(words: list[str]) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="kde-agent", description="The KDE desktop agent: ask, toggle the ask field, stop.")
+    parser = argparse.ArgumentParser(prog="kde-agent", description="The KDE desktop agent: ask, talk, guide, remember.")
     sub = parser.add_subparsers(dest="command", required=True)
     ask = sub.add_parser("ask", help="ask the agent and print the answer")
     ask.add_argument("--json", action="store_true", help="print all fields as JSON")
     ask.add_argument("--timeout", type=float, default=None, help="give up after this many seconds (the answer keeps running)")
     ask.add_argument("question", nargs="+", help="the question, or - to read it from stdin")
+    talk_parser = sub.add_parser("talk", help="record one spoken question, transcribe it and ask")
+    talk_parser.add_argument("--json", action="store_true", help="print all fields as JSON")
+    talk_parser.add_argument("--wav", metavar="FILE", help="use this audio file instead of the microphone (tests, checks)")
+    search = sub.add_parser("search", help="search YouTube for videos")
+    search.add_argument("-n", "--count", type=int, default=guide.DEFAULT_COUNT, help=f"how many (1 to {guide.MAX_COUNT})")
+    search.add_argument("--show", action="store_true", help="show them on the pill as numbered cards")
+    search.add_argument("--json", action="store_true", help="print the list as JSON")
+    search.add_argument("query", nargs="+", help="what to search for")
+    cards = sub.add_parser("cards", help="show cards on the pill, or hide them")
+    cards.add_argument("--clear", action="store_true", help="hide the cards")
+    cards.add_argument("items", nargs="?", help="a JSON list of items (or - to read it from stdin)")
+    pip = sub.add_parser("pip", help="the picture-in-picture video")
+    pip_sub = pip.add_subparsers(dest="pip_command", required=True)
+    choose = pip_sub.add_parser("choose", help="play card N of the cards on the pill")
+    choose.add_argument("number", type=int)
+    choose.add_argument("--corner", help="tl, tr, bl or br (default: the current corner, else bottom right)")
+    play = pip_sub.add_parser("play", help="play a video page or stream URL")
+    play.add_argument("url")
+    play.add_argument("--title", default="")
+    play.add_argument("--corner", help="tl, tr, bl or br")
+    for name in ("pause", "resume", "close"):
+        pip_sub.add_parser(name)
+    corner = pip_sub.add_parser("corner", help="move the picture-in-picture to another corner")
+    corner.add_argument("where", help="tl, tr, bl, br, or words such as bottom right")
+    remember = sub.add_parser("remember", help="keep a fact for the next questions")
+    remember.add_argument("text", nargs="+")
+    forget = sub.add_parser("forget", help="forget a fact by its id or some of its words")
+    forget.add_argument("key", nargs="+")
+    sub.add_parser("memory", help="list the remembered facts")
     for name in ("toggle", "stop", "new", "status", "start", "quit", "print-command", "daemon"):
         sub.add_parser(name)
     return parser
@@ -153,6 +194,27 @@ def main(argv: Optional[list[str]] = None, env: Optional[dict[str, str]] = None)
             return 2
         result = call(env, {"cmd": "ask", "text": question}, timeout=args.timeout)
         return report_ask(result, args.json)
+    if command == "talk":
+        payload = {"cmd": "talk", "wav": os.path.abspath(args.wav) if args.wav else None}
+        result = call(env, payload, timeout=None)
+        if result.get("talk") in ("stopping", "already stopping"):
+            print(f"kde-agent: {result['talk']} the take")
+            return 0
+        if result.get("question") and not args.json:
+            print(f"kde-agent: heard: {result['question']}", file=sys.stderr)
+        return report_ask(result, args.json)
+    if command == "search":
+        return cmd_search(env, args)
+    if command == "cards":
+        return cmd_cards(env, args)
+    if command == "pip":
+        return cmd_pip(env, args)
+    if command == "remember":
+        return cmd_remember(env, args)
+    if command == "forget":
+        return cmd_forget(env, args)
+    if command == "memory":
+        return cmd_memory(env)
     payload = {"cmd": {"toggle": "toggle", "stop": "stop", "new": "new", "status": "status", "start": "ping", "quit": "quit"}[command]}
     result = call(env, payload, timeout=10.0, start=command in ("toggle", "start"))
     if command == "start" and result.get("ok") is True:
@@ -163,6 +225,11 @@ def main(argv: Optional[list[str]] = None, env: Optional[dict[str, str]] = None)
         return 0
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result.get("ok") is True else 1
+
+
+def report_failure(result: dict[str, Any]) -> int:
+    sys.stderr.write(f"kde-agent: {result.get('error') or 'failed'}\n")
+    return 1
 
 
 def report_ask(result: dict[str, Any], as_json: bool) -> int:
@@ -177,6 +244,126 @@ def report_ask(result: dict[str, Any], as_json: bool) -> int:
     elif not result.get("ok"):
         sys.stderr.write(f"kde-agent: {result.get('error') or 'the answer did not finish'}\n")
     return 0 if result.get("ok") is True else 1
+
+
+# -- guide: search, cards, picture-in-picture ----------------------------------
+
+def cmd_search(env: dict[str, str], args) -> int:
+    query = " ".join(args.query)
+    try:
+        videos = guide.search_videos(query, args.count, runner=guide.run_command)
+    except guide.GuideError as err:
+        sys.stderr.write(f"kde-agent: {err}\n")
+        return 1
+    listing = [
+        {"n": index, "title": video["title"], "channel": video["channel"], "duration": video["duration"], "url": video["url"], "thumb": video["thumb"]}
+        for index, video in enumerate(videos, start=1)
+    ]
+    if args.show:
+        result = call(env, {"cmd": "cards", "items": listing}, timeout=10.0)
+        if result.get("ok") is not True:
+            return report_failure(result)
+        for card in listing:
+            print(f"{card['n']}. {card['title']} ({card['channel']}, {card['duration']})")
+        print(f"kde-agent: {len(listing)} cards are on the pill. The operator picks one with kde-agent pip choose N.")
+        return 0
+    print(json.dumps(listing, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_cards(env: dict[str, str], args) -> int:
+    if args.clear:
+        result = call(env, {"cmd": "cards", "action": "hide"}, timeout=10.0)
+        return 0 if result.get("ok") is True else report_failure(result)
+    if args.items is None:
+        sys.stderr.write("kde-agent: cards need a JSON list of items (or --clear)\n")
+        return 2
+    text = sys.stdin.read() if args.items == "-" else args.items
+    try:
+        items = guide.validate_cards(json.loads(text))
+    except (ValueError, guide.GuideError) as err:
+        sys.stderr.write(f"kde-agent: {err}\n")
+        return 2
+    result = call(env, {"cmd": "cards", "items": items}, timeout=10.0)
+    if result.get("ok") is True:
+        print(f"kde-agent: {result.get('count')} cards on the pill")
+        return 0
+    return report_failure(result)
+
+
+def cmd_pip(env: dict[str, str], args) -> int:
+    action = args.pip_command
+    try:
+        if action in ("choose", "play"):
+            corner = guide.parse_corner(args.corner) if args.corner else None
+            if action == "choose":
+                cards = call(env, {"cmd": "cards_get"}, timeout=10.0)
+                items = cards.get("items") if isinstance(cards.get("items"), list) else []
+                card = next((item for item in items if item.get("n") == args.number), None)
+                if card is None:
+                    shown = len(items)
+                    sys.stderr.write(f"kde-agent: no card {args.number}" + (f" (the pill shows {shown})" if shown else " (no cards are showing)") + "\n")
+                    return 1
+                page, title = card.get("url", ""), card.get("title", "")
+            else:
+                page, title = args.url, args.title
+            stream = guide.resolve_stream(page, runner=guide.run_command)
+            payload = {"cmd": "pip", "action": "play", "url": stream, "source_url": page, "title": title}
+            if corner:
+                payload["corner"] = corner
+        elif action == "corner":
+            payload = {"cmd": "pip", "action": "corner", "corner": guide.parse_corner(args.where)}
+        else:
+            payload = {"cmd": "pip", "action": action}
+    except guide.GuideError as err:
+        sys.stderr.write(f"kde-agent: {err}\n")
+        return 1
+    result = call(env, payload, timeout=10.0)
+    if result.get("ok") is True:
+        state = result.get("pip") or {}
+        if action in ("choose", "play"):
+            print(f"kde-agent: playing {state.get('source_url') or state.get('url')} in the {state.get('corner')} corner")
+        else:
+            print(f"kde-agent: picture-in-picture {action}")
+        return 0
+    return report_failure(result)
+
+
+# -- memory ----------------------------------------------------------------------
+
+def cmd_remember(env: dict[str, str], args) -> int:
+    try:
+        fact, added = memory.remember(memory.memory_path(env), " ".join(args.text))
+    except memory.MemoryError as err:
+        sys.stderr.write(f"kde-agent: {err}\n")
+        return 1
+    print(f"kde-agent: {'remembered' if added else 'already remembered'} {fact['id']}: {fact['text']}")
+    return 0
+
+
+def cmd_forget(env: dict[str, str], args) -> int:
+    try:
+        removed = memory.forget(memory.memory_path(env), " ".join(args.key))
+    except memory.MemoryError as err:
+        sys.stderr.write(f"kde-agent: {err}\n")
+        return 1
+    for fact in removed:
+        print(f"kde-agent: forgot {fact['id']}: {fact['text']}")
+    return 0
+
+
+def cmd_memory(env: dict[str, str]) -> int:
+    try:
+        data = memory.load(memory.memory_path(env), strict=True)
+    except memory.MemoryError as err:
+        sys.stderr.write(f"kde-agent: {err}\n")
+        return 1
+    if not data["facts"]:
+        print("kde-agent: no facts remembered")
+        return 0
+    for fact in data["facts"]:
+        print(f"{fact['id']}  {fact['text']}")
+    return 0
 
 
 if __name__ == "__main__":

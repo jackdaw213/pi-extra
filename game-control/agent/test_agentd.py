@@ -104,10 +104,12 @@ class AskTests(DaemonCase):
         self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "desktop_script: KCalc" for m in ms)))
         self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "step two" for m in ms)))
 
-    def test_thinking_goes_to_the_pill_and_not_to_the_answer(self):
+    def test_thinking_is_not_streamed_to_the_pill_and_not_to_the_answer(self):
+        # WP3b: the pill shows action steps, not the thinking stream. The answer is still the text.
         result = self.ask("thinking")
         self.assertEqual(result["answer"], "4")
-        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "thinking" and m.get("text") == "hmm, simple sum" for m in ms)))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "status" and m.get("state") == "done" for m in ms)))
+        self.assertFalse(any(m.get("kind") == "thinking" for m in self.capture.messages))
 
     def test_a_model_error_is_reported(self):
         result = self.ask("error")

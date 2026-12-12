@@ -571,6 +571,12 @@ until `kde-agent new`.
 
     kde-agent toggle              show or hide the ask field
     kde-agent ask "question"      ask and print the answer (--json: all fields; - reads stdin)
+    kde-agent talk [--wav FILE]   one spoken question (voice in, see "Guide helper")
+    kde-agent search "query" [-n 5] [--show]   find videos; --show puts them on the pill as cards
+    kde-agent cards [--clear] [JSON|-]         show cards, or hide them
+    kde-agent pip choose N [--corner C]        play card N in a corner (picture-in-picture)
+    kde-agent pip play URL | pause | resume | close | corner C
+    kde-agent remember "fact" | forget KEY | memory
     kde-agent stop                stop the answer that runs (the pill's Stop does the same)
     kde-agent new                 start a new conversation
     kde-agent status              the daemon's state, as JSON
@@ -618,6 +624,10 @@ daemon), `pi.log` (the Pi process's stderr). The overlay's `pill.sock` is the sh
   folder is trusted for the Pi process only (`--approve`). Nothing under `~/.pi` is written.
 - `GAME_CONTROL_OVERLAY=off`: no overlay, so no pill and no ask field.
 - `GAME_CONTROL_STATE_DIR`: the takeover flag file (`pause`). The pill's Pause writes it.
+- `GAME_CONTROL_MEMORY`: the memory file (default `~/.pi/agent/game-control/memory.json`). See "Guide helper".
+- `GAME_CONTROL_PIP_CORNER`: the picture-in-picture corner when a command does not name one (default `br`).
+- `GAME_CONTROL_DRY_RUN=1`: a test run. The picture-in-picture is recorded but never sent to the overlay.
+- `talk.log` (in the pill directory): the voice input engine's stderr.
 
 ### Measured (2026-12-12, strata local model)
 
@@ -651,6 +661,145 @@ override), `test_agentd.py` (the daemon with `fake_pi.py` and real sockets), `te
 CLI starts a real daemon process). `overlay/test_ask.py` and `test_ask_qt.py` (the panel, offscreen
 Qt). `test/agent-mode.test.mjs` (no bridge in agent mode). None of them reaches the desktop or the
 model.
+
+## Guide helper: voice in, cards, picture-in-picture, memory (WP3b)
+
+While a game runs, the operator presses a hotkey and talks: "find a guide for building a nether
+portal in minecraft". The agent searches YouTube, shows five numbered cards in a strip under the
+status pill (left to right, top of the screen, never the middle), and asks which one. The operator
+says "video three". The agent plays it in a small window in a corner (default bottom right). The
+agent keeps the operator's decisions (a corner, "just pick the best one") and uses them next time.
+Answers are text only: nothing is spoken.
+
+### Voice in: `kde-agent talk`
+
+    kde-agent talk              start listening; run it again to stop
+    kde-agent talk --wav FILE   use an audio file instead of the microphone (tests and checks)
+
+- The daemon starts `agent/voice/talk_engine.mjs` (Node). It uses Pi Voice's engine, read from the
+  installed package: the `transcribe-cpp` build, the catalog model named in `~/.pi/agent/pi-voice.json`
+  (cohere-transcribe-2.0-nano), Pi Voice's Silero voice-activity model, its language detector
+  (voxlingua107, limited to the preferred languages `en` and `vi`, as Pi Voice does for Auto) and its
+  recorder (`@handy-computer/recorder`, the default microphone at 16 kHz). Nothing of Pi Voice runs.
+- The take ends at the first pause after the speech (Silero, 1.0 s of quiet), after 8 s with no
+  speech, after 30 s, or when `kde-agent talk` runs again (SIGUSR1). Then the whole take is
+  transcribed (4 threads) and sent to the agent as a question. The pill shows "Listening", "Hearing
+  you", "Transcribing", then the usual thinking and answer.
+- The hotkey: bind `kde-agent talk` in System Settings (Custom Shortcuts, Command/URL). Pressing it
+  again stops the take. True hold-to-talk needs key-release events, which KDE global shortcuts do not
+  give, so the operator presses once to start and once to stop (or waits for the pause).
+- Check input: a WAV made with Piper (a test fixture, not speech output) of "find a guide for building
+  a nether portal in minecraft" comes out as "Find a guide for building a nether portal in Minecraft."
+  (English detected at 100 %, 0.4 s).
+
+### Videos: `kde-agent search`, cards, `kde-agent pip choose`
+
+    kde-agent search "building a nether portal" --show   five videos, shown as cards
+    kde-agent search "query"                             the list as JSON (no cards)
+    kde-agent pip choose 3 [--corner br]                 play card 3 in a corner
+    kde-agent cards --clear                              hide the cards
+
+- Search: `yt-dlp "ytsearchN:<query>" --dump-json --flat-playlist`. Each result has id, title, channel,
+  duration, thumbnail and page URL. The CLI runs yt-dlp (60 s limit); the daemon never waits on it.
+- Cards: `{"kind": "cards", "state": "show", "items": [...]}` on the pill socket. Each card has the
+  number (1..9, the "big number" the operator says), the thumbnail (loaded asynchronously by the
+  overlay), the title (two lines), the channel and the duration. The strip is click-through and takes
+  no keyboard. The cards hide when a choice is made, after 60 s with no choice, or on
+  `kde-agent cards --clear`. The page URL is kept by the daemon, never sent to the overlay.
+- Choice: `kde-agent pip choose N` reads card N from the daemon, asks yt-dlp for the progressive stream
+  (`best[height<=480][acodec!=none][vcodec!=none]`, one fallback `best[height<=480]`), sends the stream
+  URL to the player and hides the cards.
+- Player (the PiP): `overlay/qml/Pip.qml`, a layer-shell window in the overlay with QtMultimedia
+  (PySide6 6.12, FFmpeg backend). Measured offscreen: QtMultimedia decodes the progressive stream
+  (640x360, with audio) and renders its frames, so mpv is not needed. Anchored to a corner, 400x225,
+  24 px from the edges, click-through, no keyboard (`KeyboardInteractivityNone`, no activation on show):
+  the game keeps its focus and its clicks. A capture hides the picture (not the sound), then shows it
+  again. Controls: `kde-agent pip pause|resume|close|corner tl|tr|bl|br`, or words such as "bottom left".
+  The overlay does not exit while a picture-in-picture plays (`check_exit`).
+
+### Memory: `kde-agent remember`, `forget`, `memory`
+
+    kde-agent remember "picture-in-picture in the bottom right"
+    kde-agent forget m2                    (or some of its words)
+    kde-agent memory
+
+- One JSON file: `~/.pi/agent/game-control/memory.json` (`DEFAULT_MEMORY_PATH` in `agent/memory.py`, the
+  one constant; `GAME_CONTROL_MEMORY` overrides it). Writes are atomic, mode 0600. A file that is not
+  valid JSON is never overwritten: the command says where it is.
+- At ask time the daemon puts the facts in front of the question ("Operator memory ... Apply them
+  without asking again ... Operator says: <question>"). The pill and the result keep the plain
+  question. The facts are read on every ask, so an edit applies at once.
+- Up to 60 facts of 300 characters. A fact already there is not added twice. `forget` with words
+  refuses when more than one fact matches.
+- The agent writes facts itself when the operator states a lasting preference (SYSTEM.md). The
+  location is the one open operator decision: change `DEFAULT_MEMORY_PATH` in one place.
+
+### Pill messages of the guide
+
+The pill keeps its own kinds and states. The guide adds:
+
+| Kind | Fields | Who sends it |
+|---|---|---|
+| `step` | `text` | the daemon and the tool steps: "Searching videos for ...", "Found 5 videos. ...", "Opening picture-in-picture: <title>", "Listening. Pause when you are done.", "Transcribing" |
+| `cards` | `state` show or hide, `items` | the daemon (`kde-agent cards`, `search --show`) |
+| `pip` | `state` play, pause, resume, close, corner; `url`, `text`, `corner` | the daemon (`kde-agent pip`) |
+
+The voice input shows as status `acting` with the steps above. A new pill state for listening was
+not added: the pill's scene logic is not changed for WP3b (another package redesigns the pill).
+The agent's thinking stream is not sent to the pill any more; the pill shows steps (`mapping.py`
+turns a `kde-agent` bash call into a human step, and a successful call adds no end line).
+
+### Daemon and CLI: what changed
+
+- `agentd.py`: `talk` (the engine's events in the select loop, a second `talk` sends SIGUSR1), `cards`,
+  `cards_get`, `pip`, the memory in front of each question, the thinking stream left out of the pill,
+  the PATH of the agent's bash (`agent/bin` first, so `kde-agent` works from the model's shell).
+- `kde_agent.py`: the commands above. `search`, `remember`, `forget` and `memory` read or write files
+  and need no daemon; the others start it when it is not running.
+- `talk.py`: the settings (from pi-voice.json and the catalog), the engine's command line, and the
+  event reader (a non-blocking pipe).
+
+### Environment
+
+- `GAME_CONTROL_NPM_ROOT`: the node_modules of the Pi packages (default `<agent dir>/npm/node_modules`).
+- `GAME_CONTROL_STT_MODEL`, `GAME_CONTROL_STT_VAD`: override the transcription and VAD models
+  (default: the model path in pi-voice.json, pi-voice's Silero model).
+- `GAME_CONTROL_STT_THREADS` (4), `GAME_CONTROL_TALK_SILENCE_MS` (1000), `GAME_CONTROL_TALK_NO_SPEECH_MS`
+  (8000), `GAME_CONTROL_TALK_MAX_MS` (30000), `GAME_CONTROL_NODE`.
+- `GAME_CONTROL_PIP_CORNER` (`br`), `GAME_CONTROL_MEMORY`, `GAME_CONTROL_DRY_RUN=1`.
+
+### Tests
+
+- `npm test` runs the Node tests of the endpointer and the argument parser (`test/talk-engine.test.mjs`),
+  the agent's Python suite (`guide`, `memory`, `talk`, the daemon with the fake talk engine
+  `fake_talk.py`, the CLI against a real daemon with yt-dlp replaced), and the overlay's suite (the
+  pure state, and the two windows on the offscreen Qt platform, plus a QtMultimedia decode of a
+  silent generated video with no audio output).
+- Nothing in the tests opens a microphone, loads a model, touches the network or plays sound.
+
+### Checking it live (main agent)
+
+1. Bind `kde-agent talk` to a shortcut. Press it, say "find a guide for building a nether portal",
+   pause. The pill shows Listening, Transcribing, then the five cards and the answer.
+2. Say "video three". The picture-in-picture plays bottom right. Check that the game keeps its focus
+   and its input (type in the game during playback).
+3. `kde-agent pip corner tl`, `pip pause`, `pip resume`, `pip close`.
+4. `kde-agent remember "picture-in-picture in the top left"`, then search again: the agent uses
+   the corner without asking.
+5. `kde-agent status` shows `cards`, `pip`, `memory`.
+
+### Limits
+
+- One talk at a time; a question is refused while the agent answers.
+- Voice input loads the transcription model (about 0.4 s here, more on a cold cache) each time.
+- No hold-to-talk (see above). A stop press during the model load waits for the model first.
+- yt-dlp's stream URLs expire after a few hours; a video that is playing keeps its stream, a new
+  choice resolves a new one.
+- The picture-in-picture and the cards are verified offscreen; the live layer-shell placement, the
+  focus behaviour and the audio output are not verified until the live test.
+- The picture-in-picture plays the video's sound through the default audio output (QtMultimedia). `pip pause`
+  stops both picture and sound. Nothing is spoken: the agent's answers are text only.
+- Non-YouTube pages work with `kde-agent pip play URL` when yt-dlp supports them; `search` is YouTube only.
 
 ## Install
 

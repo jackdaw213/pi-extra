@@ -1,0 +1,324 @@
+"""The guide and the voice input in the daemon: cards, picture-in-picture, talk, memory, steps.
+
+A real daemon thread (agentd.Agent) with the fake Pi (fake_pi.py) and the fake talk engine
+(fake_talk.py). The pill directory is temporary and the overlay is off; the dry run keeps the
+picture-in-picture from reaching any overlay. No microphone, no model, no network.
+"""
+
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+import unittest
+
+import agentd
+import kde_agent
+import pi_command
+import talk
+from fixtures import DaemonThread, PillCapture, agent_environment, make_agent_dir, new_root, patched_environ
+from pill import PillTransport
+
+FAKE_TALK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_talk.py")
+PAGE_2 = "https://www.youtube.com/watch?v=mBHv5TieD-U"
+
+
+def cards_payload(count=5):
+    return [
+        {
+            "title": f"Nether portal guide {n}",
+            "channel": f"channel {n}",
+            "duration": f"{n}:30",
+            "url": f"https://www.youtube.com/watch?v=vid{n:08d}"[:43],
+            "thumb": f"https://i.ytimg.com/vi/vid{n:08d}/hq.jpg",
+        }
+        for n in range(1, count + 1)
+    ]
+
+
+class GuideDaemonCase(unittest.TestCase):
+    def setUp(self):
+        self.root = new_root()
+        self.pill_dir = os.path.join(self.root, "pills")
+        os.makedirs(self.pill_dir, mode=0o700)
+        make_agent_dir(self.root)
+        self.memory_path = os.path.join(self.root, "memory.json")
+        self.env = agent_environment(self.root, self.pill_dir, extra={
+            "GAME_CONTROL_DRY_RUN": "1",
+            "GAME_CONTROL_MEMORY": self.memory_path,
+            "FAKE_TALK_LOG": os.path.join(self.root, "fake-talk.log"),
+        })
+        self.environ = patched_environ({k: self.env[k] for k in (
+            "PI_CODING_AGENT_DIR", "KDE_AGENT_PI", "GAME_CONTROL_PILL_DIR", "GAME_CONTROL_STATE_DIR",
+            "GAME_CONTROL_AGENT_HOME", "GAME_CONTROL_OVERLAY", "FAKE_PI_LOG")})
+        self.environ.__enter__()
+        self.talk_mode = "text"
+        self.talk_text = "2+2"
+        self.capture = PillCapture(self.pill_dir)
+        self.control = os.path.join(self.pill_dir, "agent.sock")
+        self.transport = PillTransport(self.pill_dir, runtime=os.path.join(self.root, "runtime"), autostart=False,
+                                       log_path=os.path.join(self.pill_dir, "overlay.log"))
+        self.agent = agentd.Agent(
+            self.env,
+            self.transport,
+            paths=pi_command.default_paths(agent_home=self.env["GAME_CONTROL_AGENT_HOME"]),
+            log=lambda text: None,
+            talk_factory=self.make_talk,
+            talk_check=lambda env: [],
+        )
+        self.daemon = DaemonThread(self.agent).start()
+        self.assertTrue(self.wait_ping(), "the control socket did not answer")
+
+    def tearDown(self):
+        if self.daemon.thread.is_alive():
+            kde_agent.request(self.control, {"cmd": "quit"}, timeout=5)
+            self.daemon.join(10)
+        self.capture.close()
+        self.environ.__exit__(None, None, None)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def make_talk(self, env, wav):
+        argv = [sys.executable, FAKE_TALK]
+        if wav:
+            argv += ["--wav", wav]
+        child = dict(env)
+        child["FAKE_TALK_MODE"] = self.talk_mode
+        child["FAKE_TALK_TEXT"] = self.talk_text
+        return talk.TalkSession(argv, child, os.path.join(self.pill_dir, "talk.log"))
+
+    def wait_ping(self, timeout=5.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if kde_agent.request(self.control, {"cmd": "ping"}, timeout=2):
+                return True
+            time.sleep(0.02)
+        return False
+
+    def send(self, payload, timeout=20):
+        return kde_agent.request(self.control, payload, timeout=timeout)
+
+    def pill_kinds(self, kind, state=None):
+        self.capture.drain()
+        return [m for m in self.capture.messages if m.get("kind") == kind and (state is None or m.get("state") == state)]
+
+    def fake_pi_log(self):
+        path = self.env["FAKE_PI_LOG"]
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+
+class CardsTests(GuideDaemonCase):
+    def test_cards_reach_the_pill_with_a_step_and_show_in_status(self):
+        result = self.send({"cmd": "cards", "items": cards_payload(5)})
+        self.assertEqual(result, {"ok": True, "count": 5})
+        shown = self.capture.wait_for(lambda ms: any(m.get("kind") == "cards" and m.get("state") == "show" for m in ms))
+        self.assertTrue(shown)
+        message = self.pill_kinds("cards", "show")[-1]
+        self.assertEqual([item["n"] for item in message["items"]], [1, 2, 3, 4, 5])
+        self.assertEqual(message["items"][0]["title"], "Nether portal guide 1")
+        self.assertNotIn("url", message["items"][0], "the overlay never gets the page URL")
+        self.assertTrue(any(m.get("kind") == "step" and m.get("text", "").startswith("Found 5 videos") for m in self.capture.messages))
+        status = self.send({"cmd": "status"})
+        self.assertEqual(len(status["cards"]), 5)
+
+    def test_bad_cards_are_refused_and_nothing_is_shown(self):
+        result = self.send({"cmd": "cards", "items": [{"channel": "no title"}]})
+        self.assertEqual(result["ok"], False)
+        self.assertIn("title", result["error"])
+        self.assertEqual(self.pill_kinds("cards"), [])
+
+    def test_hide_clears_the_strip(self):
+        self.send({"cmd": "cards", "items": cards_payload(2)})
+        self.assertEqual(self.send({"cmd": "cards", "action": "hide"}), {"ok": True, "count": 0})
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "cards" and m.get("state") == "hide" for m in ms)))
+        self.assertEqual(self.send({"cmd": "cards_get"})["items"], [])
+
+    def test_cards_get_returns_the_full_cards_with_urls(self):
+        self.send({"cmd": "cards", "items": cards_payload(3)})
+        items = self.send({"cmd": "cards_get"})["items"]
+        self.assertEqual(items[1]["url"], cards_payload(3)[1]["url"])
+
+
+class PictureInPictureTests(GuideDaemonCase):
+    def play(self, **extra):
+        payload = {"cmd": "pip", "action": "play", "url": "https://rr1.googlevideo.com/videoplayback?id=abc", "source_url": PAGE_2, "title": "Portal video"}
+        payload.update(extra)
+        return self.send(payload)
+
+    def test_play_is_recorded_and_not_sent_to_the_overlay_in_a_dry_run(self):
+        result = self.play(corner="bl")
+        self.assertEqual(result["ok"], True)
+        self.assertEqual(result["pip"]["source_url"], PAGE_2)
+        self.assertEqual(result["pip"]["corner"], "bl")
+        self.assertEqual(self.pill_kinds("pip"), [], "dry run: nothing is sent to the overlay")
+        self.assertEqual(self.send({"cmd": "status"})["pip"]["url"], "https://rr1.googlevideo.com/videoplayback?id=abc")
+
+    def test_play_hides_the_cards_and_steps_say_what_opens(self):
+        self.send({"cmd": "cards", "items": cards_payload(2)})
+        self.play()
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "cards" and m.get("state") == "hide" for m in ms)))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text") == "Opening picture-in-picture: Portal video" for m in ms)))
+        self.assertEqual(self.send({"cmd": "cards_get"})["items"], [])
+
+    def test_the_default_corner_is_bottom_right(self):
+        self.assertEqual(self.play()["pip"]["corner"], "br")
+
+    def test_a_play_request_needs_an_http_stream(self):
+        result = self.send({"cmd": "pip", "action": "play", "url": "file:///etc/passwd"})
+        self.assertEqual(result["ok"], False)
+        self.assertIn("stream URL", result["error"])
+
+    def test_pause_resume_corner_and_close(self):
+        self.play()
+        self.assertTrue(self.send({"cmd": "pip", "action": "pause"})["pip"]["paused"])
+        self.assertFalse(self.send({"cmd": "pip", "action": "resume"})["pip"]["paused"])
+        self.assertEqual(self.send({"cmd": "pip", "action": "corner", "corner": "tl"})["pip"]["corner"], "tl")
+        self.assertIsNone(self.send({"cmd": "pip", "action": "close"})["pip"])
+        self.assertEqual(self.send({"cmd": "pip", "action": "pause"})["ok"], False)
+
+    def test_a_bad_corner_is_refused(self):
+        self.play()
+        self.assertEqual(self.send({"cmd": "pip", "action": "corner", "corner": "middle"})["ok"], False)
+
+    def test_the_corner_default_comes_from_the_environment(self):
+        self.env["GAME_CONTROL_PIP_CORNER"] = "tr"
+        self.agent.env = self.env
+        self.assertEqual(self.play()["pip"]["corner"], "tr")
+
+
+class TalkTests(GuideDaemonCase):
+    def test_a_spoken_question_is_asked_and_answered(self):
+        self.talk_text = "2+2"
+        result = self.send({"cmd": "talk", "wav": None}, timeout=30)
+        self.assertEqual(result["ok"], True)
+        self.assertEqual(result["question"], "2+2")
+        self.assertEqual(result["answer"], "4")
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text", "").startswith("Listening") for m in ms)))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text") == "Transcribing" for m in ms)))
+        self.assertTrue(any(m.get("kind") == "ask" and m.get("state") == "answer" and m.get("text") == "2+2" for m in self.capture.messages))
+
+    def test_the_talk_command_passes_a_wav_to_the_engine(self):
+        wav = os.path.join(self.root, "q.wav")
+        with open(wav, "wb") as handle:
+            handle.write(b"RIFF")
+        result = self.send({"cmd": "talk", "wav": wav}, timeout=30)
+        self.assertEqual(result["answer"], "4")
+        with open(os.path.join(self.root, "fake-talk.log"), encoding="utf-8") as handle:
+            self.assertIn(["--wav", wav], [json.loads(line) for line in handle])
+
+    def test_a_missing_wav_is_refused_without_a_take(self):
+        result = self.send({"cmd": "talk", "wav": os.path.join(self.root, "nope.wav")})
+        self.assertEqual(result["ok"], False)
+        self.assertIn("no such file", result["error"])
+
+    def test_silence_gives_no_question(self):
+        self.talk_mode = "silent"
+        result = self.send({"cmd": "talk", "wav": None}, timeout=30)
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"], "no speech heard")
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "status" and m.get("text") == "I did not hear a question." for m in ms)))
+        self.assertEqual(self.fake_pi_log(), [], "no question was sent to the agent")
+
+    def test_an_engine_error_is_shown_and_answered(self):
+        self.talk_mode = "error"
+        result = self.send({"cmd": "talk", "wav": None}, timeout=30)
+        self.assertEqual(result["ok"], False)
+        self.assertIn("microphone is busy", result["error"])
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "status" and m.get("state") == "error" for m in ms)))
+
+    def test_a_second_talk_ends_the_take_and_the_first_gets_the_answer(self):
+        self.talk_mode = "hang"
+        self.talk_text = "2+2"
+        holder = {}
+
+        def first():
+            holder["result"] = self.send({"cmd": "talk", "wav": None}, timeout=40)
+
+        worker = threading.Thread(target=first)
+        worker.start()
+        # The engine says "speech" once its signal handler is in place: only then does a second press count.
+        self.assertTrue(self.wait_until(lambda: any(m.get("kind") == "step" and m.get("text") == "Hearing you" for m in self.capture.drain())))
+        second = self.send({"cmd": "talk", "wav": None}, timeout=10)
+        self.assertEqual(second, {"ok": True, "talk": "stopping"})
+        worker.join(40)
+        self.assertEqual(holder["result"]["answer"], "4")
+
+    def wait_until(self, predicate, timeout=5.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return predicate()
+
+
+class MemoryInPromptTests(GuideDaemonCase):
+    def test_the_remembered_facts_go_in_front_of_the_question(self):
+        with open(self.memory_path, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "next_id": 2, "facts": [{"id": "m1", "text": "picture-in-picture in the bottom right", "added": "x"}]}, handle)
+        result = self.send({"cmd": "ask", "text": "2+2"}, timeout=20)
+        self.assertEqual(result["answer"], "4")
+        prompts = [r for r in self.fake_pi_log() if r.get("type") == "prompt"]
+        self.assertEqual(len(prompts), 1)
+        message = prompts[0]["message"]
+        self.assertIn("Operator memory", message)
+        self.assertIn("- [m1] picture-in-picture in the bottom right", message)
+        self.assertTrue(message.endswith("Operator says: 2+2"))
+        self.assertEqual(result["question"], "2+2", "the pill and the result keep the plain question")
+
+    def test_without_facts_the_question_is_sent_as_it_is(self):
+        self.send({"cmd": "ask", "text": "2+2"}, timeout=20)
+        prompts = [r for r in self.fake_pi_log() if r.get("type") == "prompt"]
+        self.assertEqual(prompts[-1]["message"], "2+2")
+
+    def test_a_status_has_no_speech_fields(self):
+        status = self.send({"cmd": "status"})
+        self.assertNotIn("muted", status)
+        self.assertNotIn("speech", status)
+        self.assertEqual(status["memory"], self.memory_path)
+
+
+class StepTests(GuideDaemonCase):
+    def test_the_thinking_stream_stays_off_the_pill_and_status_steps_go_on(self):
+        self.send({"cmd": "ask", "text": "thinking"}, timeout=20)
+        self.assertFalse(any(m.get("kind") == "thinking" for m in self.capture.messages))
+
+    def test_a_failed_kde_agent_call_is_labelled_even_when_its_end_has_no_args(self):
+        result = self.send({"cmd": "ask", "text": "kde-fail"}, timeout=20)
+        self.assertEqual(result["tools"], ["bash"])
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text") == "Opening picture-in-picture" for m in ms)))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text", "").startswith("Failed: kde-agent: no card 9") for m in ms)))
+        self.assertFalse(any(m.get("kind") == "step" and m.get("text") == "bash failed" for m in self.capture.messages))
+
+
+class StreamLimitTests(GuideDaemonCase):
+    """A progressive stream URL is long; the daemon and the overlay accept the same length."""
+
+    def test_a_stream_of_4000_characters_is_accepted_and_4001_is_refused(self):
+        from protocol import PIP_URL_CHARS
+        import guide as g
+        self.assertEqual(g.STREAM_URL_CHARS, PIP_URL_CHARS)
+        base = "https://rr1.googlevideo.com/videoplayback?"
+        ok = base + "x" * (4000 - len(base))
+        too_long = base + "x" * (4001 - len(base))
+        self.assertEqual(len(ok), 4000)
+        result = self.send({"cmd": "pip", "action": "play", "url": ok, "title": "long"})
+        self.assertEqual(result["ok"], True)
+        result = self.send({"cmd": "pip", "action": "play", "url": too_long, "title": "longer"})
+        self.assertEqual(result["ok"], False)
+
+    def test_a_page_url_keeps_the_short_limit(self):
+        self.assertEqual(guide_web_url("https://www.youtube.com/watch?v=" + "a" * 700), "")
+        self.assertNotEqual(guide_web_url("https://example.com/" + "a" * 500), "")
+
+
+def guide_web_url(value):
+    import guide as g
+    return g.web_url(value)
+
+
+if __name__ == "__main__":
+    unittest.main()

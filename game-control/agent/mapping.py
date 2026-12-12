@@ -7,7 +7,9 @@ a desktop_script run, done, stopped and error.
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -26,6 +28,53 @@ def clip_text(text: str, limit: int) -> str:
     return clean if len(clean) <= limit else clean[len(clean) - limit :]
 
 
+PIP_STEPS = {
+    "choose": "Opening picture-in-picture",
+    "play": "Opening picture-in-picture",
+    "pause": "Pausing picture-in-picture",
+    "resume": "Resuming picture-in-picture",
+    "close": "Closing picture-in-picture",
+    "corner": "Moving picture-in-picture",
+}
+KDE_AGENT_STEPS = {
+    "search": "Searching videos",
+    "cards": "Showing cards",
+    "remember": "Remembering a fact",
+    "forget": "Forgetting a fact",
+    "memory": "Reading memory",
+    "talk": "Listening",
+    "ask": "Asking the agent",
+}
+
+
+def kde_agent_step(command: str) -> Optional[str]:
+    """A human step for a `kde-agent` call in a bash command (WP3b): "Searching videos for ...", not the raw line.
+
+    None when the command is not a kde-agent call (or its subcommand is not one we name).
+    """
+    for line in command.split("\n"):
+        if "kde-agent" not in line:
+            continue
+        try:
+            words = shlex.split(line)
+        except ValueError:
+            words = line.split()
+        names = [i for i, word in enumerate(words) if os.path.basename(word) == "kde-agent"]
+        if not names:
+            continue
+        rest = words[names[0] + 1:]
+        if not rest:
+            return None
+        sub, args = rest[0], rest[1:]
+        if sub == "search":
+            query = " ".join(w for w in args if not w.startswith("-") and not w.isdigit())
+            return clip_text(f"Searching videos for {query}" if query else "Searching videos", 120)
+        if sub == "pip" and args:
+            return PIP_STEPS.get(args[0], "Picture-in-picture")
+        return KDE_AGENT_STEPS.get(sub)
+    return None
+
+
 def tool_summary(name: str, args: Any) -> str:
     """One line for the pill's step: the tool and its main argument (as pill.ts toolSummary)."""
     a = args if isinstance(args, dict) else {}
@@ -34,7 +83,7 @@ def tool_summary(name: str, args: Any) -> str:
     if name == "desktop_script" and isinstance(windows, list):
         text = "desktop_script: " + ", ".join(str(w) for w in windows)
     elif name == "bash" and isinstance(a.get("command"), str):
-        text = "bash: " + a["command"].split("\n")[0]
+        text = kde_agent_step(a["command"]) or ("bash: " + a["command"].split("\n")[0])
     elif isinstance(a.get("path"), str):
         text = f"{name}: {a['path']}"
     return clip_text(text, STEP_CHARS)
@@ -65,9 +114,14 @@ def desktop_step(text: str, is_error: bool) -> str:
 
 
 def tool_end_step(name: str, args: Any, result: Any, is_error: bool) -> str:
-    """The step line when a tool call ends."""
+    """The step line when a tool call ends. "" when a successful kde-agent call says nothing more."""
     if name == "desktop_script":
         return desktop_step(result_text(result), is_error)
+    if name == "bash" and isinstance(args, dict) and isinstance(args.get("command"), str) and kde_agent_step(args["command"]):
+        if not is_error:
+            return ""
+        first = next((line for line in result_text(result).splitlines() if line.strip()), "failed")
+        return clip_text(f"Failed: {first}", RESULT_LINE_CHARS)
     return f"{name} {'failed' if is_error else 'done'}"
 
 
@@ -92,6 +146,9 @@ class Run:
     answer_parts: list[str] = field(default_factory=list)
     tools: list[str] = field(default_factory=list)
     error: Optional[str] = None
+    # The arguments of each tool call, by toolCallId, from its start event. An end event may not carry
+    # them, and the end step ("Failed: ...", "desktop_script done") needs to know what ran.
+    tool_args: dict = field(default_factory=dict)
 
     @property
     def answer(self) -> str:
@@ -124,13 +181,25 @@ def pill_for_event(event: dict, run: Optional[Run], paused: bool) -> tuple[list[
     elif kind == "tool_execution_start":
         name = str(event.get("toolName", ""))
         notes["tool"] = name
+        args = event.get("args")
+        call_id = event.get("toolCallId")
+        if run is not None and isinstance(call_id, str):
+            run.tool_args[call_id] = args
         if not paused:
             messages.append({"kind": "status", "state": "acting"})
-        messages.append({"kind": "step", "text": tool_summary(name, event.get("args"))})
+        messages.append({"kind": "step", "text": tool_summary(name, args)})
     elif kind == "tool_execution_end":
         name = str(event.get("toolName", ""))
         is_error = event.get("isError") is True
-        messages.append({"kind": "step", "text": tool_end_step(name, event.get("args"), event.get("result"), is_error)})
+        call_id = event.get("toolCallId")
+        args = event.get("args")
+        if args is None and run is not None and isinstance(call_id, str):
+            args = run.tool_args.pop(call_id, None)
+        elif run is not None and isinstance(call_id, str):
+            run.tool_args.pop(call_id, None)
+        end_text = tool_end_step(name, args, event.get("result"), is_error)
+        if end_text:
+            messages.append({"kind": "step", "text": end_text})
         if not paused:
             messages.append({"kind": "status", "state": "thinking"})
     elif kind == "agent_end":

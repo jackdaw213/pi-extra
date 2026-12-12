@@ -84,6 +84,14 @@ from scene import (  # noqa: E402
     bounding_box,
     output_index,
 )
+from scene_guide import (  # noqa: E402
+    CARD_GAP,
+    CARD_HEIGHT,
+    CARDS_GAP,
+    PIP_MARGIN,
+    Cards,
+    Pip,
+)
 from sprite import SPRITE_SCALE, cursor_sprite  # noqa: E402
 
 OFFSCREEN_ENV = "GAME_CONTROL_OVERLAY_OFFSCREEN"
@@ -322,6 +330,11 @@ class Overlay:
         self.indicator = Indicator(self.clock)
         self.pill = Pill(self.clock)
         self.ask = AskPanel(self.clock)
+        self.cards = Cards(self.clock)
+        self.pip = Pip()
+        # The picture-in-picture window lives outside Surfaces: a capture hides it, it does not restart it.
+        self.pip_window = None
+        self.pip_props: dict = {}
         self.lock_fd = lock_fd
         self.gate = CaptureGate(lock_path=capture_lock(runtime))
         self.last_activity = self.clock()
@@ -344,7 +357,7 @@ class Overlay:
         self.engine.addImageProvider("sprite", self.sprites)
         here = os.path.join(HERE, "qml")
         self.components = {}
-        for name in ("Edge", "Cursor", "Bubble", "Pill", "AskPanel"):
+        for name in ("Edge", "Cursor", "Bubble", "Pill", "AskPanel", "Cards", "Pip"):
             component = QQmlComponent(self.engine, QUrl.fromLocalFile(os.path.join(here, f"{name}.qml")))
             if component.isError():
                 raise RuntimeError(f"{name}.qml: " + "; ".join(e.toString() for e in component.errors()))
@@ -443,6 +456,8 @@ class Overlay:
             self.touch()
             self.pill.apply(message, self.clock())
             self.ask.apply(message, self.clock())
+            self.cards.apply(message, self.clock())
+            self.pip.apply(message)
             self.kick()
 
     def poll_capture(self) -> None:
@@ -481,10 +496,12 @@ class Overlay:
         self.pill.tick(now, now - self.last_render)
         if self.ask.tick(now, self.pill_busy()) == "edit-expired":
             self._send_event(encode_ask_hide())
+        self.cards.tick(now)
         self.last_render = now
         if self.gate.suspended:
             if self.surfaces.clear():
                 self.gate.note_removed(now)
+            self.sync_pip(self.outputs(), hidden=True)
             self.kick(FRAME_REST_MS)
             return
         outs = self.outputs()
@@ -492,6 +509,7 @@ class Overlay:
         if self.surfaces.sync(specs):
             self.gate.note_removed(now)
         self.surfaces.collect()
+        self.sync_pip(outs, hidden=False)
         if _FATAL["reason"]:
             self.log(_FATAL["reason"])
             self.surfaces.clear()
@@ -499,6 +517,34 @@ class Overlay:
             return
         busy = self.indicator.busy(now) or self.pill.busy(now) or self.ask.visible
         self.kick(FRAME_BUSY_MS if busy else FRAME_REST_MS)
+
+    def pip_output(self, outs: list[tuple[object, Rect]]) -> Optional[int]:
+        """The output of the pill and the cards: the one under the cursor, else the first."""
+        if not outs:
+            return None
+        if self.indicator.cursor is not None:
+            return output_index(self.indicator.cursor, [rect for _screen, rect in outs])
+        return 0
+
+    def sync_pip(self, outs: list[tuple[object, Rect]], hidden: bool) -> None:
+        """Make the picture-in-picture window match the player state (created on the first play)."""
+        if self.pip_window is None:
+            if not self.pip.active or not outs:
+                return
+            index = self.pip_output(outs) or 0
+            screen = outs[index][0]
+            self.pip_window = self.components["Pip.qml"].createWithInitialProperties({"outputScreen": screen})
+            if self.pip_window is None:
+                self.log(f"could not create the picture-in-picture window: {self.components['Pip.qml'].errorString()}")
+                return
+            self.pip_props = {}
+        props = dict(self.pip.frame())
+        props["hidden"] = hidden
+        props["margin"] = PIP_MARGIN
+        for name, value in props.items():
+            if self.pip_props.get(name) != value:
+                self.pip_window.setProperty(name, value)
+                self.pip_props[name] = value
 
     def pill_busy(self) -> bool:
         """The agent works (the pill shows thinking, acting or paused): the answer panel stays up."""
@@ -588,13 +634,37 @@ class Overlay:
                     "blink": frame.blink,
                 },
             )
+        if self.cards.visible and outs:
+            # The cards strip sits under the pill, centred on the pill's output. Never in the middle.
+            index = output_index(frame.cursor, rects) if frame.cursor is not None else 0
+            screen, rect = outs[index]
+            card_width, strip = self.cards.layout(rect.w)
+            left = round(max(0.0, (rect.w - strip) / 2))
+            top = self.cards_top()
+            specs[("cards", screen.name())] = Spec(
+                "Cards.qml",
+                screen,
+                initial={"marginTop": top, "marginLeft": left},
+                props={
+                    "marginTop": top,
+                    "marginLeft": left,
+                    "items": self.cards.items,
+                    "cardWidth": card_width,
+                    "cardHeight": CARD_HEIGHT,
+                    "cardGap": CARD_GAP,
+                    "tint": _hex(PILL_PINK),
+                },
+            )
         if self.ask.visible and outs:
-            # The ask panel sits under the pill, on the same output, with the pill's margins.
+            # The ask panel sits under the pill, on the same output, with the pill's margins. With
+            # the cards strip up, the panel goes under the strip.
             index = output_index(frame.cursor, rects) if frame.cursor is not None else 0
             screen, rect = outs[index]
             panel_width = PILL_CONTENT[0] + 2 * PILL_SHADOW
             left = round((rect.w - panel_width) / 2)
             top = PILL_TOP + PILL_SHADOW + PILL_CONTENT[1]
+            if self.cards.visible:
+                top = self.cards_top() + CARD_HEIGHT + CARDS_GAP
             ask = self.ask.frame(self.pill_busy())
             specs[("ask", screen.name())] = Spec(
                 "AskPanel.qml",
@@ -636,6 +706,10 @@ class Overlay:
             )
         return specs
 
+    def cards_top(self) -> int:
+        """The top edge of the cards strip: under the pill's body, with a gap."""
+        return PILL_TOP + PILL_SHADOW + PILL_CONTENT[1] + CARDS_GAP
+
     def check_exit(self) -> None:
         """Exit after ten idle minutes, when nothing is on screen and no pill is active."""
         if _FATAL["reason"]:
@@ -647,6 +721,7 @@ class Overlay:
             and not self.indicator.active
             and self.pill.presence <= 0.001
             and not self.ask.visible
+            and not self.pip.active
             and not self.gate.suspended
             and now - self.last_activity >= EXIT_AFTER_IDLE
         ):
@@ -655,6 +730,10 @@ class Overlay:
     def close(self) -> None:
         """Remove the sockets and close the files. Runs when the event loop ends, however it ends."""
         self.bound.unlink()
+        if self.pip_window is not None:
+            self.pip_window.setVisible(False)
+            self.pip_window.deleteLater()
+            self.pip_window = None
         for sock in (self.indicator_sock, self.pill_sock, self.events_sock):
             try:
                 sock.close()

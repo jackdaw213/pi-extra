@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A stand-in for `pi-bolt --mode rpc`, for the daemon's tests. It speaks the RPC records of docs/rpc.md.
 
-The question picks the scenario (the text of the `prompt` message):
+The question picks the scenario (the text of the `prompt` message, after "Operator says: " when the
+daemon put the operator's memory in front of it):
 
   "2+2"       text "4"
   "bash"      one bash tool call, then text
@@ -60,6 +61,12 @@ def run(question: str, lines) -> None:
         out({"type": "tool_execution_start", "toolCallId": "t1", "toolName": "bash", "args": {"command": "ls /tmp/x\nls -la"}})
         out({"type": "tool_execution_end", "toolCallId": "t1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "3 files"}]}, "isError": False})
         finish("There are 3 files.")
+    elif question == "kde-fail":
+        # A kde-agent call that fails. The end event carries no args (as the real event may not):
+        # the daemon must still label the step from the start event.
+        out({"type": "tool_execution_start", "toolCallId": "k1", "toolName": "bash", "args": {"command": "kde-agent pip choose 9"}})
+        out({"type": "tool_execution_end", "toolCallId": "k1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "kde-agent: no card 9 (the pill shows 5)"}]}, "isError": True})
+        finish("Card nine is not there.")
     elif question == "desktop":
         out({"type": "tool_execution_start", "toolCallId": "t2", "toolName": "desktop_script", "args": {"windows": ["KCalc"], "code": "x"}})
         result = "ok (12 ms)\nvalue: 1\nlogs:\nstep one\nstep two"
@@ -106,7 +113,9 @@ def main() -> int:
         kind = command.get("type")
         if kind == "prompt":
             out({"id": command.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
-            run(str(command.get("message", "")), iter_lines(pending))
+            # The daemon puts the operator's memory in front of the question ("Operator says: ...").
+            message = str(command.get("message", ""))
+            run(message.rsplit("Operator says: ", 1)[-1], iter_lines(pending))
         elif kind == "abort":
             out({"id": command.get("id"), "type": "response", "command": "abort", "success": True})
         elif kind == "new_session":
