@@ -5,6 +5,10 @@ Nothing else loads: `--no-extensions` turns off discovery, and each extension is
 The paths come from the installed packages (their package.json `pi.extensions` entry), so a
 package update does not break this file.
 
+Conversations are kept: `--session-dir <agent_home>/sessions` (one JSONL file per conversation). The
+session-name extension (the repo's session-name/index.ts, when it is there) names them. Pi starts a
+new conversation at each start; agentd switches between them (conversations.py).
+
 Two details matter:
 
 - MCP. Bladebro registers its server through the built-in MCP support (`-e builtin:mcp`). That
@@ -37,6 +41,7 @@ PROVIDER = "strata"
 MODEL = "local"
 THINKING = "low"
 SKILL_NAME = "web-fetch-fallback"
+SESSIONS_DIR_NAME = "sessions"
 PI_BIN_ENV = "KDE_AGENT_PI"
 AGENT_HOME_ENV = "GAME_CONTROL_AGENT_HOME"
 
@@ -86,6 +91,17 @@ class AgentPaths:
     game_control: str
     bladebro: str
     agent_home: str
+    session_name: str = ""
+
+
+def session_dir(agent_home: str) -> str:
+    """Where Pi keeps the conversations (`--session-dir`): a folder of the agent home."""
+    return os.path.join(agent_home, SESSIONS_DIR_NAME)
+
+
+def session_name_entry() -> str:
+    """The session-name extension of the repo (game-control/../session-name/index.ts)."""
+    return os.path.normpath(os.path.join(GAME_CONTROL, "..", "session-name", "index.ts"))
 
 
 def default_paths(agent_home: Optional[str] = None) -> AgentPaths:
@@ -98,6 +114,7 @@ def default_paths(agent_home: Optional[str] = None) -> AgentPaths:
         game_control=os.path.join(GAME_CONTROL, "index.ts"),
         bladebro=package_entry("bladebro", "pi-extension.ts"),
         agent_home=agent_home or os.environ.get(AGENT_HOME_ENV, "").strip() or default_agent_home(),
+        session_name=session_name_entry(),
     )
 
 
@@ -119,12 +136,15 @@ def pi_argv(paths: AgentPaths, pi: Optional[str] = None) -> list[str]:
     extensions = ["builtin:mcp", paths.localllm, paths.prefix_cache]
     if os.path.exists(paths.patch_guard):
         extensions.append(paths.patch_guard)
+    if paths.session_name and os.path.exists(paths.session_name):
+        extensions.append(paths.session_name)
     extensions += [paths.game_control, paths.bladebro]
     argv = [
         pi or pi_binary(),
         "--mode",
         "rpc",
-        "--no-session",
+        "--session-dir",
+        session_dir(paths.agent_home),
         "--approve",
         "--provider",
         PROVIDER,
@@ -170,6 +190,7 @@ def prepare_agent_home(paths: AgentPaths, config_dir: Optional[str] = None) -> s
     """
     home = paths.agent_home
     os.makedirs(os.path.join(home, ".pi"), mode=0o700, exist_ok=True)
+    os.makedirs(session_dir(home), mode=0o700, exist_ok=True)
     names = user_mcp_servers(config_dir or agent_dir())
     override = os.path.join(home, ".pi", "mcp.json")
     text = project_mcp_override(names)

@@ -12,6 +12,11 @@ daemon put the operator's memory in front of it):
   "ui"        an extension dialog first (the daemon must answer it), then text
   "slow"      text, then it waits for `abort` (the run ends aborted)
 
+Conversations: like pi, it keeps one session file (JSONL) for the conversation in --session-dir. The
+file is created with the first message (a system message first, as pi writes it), and every question and
+answer is appended. new_session starts
+without a file; switch_session opens an existing one (sessionPath); get_state reports sessionFile.
+
 Every command it reads is appended to FAKE_PI_LOG (one JSON line), so a test can check what the
 daemon sent. It never reads the desktop, the model or the network.
 """
@@ -21,6 +26,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
+import uuid
 
 
 def out(record: dict) -> None:
@@ -35,6 +42,45 @@ def log(record: dict) -> None:
             handle.write(json.dumps(record) + "\n")
 
 
+# The conversation Pi writes now: its file (None until the first message) and its id.
+CONVERSATION = {"file": None, "id": None}
+
+
+def session_dir_argument():
+    argv = sys.argv
+    if "--session-dir" in argv:
+        return argv[argv.index("--session-dir") + 1]
+    return os.environ.get("FAKE_PI_SESSION_DIR")
+
+
+def stamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + ".000Z"
+
+
+def append_entry(path: str, entry: dict) -> None:
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\n")
+
+
+def persist_message(role: str, text: str) -> None:
+    """Append one message to the conversation's file (created with its header on the first one)."""
+    directory = session_dir_argument()
+    if not directory:
+        return
+    if CONVERSATION["file"] is None:
+        os.makedirs(directory, exist_ok=True)
+        sid = str(uuid.uuid4())
+        CONVERSATION["id"] = sid
+        CONVERSATION["file"] = os.path.join(directory, f"{time.strftime('%Y-%m-%dT%H-%M-%S')}_{sid}.jsonl")
+        append_entry(CONVERSATION["file"], {"type": "session", "version": 3, "id": sid, "timestamp": stamp(), "cwd": os.getcwd()})
+        # As pi does: the first request of a conversation persists the prompt sections as a system message.
+        system = {"role": "system", "content": "", "sections": {"preamble": "You are the fake agent."}}
+        append_entry(CONVERSATION["file"], {"type": "message", "id": uuid.uuid4().hex[:8], "parentId": None, "timestamp": stamp(), "message": system})
+    entry_id = uuid.uuid4().hex[:8]
+    message = {"role": role, "content": [{"type": "text", "text": text}]}
+    append_entry(CONVERSATION["file"], {"type": "message", "id": entry_id, "parentId": None, "timestamp": stamp(), "message": message})
+
+
 def text_message(text: str) -> dict:
     return {"role": "assistant", "content": [{"type": "text", "text": text}], "stopReason": "stop"}
 
@@ -44,6 +90,7 @@ def delta(kind: str, text: str) -> None:
 
 
 def finish(text: str) -> None:
+    persist_message("assistant", text)
     delta("text_delta", text)
     message = text_message(text)
     out({"type": "message_end", "message": message})
@@ -115,13 +162,27 @@ def main() -> int:
             out({"id": command.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
             # The daemon puts the operator's memory in front of the question ("Operator says: ...").
             message = str(command.get("message", ""))
+            persist_message("user", message)
             run(message.rsplit("Operator says: ", 1)[-1], iter_lines(pending))
         elif kind == "abort":
             out({"id": command.get("id"), "type": "response", "command": "abort", "success": True})
         elif kind == "new_session":
+            CONVERSATION["file"] = None
+            CONVERSATION["id"] = None
             out({"id": command.get("id"), "type": "response", "command": "new_session", "success": True, "data": {"cancelled": False}})
+        elif kind == "switch_session":
+            path = str(command.get("sessionPath", ""))
+            if os.path.isfile(path):
+                CONVERSATION["file"] = path
+                CONVERSATION["id"] = None
+                out({"id": command.get("id"), "type": "response", "command": "switch_session", "success": True, "data": {"cancelled": False}})
+            else:
+                out({"id": command.get("id"), "type": "response", "command": "switch_session", "success": False, "error": f"Session not found: {path}"})
         elif kind == "get_state":
-            out({"id": command.get("id"), "type": "response", "command": "get_state", "success": True, "data": {"isStreaming": False}})
+            data = {"isStreaming": False}
+            if CONVERSATION["file"]:
+                data["sessionFile"] = CONVERSATION["file"]
+            out({"id": command.get("id"), "type": "response", "command": "get_state", "success": True, "data": data})
         else:
             pending.append(command)
     return 0

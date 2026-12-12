@@ -16,12 +16,20 @@
     kde-agent forget KEY        forget a fact by its id (m3) or some of its words
     kde-agent memory            list the remembered facts
     kde-agent stop              stop the running answer (the pill's Stop does the same)
-    kde-agent new               start a new conversation
+    kde-agent new               start a new conversation (a question that starts with "new conversation" does too)
+    kde-agent sessions [--json] the recent conversations, newest first (at most 15); * is the current one
+    kde-agent resume ID|WORDS   go back to an earlier conversation: an id prefix from sessions, or words of its name
+                                (after the current answer ends; an ambiguous name lists the candidates)
+    kde-agent terminal [ID|WORDS]  continue a conversation in a Konsole terminal (default: the current one)
     kde-agent status            the daemon's state, as JSON
     kde-agent start             start the daemon if it is not running
     kde-agent quit              stop the daemon (and the Pi process it keeps)
     kde-agent print-command     the pi-bolt command line the daemon starts, one argument per line
     kde-agent daemon            run the daemon in this terminal (agentd.py)
+
+Conversations are kept as Pi sessions (agent_home/sessions). The daemon starts a new one when a question
+starts with "new conversation", "new chat" or "start over" (the rest of the sentence is asked), and after
+10 minutes without an answer (GAME_CONTROL_IDLE_NEW_S, 0 = off).
 
 The daemon starts on the first command that needs it. Its files are in GAME_CONTROL_PILL_DIR.
 """
@@ -182,7 +190,24 @@ def build_parser() -> argparse.ArgumentParser:
     forget.add_argument("key", nargs="+")
     sub.add_parser("memory", help="list the remembered facts")
     sub.add_parser("toggle", help="show or hide the ask field (for scripts; the shortcut is talk)")
-    for name in ("stop", "new", "status", "start", "quit", "print-command", "daemon"):
+    sessions_parser = sub.add_parser("sessions", help="the recent conversations, newest first (at most 15)")
+    sessions_parser.add_argument("--json", action="store_true", help="print the list as JSON")
+    resume_parser = sub.add_parser(
+        "resume",
+        help="go back to an earlier conversation (after the current answer ends)",
+        description="Go back to an earlier conversation. Give an id prefix from `kde-agent sessions`, or some words of its name. "
+        "During an answer the switch waits until the answer has ended. More than one match: the error lists them.",
+    )
+    resume_parser.add_argument("query", nargs="+", help="an id prefix, or words of the conversation's name")
+    terminal_parser = sub.add_parser(
+        "terminal",
+        help="continue a conversation in a Konsole terminal (default: the current one)",
+        description="Open the conversation in the operator's terminal Pi (Konsole). The daemon then starts a new "
+        "conversation of its own, so the two never write the same file. During an answer it waits until the answer has ended.",
+    )
+    terminal_parser.add_argument("query", nargs="*", help="an id prefix or words of the name (default: the current conversation)")
+    sub.add_parser("new", help='start a new conversation (a question that starts with "new conversation" does too)')
+    for name in ("stop", "status", "start", "quit", "print-command", "daemon"):
         sub.add_parser(name)
     return parser
 
@@ -221,6 +246,12 @@ def main(argv: Optional[list[str]] = None, env: Optional[dict[str, str]] = None)
         return cmd_cards(env, args)
     if command == "pip":
         return cmd_pip(env, args)
+    if command == "sessions":
+        return cmd_sessions(env, args)
+    if command == "resume":
+        return cmd_resume(env, args)
+    if command == "terminal":
+        return cmd_terminal(env, args)
     if command == "remember":
         return cmd_remember(env, args)
     if command == "forget":
@@ -339,6 +370,57 @@ def cmd_pip(env: dict[str, str], args) -> int:
             print(f"kde-agent: picture-in-picture {action}")
         return 0
     return report_failure(result)
+
+
+# -- conversations: sessions, resume, terminal ----------------------------------
+
+def cmd_sessions(env: dict[str, str], args) -> int:
+    result = call(env, {"cmd": "sessions"}, timeout=10.0)
+    if result.get("ok") is not True:
+        return report_failure(result)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    rows = result.get("sessions") or []
+    if not rows:
+        print("kde-agent: no conversations yet")
+        return 0
+    print("kde-agent: recent conversations, newest first (* is the current one):")
+    for row in rows:
+        mark = "*" if row.get("current") else " "
+        when = str(row.get("last", ""))[:16].replace("T", " ")
+        print(f"{mark} {row.get('short')}  {when}  {row.get('messages')} messages  {row.get('name')}")
+    return 0
+
+
+def cmd_resume(env: dict[str, str], args) -> int:
+    result = call(env, {"cmd": "resume", "query": " ".join(args.query)}, timeout=10.0)
+    if result.get("ok") is not True:
+        return report_failure(result)
+    session = result.get("session") or {}
+    label = f"\"{session.get('name')}\" ({session.get('short')})"
+    if result.get("deferred"):
+        print(f"kde-agent: after this answer, the conversation changes to {label}.")
+    elif result.get("switched") is False:
+        print(f"kde-agent: already in the conversation {label}.")
+    else:
+        print(f"kde-agent: back in the conversation {label}.")
+    return 0
+
+
+def cmd_terminal(env: dict[str, str], args) -> int:
+    payload: dict[str, Any] = {"cmd": "terminal"}
+    query = " ".join(args.query).strip()
+    if query:
+        payload["query"] = query
+    result = call(env, payload, timeout=10.0)
+    if result.get("ok") is not True:
+        return report_failure(result)
+    if result.get("deferred"):
+        print("kde-agent: it opens in the terminal when this answer ends.")
+    else:
+        print(f"kde-agent: opening \"{result.get('name')}\" in the terminal.")
+    return 0
 
 
 # -- memory ----------------------------------------------------------------------

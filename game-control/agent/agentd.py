@@ -10,7 +10,13 @@ What it does:
   It also opens the ask panel with the question and the answer.
 - Takes asks and clicks from the pill (pill-events.sock): ask, ask_hide, stop, pause, resume.
 - Takes commands from the CLI (kde-agent, on agent.sock, one JSON line per request):
-  talk (the one shortcut), ask, toggle (for scripts), stop, new, status, ping, quit.
+  talk (the one shortcut), ask, toggle (for scripts), stop, new, status, ping, quit, and the
+  conversations: sessions, resume, terminal (conversations.py).
+- Keeps the conversations (one Pi session file each, under agent_home/sessions). A question that
+  starts with "new conversation" (or "new chat", "start over") starts a new one, and the rest of the
+  sentence is the first question. After 10 minutes without an answer (GAME_CONTROL_IDLE_NEW_S), the
+  next question starts a new one too. A resume or terminal request from the model waits until its
+  answer has settled, then the switch happens.
 
 Files in the pill directory (GAME_CONTROL_PILL_DIR, default /tmp/game-control, mode 0700):
 agent.sock (commands), pill-events.sock (clicks), pill.sock (the overlay listens here, not us),
@@ -33,6 +39,7 @@ import os
 import select
 import signal
 import socket
+import subprocess
 import sys
 import time
 from typing import Any, Callable, Optional
@@ -41,6 +48,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import conversations  # noqa: E402
 import guide  # noqa: E402
 import memory  # noqa: E402
 import pi_command  # noqa: E402
@@ -78,6 +86,12 @@ OVERLAY_ENV = "GAME_CONTROL_OVERLAY"
 DRY_RUN_ENV = "GAME_CONTROL_DRY_RUN"
 PIP_CORNER_ENV = "GAME_CONTROL_PIP_CORNER"
 TALK_LOG_NAME = "talk.log"
+TERMINAL_LOG_NAME = "terminal.log"
+# A session command (new, switch, get_state) that Pi does not answer within this time: the child is restarted.
+CONTROL_WAIT_S = 15.0
+NEW_CONVERSATION_NOTE = "New conversation."
+IDLE_NEW_NOTE = "New conversation after a pause."
+CHANGING_NOTE = "The conversation is changing: wait a moment."
 
 
 def pill_directory(env: dict[str, str]) -> str:
@@ -172,6 +186,20 @@ class Agent:
         self.abort_deadline: Optional[float] = None
         self.quit_deadline: Optional[float] = None
         self.listener: Optional[socket.socket] = None
+        # Conversations. session_file is the file Pi writes (get_state); None until Pi has made one.
+        # session_epoch counts the switches, so an answer to an older get_state is ignored.
+        self.session_file: Optional[str] = None
+        self.session_name: Optional[str] = None
+        self.session_epoch = 0
+        self.session_busy = False
+        self.state_waiting = False
+        self.control_deadline: Optional[float] = None
+        self.deferred: Optional[dict[str, Any]] = None
+        # The end of the conversation's last answer; None until one has ended in it (a new or resumed one).
+        self.last_answer_end: Optional[float] = None
+        self.idle_new_s = conversations.idle_new_seconds(env)
+        self.session_cache: dict = {}
+        self.launched: list[Any] = []  # the terminal launchers: reaped in tick
 
     # -- Pi child ------------------------------------------------------------
 
@@ -185,6 +213,8 @@ class Agent:
         """Start the Pi child when it is not running. Returns an error text, or None when it runs."""
         if self.rpc is not None and self.rpc.alive():
             return None
+        if self.quit_started:
+            return "the daemon is stopping"
         if self.rpc is not None:
             self._forget_rpc()
         missing = pi_command.missing_files(self.paths)
@@ -203,6 +233,10 @@ class Agent:
             self.rpc = self.rpc_factory(argv, home, env, self.pi_log)
         except OSError as err:
             return f"pi-bolt did not start: {err}"
+        # A new Pi process starts a new conversation (pi has no --continue here).
+        self.session_file = None
+        self.session_name = None
+        self.last_answer_end = None
         self.log(f"pi started, pid {self.rpc.pid}")
         return None
 
@@ -211,21 +245,26 @@ class Agent:
         self.rpc = None
         if rpc is None:
             return
-        for callback in list(self.pending.values()):
-            callback({"success": False, "error": "the agent process stopped"})
-        self.pending.clear()
+        # The child is gone before the waiting callbacks run: a callback may start a new one.
+        pending, self.pending = self.pending, {}
         self.abort_deadline = None
         rpc.kill()
         rpc.wait(1.0)
         rpc.release()
+        for callback in pending.values():
+            callback({"success": False, "error": "the agent process stopped"})
 
     def send_command(self, record: dict[str, Any], on_response: Optional[Callable[[dict[str, Any]], None]] = None) -> str:
         rid = f"d{self.next_id}"
         self.next_id += 1
+        if self.rpc is None or self.quit_started:
+            # Pi's input is closed (or closing): nothing is written to it; the caller gets a failure.
+            if on_response is not None:
+                on_response({"success": False, "error": "the agent process is not running"})
+            return rid
         record = dict(record, id=rid)
         if on_response is not None:
             self.pending[rid] = on_response
-        assert self.rpc is not None
         self.rpc.queue(record)
         self.rpc.flush()
         return rid
@@ -277,6 +316,23 @@ class Agent:
             else:
                 self.note(message)
             return
+        if self.session_busy or self.deferred is not None:
+            if reply:
+                reply.reply({"ok": False, "error": CHANGING_NOTE})
+            else:
+                self.note(CHANGING_NOTE)
+            return
+        rest = conversations.new_conversation_rest(question)
+        if rest is not None:
+            self.begin_conversation(rest, reply, source, NEW_CONVERSATION_NOTE)
+            return
+        if self.idle_expired(time.monotonic()):
+            self.begin_conversation(question, reply, source, IDLE_NEW_NOTE)
+            return
+        self.begin_question(question, reply, source)
+
+    def begin_question(self, question: str, reply: Optional[Conn], source: str) -> None:
+        """Send one question to Pi as a run. The caller has checked that no run or change is in the way."""
         error = self.ensure_pi()
         if error:
             self.pill_send("status", state="error", text=error)
@@ -291,6 +347,37 @@ class Agent:
         self.pill_send("status", state="thinking")
         self.send_command({"type": "prompt", "message": self.prompt_for(question)}, self._on_prompt_response)
 
+    def begin_conversation(self, rest: str, reply: Optional[Conn], source: str, note: str) -> None:
+        """A new conversation, then (when there is one) its first question. `rest` is "" for the reset alone."""
+
+        def started(error: Optional[str]) -> None:
+            if error:
+                self.fail_conversation(error, reply)
+                return
+            if not rest:
+                self.pill_send("clear")
+                self.note(note)
+                if reply is not None:
+                    reply.reply({"ok": True, "question": "", "answer": NEW_CONVERSATION_NOTE, "tools": [], "aborted": False, "error": None})
+                return
+            self.begin_question(rest, reply, source)
+            # After the question's own clear: a clear wipes the island's steps.
+            self.note(note)
+
+        self.begin_new_session(started)
+
+    def idle_expired(self, now: float) -> bool:
+        """True when the conversation had an answer, and the last one ended more than the idle time ago.
+
+        A resumed conversation counts from its first answer after the resume, not from the old one."""
+        return (
+            self.idle_new_s > 0
+            and self.last_answer_end is not None
+            and now - self.last_answer_end > self.idle_new_s
+            and self.rpc is not None
+            and self.rpc.alive()
+        )
+
     def _on_prompt_response(self, response: dict[str, Any]) -> None:
         if response.get("success") is True:
             return
@@ -303,6 +390,7 @@ class Agent:
             return
         self.run = None
         self.abort_deadline = None
+        self.last_answer_end = time.monotonic()
         state = settle_state(aborted, error)
         self.pill_send("status", state=state, text=error or "")
         self.pill_send("ask", state="answer", text=run.question)
@@ -319,6 +407,8 @@ class Agent:
         for conn in waiters:
             conn.reply(result)
         self.log(f"run settled: {state}, tools {run.tools}")
+        # A queued resume or terminal waits for this: the state read first (the session file is current then).
+        self.refresh_state()
 
     def stop_run(self) -> bool:
         """Abort the running turn. False when nothing runs."""
@@ -382,9 +472,12 @@ class Agent:
         """The Pi child exited or closed its output."""
         code = self.rpc.wait(1.0) if self.rpc is not None else None  # its stdout closed: it is exiting
         self.log(f"pi exited (code {code})")
-        if self.run is not None:
-            self.finish_run(aborted=False, error=f"the agent process stopped (exit code {code}); details in {self.pi_log}")
+        run = self.run
         self._forget_rpc()
+        if run is not None:
+            self.finish_run(aborted=False, error=f"the agent process stopped (exit code {code}); details in {self.pi_log}")
+        else:
+            self.refresh_state()
 
     # -- pill clicks ---------------------------------------------------------
 
@@ -433,7 +526,13 @@ class Agent:
                 self.set_pause(False)
             conn.reply({"ok": True, "stopped": stopped})
         elif cmd == "new":
-            self.new_session(conn)
+            self.handle_new(conn)
+        elif cmd == "sessions":
+            conn.reply(self.sessions_reply())
+        elif cmd == "resume":
+            self.handle_resume(request, conn)
+        elif cmd == "terminal":
+            self.handle_terminal(request, conn)
         elif cmd == "quit":
             self.begin_quit()
             conn.reply({"ok": True, "quitting": True})
@@ -624,24 +723,227 @@ class Agent:
     def pip_state(self) -> Optional[dict[str, Any]]:
         return dict(self.pip) if self.pip is not None else None
 
-    def new_session(self, conn: Conn) -> None:
+    # -- conversations (sessions) --------------------------------------------
+
+    def sessions_dir(self) -> str:
+        return pi_command.session_dir(self.paths.agent_home)
+
+    def scan_sessions(self) -> list[conversations.Session]:
+        return conversations.scan(self.sessions_dir(), self.session_cache)
+
+    def arm_control_deadline(self) -> None:
+        self.control_deadline = time.monotonic() + CONTROL_WAIT_S
+
+    def change_waits(self) -> bool:
+        """A switch or terminal hand-over must wait: an answer runs, Pi is busy with a session, or a change is queued."""
+        return self.run is not None or self.session_busy or self.state_waiting or self.deferred is not None
+
+    def sessions_reply(self) -> dict[str, Any]:
+        rows = self.scan_sessions()[: conversations.LIST_MAX]
+        return {
+            "ok": True,
+            "current": self.session_file,
+            "sessions": [conversations.as_json(session, self.session_file) for session in rows],
+        }
+
+    def open_elsewhere(self, path: str) -> Optional[str]:
+        """An error text when another Pi process (a terminal) has this conversation open, else None."""
+        pid = conversations.open_in_process(path)
+        if pid is None:
+            return None
+        return (
+            f"that conversation is open in another Pi (process {pid}, most likely a terminal). "
+            "Close that window first, then ask again."
+        )
+
+    def fail_conversation(self, text: str, conn: Optional[Conn]) -> None:
+        self.pill_send("status", state="error", text=text)
+        if conn is not None:
+            conn.reply({"ok": False, "error": text})
+
+    def refresh_state(self) -> None:
+        """Read Pi's session file and name (get_state). Queued changes follow once the answer is in."""
+        if self.rpc is None or not self.rpc.alive():
+            self.state_waiting = False
+            self.maybe_apply_deferred()
+            return
+        self.state_waiting = True
+        self.arm_control_deadline()
+        epoch = self.session_epoch
+
+        def done(response: dict[str, Any]) -> None:
+            self.state_waiting = False
+            if response.get("success") is True and epoch == self.session_epoch:
+                data = response.get("data") if isinstance(response.get("data"), dict) else {}
+                file = data.get("sessionFile")
+                name = data.get("sessionName")
+                self.session_file = file if isinstance(file, str) and file else None
+                self.session_name = name if isinstance(name, str) and name else None
+            self.maybe_apply_deferred()
+
+        self.send_command({"type": "get_state"}, done)
+
+    def maybe_apply_deferred(self) -> None:
+        """Run the queued change, once no answer runs and Pi is not busy with a session."""
+        job = self.deferred
+        if job is None or self.run is not None or self.session_busy or self.state_waiting:
+            return
+        self.deferred = None
+        if self.quit_started:
+            return
+        if job["op"] == "resume":
+            self.switch_to(job["session"], None)
+        else:
+            self.hand_over(job["path"] or self.session_file, None)
+
+    def begin_new_session(self, then: Callable[[Optional[str]], None]) -> None:
+        """Start a new conversation in Pi. `then` gets None when it started, else the error text."""
+        error = self.ensure_pi()
+        if error:
+            then(error)
+            return
+        self.session_busy = True
+        self.arm_control_deadline()
+
+        def done(response: dict[str, Any]) -> None:
+            self.session_busy = False
+            data = response.get("data") if isinstance(response.get("data"), dict) else {}
+            if response.get("success") is True and data.get("cancelled") is not True:
+                self.session_epoch += 1
+                self.session_file = None
+                self.session_name = None
+                self.last_answer_end = None
+                self.log("conversation: new")
+                self.refresh_state()
+                then(None)
+            else:
+                then(str(response.get("error") or "") or "the new conversation was cancelled")
+            self.maybe_apply_deferred()
+
+        self.send_command({"type": "new_session"}, done)
+
+    def handle_new(self, conn: Conn) -> None:
         if self.run is not None:
             conn.reply({"ok": False, "error": "the agent is still answering: run kde-agent stop first"})
             return
-        error = self.ensure_pi()
-        if error:
-            conn.reply({"ok": False, "error": error})
+        if self.session_busy or self.deferred is not None:
+            conn.reply({"ok": False, "error": CHANGING_NOTE})
             return
 
-        def done(response: dict[str, Any]) -> None:
-            if response.get("success") is True:
-                data = response.get("data") if isinstance(response.get("data"), dict) else {}
-                self.pill_send("clear")
-                conn.reply({"ok": True, "cancelled": bool(data.get("cancelled"))})
-            else:
-                conn.reply({"ok": False, "error": str(response.get("error") or "new session failed")})
+        def done(error: Optional[str]) -> None:
+            if error:
+                conn.reply({"ok": False, "error": error})
+                return
+            self.pill_send("clear")
+            conn.reply({"ok": True, "cancelled": False})
 
-        self.send_command({"type": "new_session"}, done)
+        self.begin_new_session(done)
+
+    def switch_to(self, target: conversations.Session, conn: Optional[Conn]) -> None:
+        """Open an earlier conversation in Pi (switch_session)."""
+        busy = self.open_elsewhere(target.path)
+        if busy is not None:
+            self.fail_conversation(busy, conn)
+            return
+        error = self.ensure_pi()
+        if error:
+            self.fail_conversation(error, conn)
+            return
+        self.session_busy = True
+        self.arm_control_deadline()
+
+        def done(response: dict[str, Any]) -> None:
+            self.session_busy = False
+            data = response.get("data") if isinstance(response.get("data"), dict) else {}
+            if response.get("success") is True and data.get("cancelled") is not True:
+                self.session_epoch += 1
+                self.session_file = target.path
+                self.session_name = target.name
+                self.last_answer_end = None  # the pause rule counts from the next answer in it
+                self.log(f"conversation: switched to {target.short}")
+                self.note(f"Back in the conversation: {target.name}")
+                if conn is not None:
+                    conn.reply({"ok": True, "switched": True, "session": conversations.as_json(target, self.session_file)})
+            else:
+                text = str(response.get("error") or "") or "the conversation did not open"
+                self.fail_conversation(text, conn)
+            self.maybe_apply_deferred()
+
+        self.send_command({"type": "switch_session", "sessionPath": target.path}, done)
+
+    def handle_resume(self, request: dict[str, Any], conn: Conn) -> None:
+        query = request.get("query")
+        if not isinstance(query, str) or not query.strip():
+            conn.reply({"ok": False, "error": "say which conversation: an id from kde-agent sessions, or some words of its name"})
+            return
+        found = conversations.match(self.scan_sessions(), query)
+        if found.session is None:
+            conn.reply({"ok": False, "error": found.error, "candidates": [conversations.as_json(s, self.session_file) for s in found.candidates]})
+            return
+        target = found.session
+        if conversations.same_file(target.path, self.session_file):
+            conn.reply({"ok": True, "switched": False, "session": conversations.as_json(target, self.session_file), "note": "already in this conversation"})
+            return
+        if self.change_waits():
+            self.deferred = {"op": "resume", "session": target}
+            conn.reply({"ok": True, "switched": False, "deferred": True, "session": conversations.as_json(target, self.session_file), "note": "the conversation changes when this answer ends"})
+            return
+        self.switch_to(target, conn)
+
+    def handle_terminal(self, request: dict[str, Any], conn: Conn) -> None:
+        query = request.get("query")
+        if query is not None and not isinstance(query, str):
+            conn.reply({"ok": False, "error": "query must be an id or some words of a name"})
+            return
+        path: Optional[str] = None
+        if query and query.strip():
+            found = conversations.match(self.scan_sessions(), query)
+            if found.session is None:
+                conn.reply({"ok": False, "error": found.error, "candidates": [conversations.as_json(s, self.session_file) for s in found.candidates]})
+                return
+            path = found.session.path
+        if self.change_waits():
+            # No query: the current conversation, read when the answer has settled (path None). One change waits
+            # at a time: the last request wins.
+            self.deferred = {"op": "terminal", "path": path}
+            conn.reply({"ok": True, "terminal": False, "deferred": True, "note": "it opens in the terminal when this answer ends"})
+            return
+        self.hand_over(path or self.session_file, conn)
+
+    def hand_over(self, path: Optional[str], conn: Optional[Conn]) -> None:
+        """Open one conversation in the operator's terminal Pi. Pi must not write it here any more: the
+        daemon starts a new conversation first when the file is the one it has open."""
+        if not path or not os.path.isfile(path):
+            self.fail_conversation("there is no conversation to continue yet: ask a question first", conn)
+            return
+        busy = self.open_elsewhere(path)
+        if busy is not None:
+            self.fail_conversation(busy, conn)
+            return
+        target = conversations.read_session(path)
+        label = target.name if target is not None else os.path.basename(path)
+        leaving = self.session_file is not None and conversations.same_file(path, self.session_file)
+
+        def launch(error: Optional[str]) -> None:
+            if error:
+                self.fail_conversation(f"the conversation could not be left: {error}", conn)
+                return
+            try:
+                argv = conversations.terminal_argv(self.env, path, self.paths.agent_home)
+                with open(os.path.join(self.directory, TERMINAL_LOG_NAME), "ab") as log:
+                    self.launched.append(subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True, env=self.env))
+            except OSError as err:
+                self.fail_conversation(f"the terminal did not open: {err}", conn)
+                return
+            self.log(f"conversation: opened {label} in a terminal")
+            self.note(f"Opening in the terminal: {label}")
+            if conn is not None:
+                conn.reply({"ok": True, "terminal": True, "name": label, "path": path})
+
+        if leaving and self.rpc is not None and self.rpc.alive():
+            self.begin_new_session(launch)
+        else:
+            launch(None)
 
     def status(self) -> dict[str, Any]:
         running = self.rpc is not None and self.rpc.alive()
@@ -661,16 +963,18 @@ class Agent:
             "pip": self.pip_state(),
             "memory": self.memory_file,
             "dry_run": self.dry_run,
+            "session": {"file": self.session_file, "name": self.session_name},
+            "deferred": self.deferred["op"] if self.deferred is not None else None,
         }
 
     def begin_quit(self) -> None:
         """Stop the run, close Pi's input (it shuts down), and end the loop when Pi has gone."""
         if self.quit_started:
             return
+        if self.run is not None:
+            self.stop_run()  # the abort goes out first: once quit has started, Pi's input takes nothing more
         self.quit_started = True
         self.quit_requested = True
-        if self.run is not None:
-            self.stop_run()
         if self.rpc is not None:
             self.rpc.close()
             self.quit_deadline = time.monotonic() + QUIT_WAIT_S
@@ -683,10 +987,15 @@ class Agent:
             self.log("abort did not settle; the agent process is restarted on the next question")
             self.finish_run(aborted=True, error=None)
             self._forget_rpc()
-        if self.quit_deadline is not None and now >= self.quit_deadline:
-            self.quit_deadline = None
-            if self.rpc is not None:
-                self.rpc.kill()
+        if self.control_deadline is not None and now >= self.control_deadline:
+            self.control_deadline = None
+            if self.session_busy or self.state_waiting:
+                self.log("pi did not answer a conversation command; the agent process is restarted")
+                self.session_busy = False
+                self.state_waiting = False
+                self._forget_rpc()
+        self.maybe_apply_deferred()
+        self.launched = [proc for proc in self.launched if proc.poll() is None]
         self.tick_talk(now)
 
     # -- the loop ------------------------------------------------------------

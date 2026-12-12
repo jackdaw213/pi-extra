@@ -13,7 +13,7 @@ import unittest
 import agentd
 import kde_agent
 import pi_command
-from fixtures import DaemonThread, PillCapture, agent_environment, make_agent_dir, new_root, patched_environ, send_event
+from fixtures import DaemonThread, PillCapture, agent_environment, make_agent_dir, new_root, patched_environ, send_event, write_session
 from pill import PillTransport
 
 
@@ -24,12 +24,16 @@ def is_ask(message, state, text=None):
 class DaemonCase(unittest.TestCase):
     """One daemon per test: started on a thread with its control socket, stopped with quit."""
 
+    def extra_env(self):
+        """Environment values of one test class (the daemon reads them at start)."""
+        return None
+
     def setUp(self):
         self.root = new_root()
         self.pill_dir = os.path.join(self.root, "pills")
         os.makedirs(self.pill_dir, mode=0o700)
         make_agent_dir(self.root)
-        self.env = agent_environment(self.root, self.pill_dir)
+        self.env = agent_environment(self.root, self.pill_dir, extra=self.extra_env())
         self.environ = patched_environ({k: self.env[k] for k in (
             "PI_CODING_AGENT_DIR", "KDE_AGENT_PI", "GAME_CONTROL_PILL_DIR", "GAME_CONTROL_STATE_DIR",
             "GAME_CONTROL_AGENT_HOME", "GAME_CONTROL_OVERLAY", "FAKE_PI_LOG")})
@@ -74,6 +78,30 @@ class DaemonCase(unittest.TestCase):
             return []
         with open(path, encoding="utf-8") as handle:
             return [json.loads(line) for line in handle if line.strip()]
+
+    def request(self, payload, timeout=10):
+        return kde_agent.request(self.control, payload, timeout=timeout)
+
+    def sessions_dir(self):
+        return pi_command.session_dir(self.env["GAME_CONTROL_AGENT_HOME"])
+
+    def terminal_calls(self):
+        path = self.env["FAKE_TERMINAL_LOG"]
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def current_file(self):
+        return self.request({"cmd": "status"})["session"]["file"]
+
+    def kinds(self, *names):
+        """The fake Pi's commands of these types, in the order the daemon sent them (prompts by their question)."""
+        out = []
+        for record in self.fake_log():
+            if record.get("type") in names:
+                out.append(record["message"].rsplit("Operator says: ", 1)[-1] if record.get("type") == "prompt" else record["type"])
+        return out
 
 
 class AskTests(DaemonCase):
@@ -141,6 +169,17 @@ class AskTests(DaemonCase):
         self.assertEqual(first["aborted"], True)
         self.assertEqual(first["ok"], False)
         self.assertTrue(any(r.get("type") == "abort" for r in self.fake_log()), "stop sent an abort to pi")
+
+    def test_quit_during_an_answer_aborts_it_first(self):
+        worker = {}
+        thread = threading.Thread(target=lambda: worker.update(self.ask("slow")), daemon=True)
+        thread.start()
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "working on it " for m in ms)))
+        self.assertEqual(kde_agent.request(self.control, {"cmd": "quit"}, timeout=5)["quitting"], True)
+        thread.join(10)
+        self.assertEqual(worker.get("aborted"), True, "the answer ends as aborted, not lost")
+        self.assertTrue(self.daemon.join(10))
+        self.assertTrue(any(r.get("type") == "abort" for r in self.fake_log()), "quit sent the abort to pi")
 
     def test_stop_when_idle_does_nothing(self):
         self.assertEqual(kde_agent.request(self.control, {"cmd": "stop"}, timeout=5)["stopped"], False)
@@ -219,6 +258,215 @@ class StatusTests(DaemonCase):
         self.assertEqual(result["quitting"], True)
         self.assertTrue(self.daemon.join(10))
         self.assertFalse(os.path.exists(self.control))
+
+
+
+class ConversationTests(DaemonCase):
+    """Conversations: the session files, sessions, resume and terminal, the phrase that starts a new one."""
+
+    def test_a_question_is_kept_in_a_session_file_and_the_daemon_knows_it(self):
+        self.ask("2+2")
+        self.assertTrue(self.wait_until(lambda: self.current_file() is not None))
+        files = [os.path.join(self.sessions_dir(), name) for name in os.listdir(self.sessions_dir())]
+        self.assertEqual(files, [self.current_file()])
+        reply = self.request({"cmd": "sessions"})
+        self.assertEqual(reply["ok"], True)
+        self.assertEqual(len(reply["sessions"]), 1)
+        row = reply["sessions"][0]
+        self.assertEqual((row["name"], row["messages"], row["current"]), ("2+2", 2, True))
+        self.assertEqual(row["short"], row["id"][:8])
+
+    def test_sessions_lists_the_newest_fifteen_first(self):
+        for index in range(17):
+            write_session(self.sessions_dir(), f"{index:08x}-0000", [f"question {index}"], name=f"topic {index}", age=index * 100)
+        reply = self.request({"cmd": "sessions"})
+        names = [row["name"] for row in reply["sessions"]]
+        self.assertEqual(len(names), 15)
+        self.assertEqual(names[0], "topic 0")
+        self.assertEqual(names[-1], "topic 14")
+        self.assertIsNone(reply["current"], "no conversation is open yet")
+
+    def test_resume_by_an_id_prefix_switches_and_the_next_question_goes_there(self):
+        self.ask("2+2")
+        target = write_session(self.sessions_dir(), "1111aaaa-0000", ["nether portal question"], name="Nether portal")
+        reply = self.request({"cmd": "resume", "query": "1111aaaa"})
+        self.assertEqual((reply["ok"], reply["switched"], reply["session"]["name"]), (True, True, "Nether portal"))
+        self.assertEqual(self.current_file(), target)
+        self.assertEqual(self.ask("3+3")["answer"], "you asked: 3+3")
+        with open(target, encoding="utf-8") as handle:
+            roles = [json.loads(line).get("message", {}).get("role") for line in handle if line.strip()]
+        self.assertEqual(roles.count("user") + roles.count("assistant"), 4, "the answer went into the resumed conversation")
+
+    def test_resume_by_words_of_the_name(self):
+        write_session(self.sessions_dir(), "2222bbbb-0000", ["q"], name="Redstone clock")
+        reply = self.request({"cmd": "resume", "query": "REDSTONE"})
+        self.assertEqual(reply["ok"], True)
+        self.assertEqual(reply["session"]["short"], "2222bbbb")
+
+    def test_an_ambiguous_name_is_an_error_with_the_candidates(self):
+        write_session(self.sessions_dir(), "aa11aa11-0000", ["q"], name="Portal plan")
+        write_session(self.sessions_dir(), "bb22bb22-0000", ["q"], name="Portal build")
+        reply = self.request({"cmd": "resume", "query": "portal"})
+        self.assertEqual(reply["ok"], False)
+        self.assertIn("more than one", reply["error"])
+        self.assertEqual(sorted(row["short"] for row in reply["candidates"]), ["aa11aa11", "bb22bb22"])
+        self.assertFalse(any(r.get("type") == "switch_session" for r in self.fake_log()))
+
+    def test_no_match_is_an_error_that_lists_the_recent_ones(self):
+        write_session(self.sessions_dir(), "cc33cc33-0000", ["q"], name="Redstone clock")
+        reply = self.request({"cmd": "resume", "query": "zebra"})
+        self.assertEqual(reply["ok"], False)
+        self.assertIn("no conversation matches", reply["error"])
+        self.assertEqual([row["name"] for row in reply["candidates"]], ["Redstone clock"])
+
+    def test_resume_of_the_open_conversation_does_nothing(self):
+        self.ask("2+2")
+        self.assertTrue(self.wait_until(lambda: self.current_file() is not None))
+        mine = self.request({"cmd": "sessions"})["sessions"][0]["short"]
+        reply = self.request({"cmd": "resume", "query": mine})
+        self.assertEqual((reply["ok"], reply["switched"]), (True, False))
+        self.assertFalse(any(r.get("type") == "switch_session" for r in self.fake_log()))
+
+    def test_a_resume_during_an_answer_waits_until_the_answer_has_settled(self):
+        target = write_session(self.sessions_dir(), "dd44dd44-0000", ["redstone clock question"], name="Redstone clock")
+        worker = {}
+        thread = threading.Thread(target=lambda: worker.update(self.ask("slow")), daemon=True)
+        thread.start()
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "working on it " for m in ms)))
+        reply = self.request({"cmd": "resume", "query": "redstone"})
+        self.assertEqual((reply["ok"], reply["deferred"], reply["switched"]), (True, True, False))
+        self.assertEqual(self.request({"cmd": "status"})["deferred"], "resume")
+        self.assertFalse(any(r.get("type") == "switch_session" for r in self.fake_log()), "the switch waits for the answer")
+        self.assertEqual(self.request({"cmd": "stop"})["stopped"], True)
+        thread.join(10)
+        self.assertTrue(self.wait_until(lambda: any(r.get("type") == "switch_session" for r in self.fake_log())))
+        order = [r.get("type") for r in self.fake_log() if r.get("type") in ("abort", "switch_session")]
+        self.assertEqual(order, ["abort", "switch_session"])
+        self.assertTrue(self.wait_until(lambda: self.current_file() == target))
+        self.assertIsNone(self.request({"cmd": "status"})["deferred"])
+
+    def test_terminal_opens_the_current_conversation_and_the_daemon_starts_a_new_one(self):
+        self.ask("2+2")
+        self.assertTrue(self.wait_until(lambda: self.current_file() is not None))
+        current = self.current_file()
+        reply = self.request({"cmd": "terminal"})
+        self.assertEqual((reply["ok"], reply["terminal"], reply["path"]), (True, True, current))
+        self.assertTrue(self.wait_until(lambda: self.terminal_calls()))
+        argv = self.terminal_calls()[-1]
+        self.assertEqual(argv, ["--session", current, "--home", self.env["GAME_CONTROL_AGENT_HOME"]])
+        self.assertEqual(self.kinds("prompt", "new_session"), ["2+2", "new_session"])
+        self.assertTrue(self.wait_until(lambda: self.current_file() is None), "the daemon no longer writes the handed file")
+
+    def test_terminal_of_another_conversation_leaves_the_current_one_alone(self):
+        self.ask("2+2")
+        self.assertTrue(self.wait_until(lambda: self.current_file() is not None))
+        current = self.current_file()
+        other = write_session(self.sessions_dir(), "ee55ee55-0000", ["other question"], name="Other")
+        reply = self.request({"cmd": "terminal", "query": "other"})
+        self.assertEqual(reply["ok"], True)
+        self.assertTrue(self.wait_until(lambda: self.terminal_calls()))
+        self.assertIn(other, self.terminal_calls()[-1])
+        self.assertFalse(any(r.get("type") == "new_session" for r in self.fake_log()))
+        self.assertEqual(self.current_file(), current)
+
+    def test_a_conversation_open_in_another_pi_is_not_resumed_or_handed_over(self):
+        import subprocess
+        import sys
+
+        target = write_session(self.sessions_dir(), "ab12ab12-0000", ["open elsewhere"], name="Open elsewhere")
+        terminal_pi = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "--session", target])
+        self.addCleanup(lambda: (terminal_pi.kill(), terminal_pi.wait()))
+        time.sleep(0.3)
+        reply = self.request({"cmd": "resume", "query": "ab12ab12"})
+        self.assertEqual(reply["ok"], False)
+        self.assertIn("open in another Pi", reply["error"])
+        reply = self.request({"cmd": "terminal", "query": "ab12ab12"})
+        self.assertEqual(reply["ok"], False)
+        self.assertIn("open in another Pi", reply["error"])
+        self.assertFalse(os.path.exists(self.env["FAKE_TERMINAL_LOG"]), "no second terminal")
+        self.assertFalse(any(r.get("type") == "switch_session" for r in self.fake_log()))
+
+    def test_terminal_with_no_conversation_says_so(self):
+        reply = self.request({"cmd": "terminal"})
+        self.assertEqual(reply["ok"], False)
+        self.assertIn("no conversation to continue yet", reply["error"])
+        self.assertFalse(os.path.exists(self.env["FAKE_TERMINAL_LOG"]))
+
+    def test_terminal_during_an_answer_waits_for_the_settle(self):
+        worker = {}
+        thread = threading.Thread(target=lambda: worker.update(self.ask("slow")), daemon=True)
+        thread.start()
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "working on it " for m in ms)))
+        reply = self.request({"cmd": "terminal"})
+        self.assertEqual((reply["ok"], reply["deferred"]), (True, True))
+        self.assertFalse(os.path.exists(self.env["FAKE_TERMINAL_LOG"]), "nothing opens while the answer runs")
+        self.request({"cmd": "stop"})
+        thread.join(10)
+        self.assertTrue(self.wait_until(lambda: self.terminal_calls()))
+        self.assertTrue(self.wait_until(lambda: self.current_file() is None))
+        self.assertEqual(self.kinds("abort", "new_session"), ["abort", "new_session"])
+
+    def test_a_question_that_starts_with_new_conversation_asks_the_rest_in_a_new_one(self):
+        self.ask("2+2")
+        result = self.ask("New conversation, what is 3+3?")
+        self.assertEqual((result["ok"], result["answer"]), (True, "you asked: what is 3+3?"))
+        self.assertEqual(self.kinds("prompt", "new_session", "prompt"), ["2+2", "new_session", "what is 3+3?"])
+
+    def test_the_phrase_alone_only_resets_and_the_island_says_so(self):
+        self.ask("2+2")
+        result = self.ask("Okay, start over.")
+        self.assertEqual((result["ok"], result["answer"], result["question"]), (True, "New conversation.", ""))
+        self.assertEqual(self.kinds("prompt", "new_session"), ["2+2", "new_session"], "no model call for the reset")
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text") == "New conversation." for m in ms)))
+
+    def test_status_reports_the_conversation(self):
+        status = self.request({"cmd": "status"})
+        self.assertEqual(status["session"], {"file": None, "name": None})
+        self.assertIsNone(status["deferred"])
+
+
+class IdleConversationTests(DaemonCase):
+    def extra_env(self):
+        return {"GAME_CONTROL_IDLE_NEW_S": "0.4"}
+
+    def test_a_question_after_a_pause_starts_a_new_conversation(self):
+        self.ask("2+2")
+        time.sleep(0.7)
+        self.assertEqual(self.ask("3+3")["ok"], True)
+        self.assertEqual(self.kinds("prompt", "new_session", "prompt"), ["2+2", "new_session", "3+3"])
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text") == "New conversation after a pause." for m in ms)))
+
+    def test_a_follow_up_without_a_pause_stays_in_the_conversation(self):
+        self.ask("2+2")
+        self.ask("3+3")
+        self.assertEqual(self.kinds("new_session"), [])
+
+    def test_a_resumed_conversation_is_continued_by_the_next_question_however_late(self):
+        self.ask("2+2")
+        write_session(self.sessions_dir(), "ff66ff66-0000", ["old question"], name="Old one")
+        self.assertEqual(self.request({"cmd": "resume", "query": "old one"})["switched"], True)
+        time.sleep(0.7)
+        self.assertEqual(self.ask("3+3")["ok"], True)
+        self.assertEqual(self.kinds("new_session"), [], "the operator picked this conversation: it continues")
+
+    def test_after_the_first_answer_in_a_resumed_conversation_the_pause_rule_applies_again(self):
+        write_session(self.sessions_dir(), "ff77ff77-0000", ["old question"], name="Old one")
+        self.assertEqual(self.request({"cmd": "resume", "query": "old one"})["switched"], True)
+        self.ask("3+3")
+        time.sleep(0.7)
+        self.ask("4+4")
+        self.assertEqual(self.kinds("new_session"), ["new_session"])
+
+
+class IdleOffTests(DaemonCase):
+    def extra_env(self):
+        return {"GAME_CONTROL_IDLE_NEW_S": "0"}
+
+    def test_zero_turns_the_pause_rule_off(self):
+        self.ask("2+2")
+        time.sleep(0.5)
+        self.ask("3+3")
+        self.assertEqual(self.kinds("new_session"), [])
 
 
 if __name__ == "__main__":

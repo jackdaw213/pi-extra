@@ -49,7 +49,7 @@ class PiCommandTests(unittest.TestCase):
         self.assertIn("--no-extensions", argv)
         self.assertIn("--no-skills", argv)
         self.assertIn("--no-context-files", argv)
-        self.assertIn("--no-session", argv)
+        self.assertNotIn("--no-session", argv)
         extensions = self.values("-e")
         self.assertEqual(extensions[0], "builtin:mcp", "bladebro registers its server through the built-in MCP support")
         self.assertIn(os.path.join(self.agent, "npm", "node_modules", "pi-localllm-provider", "index.ts"), extensions)
@@ -57,7 +57,8 @@ class PiCommandTests(unittest.TestCase):
         self.assertIn(os.path.join(self.agent, "npm", "node_modules", "bladebro", "pi-extension.ts"), extensions)
         self.assertIn(os.path.join(self.agent, "extensions", "patch-guard.ts"), extensions)
         self.assertTrue(any(e.endswith(os.path.join("game-control", "index.ts")) for e in extensions))
-        self.assertEqual(len(extensions), 6)
+        self.assertIn(pc.session_name_entry(), extensions)
+        self.assertEqual(len(extensions), 7)
 
     def test_skill_and_system_prompt(self):
         self.assertEqual(self.values("--skill"), [os.path.join(self.agent, "skills", "web-fetch-fallback")])
@@ -73,7 +74,24 @@ class PiCommandTests(unittest.TestCase):
     def test_patch_guard_is_optional(self):
         os.unlink(os.path.join(self.agent, "extensions", "patch-guard.ts"))
         self.assertEqual(pc.missing_files(self.paths), [])
-        self.assertEqual(len(self.values("-e")), 5)
+        self.assertEqual(len(self.values("-e")), 6)
+
+    def test_conversations_are_kept_in_the_agent_home(self):
+        self.assertEqual(self.values("--session-dir"), [os.path.join(self.root, "home", "sessions")])
+        self.assertEqual(self.values("--session-dir"), [pc.session_dir(self.paths.agent_home)])
+
+    def test_the_session_name_extension_is_loaded_from_the_repo(self):
+        self.assertEqual(pc.session_name_entry(), os.path.normpath(os.path.join(pc.GAME_CONTROL, "..", "session-name", "index.ts")))
+        self.assertTrue(os.path.isfile(pc.session_name_entry()), "the repo ships session-name/index.ts")
+        self.assertIn(pc.session_name_entry(), self.values("-e"))
+
+    def test_the_session_name_extension_is_skipped_when_absent(self):
+        import dataclasses
+
+        paths = dataclasses.replace(self.paths, session_name=os.path.join(self.root, "absent", "index.ts"))
+        argv = pc.pi_argv(paths)
+        self.assertNotIn(os.path.join(self.root, "absent", "index.ts"), argv)
+        self.assertEqual(len([a for a in argv if a == "-e"]), 6)
 
     def test_package_entry_reads_the_manifest(self):
         path = os.path.join(self.agent, "npm", "node_modules", "bladebro", "package.json")
@@ -105,6 +123,12 @@ class AgentHomeTests(unittest.TestCase):
             home = pc.prepare_agent_home(paths)
         with open(os.path.join(home, ".pi", "APPEND_SYSTEM.md"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "")
+
+    def test_the_session_folder_is_created_with_the_override(self):
+        paths = pc.default_paths(agent_home=os.path.join(self.root, "home"))
+        with patched_environ({"PI_CODING_AGENT_DIR": self.agent}):
+            home = pc.prepare_agent_home(paths)
+        self.assertTrue(os.path.isdir(os.path.join(home, "sessions")))
 
     def test_the_override_follows_the_user_file(self):
         paths = pc.default_paths(agent_home=os.path.join(self.root, "home"))

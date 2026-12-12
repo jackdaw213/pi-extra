@@ -1,10 +1,12 @@
 /**
  * session-autoname — automatically names new sessions.
  *
- * When the FIRST real user message of a session arrives (interactive, non-empty,
- * not a slash command) and the session has no name yet, generate a short title
- * (3-6 words, <=48 chars) from the prompt via a cheap nested model call, then
- * set it as the session name.
+ * When the FIRST real user message of a session arrives (typed in the terminal, or sent over RPC
+ * by the KDE agent; non-empty, not a slash command) and the session has no name yet, generate a
+ * short title (3-6 words, <=48 chars) from the prompt via a cheap nested model call, then
+ * set it as the session name. Input from an extension (sendUserMessage) is not named.
+ * The KDE agent puts the operator's memory in front of each question ("Operator says: <question>"):
+ * the title is made from the question only.
  *
  * Strictly fire-and-forget: the naming call never delays or blocks the run.
  * Every failure is silent; if the model reply is unusable the title falls back
@@ -27,6 +29,10 @@ const FALLBACK_WORD_COUNT = 5;
 const PREFERRED_PROVIDER = "vllm";
 const PREFERRED_MODEL_ID = "glm53";
 const LAST_RESORT_TITLE = "New session";
+/** Input sources that name a session: typed ("interactive") and RPC clients such as the KDE agent ("rpc"). */
+const NAMED_SOURCES: ReadonlySet<string> = new Set(["interactive", "rpc"]);
+/** Where the KDE agent's question starts after its memory block (game-control/agent/memory.py). */
+const QUESTION_MARKER = "Operator says: ";
 /**
  * glm53 thinks by default: at maxTokens 32 the whole budget goes to reasoning
  * tokens and the reply comes back empty (verified against the server). "low"
@@ -51,6 +57,12 @@ function resolveTitleModel(ctx: ExtensionContext): Model<any> | undefined {
 		// registry in an odd state — fall through to the session model
 	}
 	return ctx.model;
+}
+
+/** The operator's own words: the text after the KDE agent's memory block, else the whole text. */
+function questionOf(text: string): string {
+	const at = text.lastIndexOf(QUESTION_MARKER);
+	return (at >= 0 ? text.slice(at + QUESTION_MARKER.length) : text).trim();
 }
 
 /** Strip quotes/backticks, collapse whitespace, drop trailing punctuation, cap length. */
@@ -145,8 +157,8 @@ export default function sessionAutoname(pi: ExtensionAPI) {
 
 	pi.on("input", (event, ctx) => {
 		try {
-			if (event.source !== "interactive") return undefined;
-			const text = (event.text ?? "").trim();
+			if (!NAMED_SOURCES.has(event.source)) return undefined;
+			const text = questionOf(event.text ?? "");
 			if (!text || text.startsWith("/")) return undefined;
 			if (!armed) return undefined;
 			armed = false; // consume the single attempt, even if naming fails below

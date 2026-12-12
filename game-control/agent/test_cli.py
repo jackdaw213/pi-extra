@@ -14,7 +14,8 @@ import time
 import unittest
 
 import kde_agent
-from fixtures import agent_environment, make_agent_dir, new_root, patched_environ
+import pi_command
+from fixtures import agent_environment, make_agent_dir, new_root, patched_environ, write_session
 
 
 def wait_gone(path, timeout=5.0):
@@ -113,6 +114,92 @@ class CliTests(unittest.TestCase):
         result = subprocess.run([launcher, "status"], env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["ok"], True)
+
+
+
+class ConversationCliTests(unittest.TestCase):
+    """sessions, resume and terminal, against a real daemon with the fake Pi (and the fake terminal)."""
+
+    def setUp(self):
+        self.root = new_root()
+        self.pill_dir = os.path.join(self.root, "pills")
+        os.makedirs(self.pill_dir, mode=0o700)
+        make_agent_dir(self.root)
+        self.env = agent_environment(self.root, self.pill_dir)
+        self.control = os.path.join(self.pill_dir, "agent.sock")
+        self.sessions = pi_command.session_dir(self.env["GAME_CONTROL_AGENT_HOME"])
+
+    def tearDown(self):
+        if os.path.exists(self.control):
+            kde_agent.request(self.control, {"cmd": "quit"}, timeout=5)
+            wait_gone(self.control)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_sessions_lists_the_conversations_newest_first(self):
+        write_session(self.sessions, "aa11aa11-0000", ["nether portal"], name="Nether portal", age=600)
+        write_session(self.sessions, "bb22bb22-0000", ["redstone"], name="Redstone clock", age=60)
+        status, out, _err = run_cli(self.env, "sessions")
+        self.assertEqual(status, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "kde-agent: recent conversations, newest first (* is the current one):")
+        self.assertTrue(lines[1].startswith("  bb22bb22  "), lines[1])
+        self.assertTrue(lines[1].endswith("1 messages  Redstone clock") or lines[1].endswith("2 messages  Redstone clock"), lines[1])
+        self.assertIn("Nether portal", lines[2])
+
+    def test_sessions_json_has_the_fields_and_the_current_mark(self):
+        write_session(self.sessions, "cc33cc33-0000", ["q"], name="Only one")
+        status, out, _err = run_cli(self.env, "sessions", "--json")
+        result = json.loads(out)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["ok"], True)
+        self.assertEqual(len(result["sessions"]), 1)
+        self.assertEqual(set(result["sessions"][0]), {"id", "short", "name", "named", "last", "messages", "path", "current"})
+
+    def test_sessions_with_none_says_so(self):
+        self.assertIn("no conversations yet", run_cli(self.env, "sessions")[1])
+
+    def test_resume_prints_the_switch(self):
+        write_session(self.sessions, "dd44dd44-0000", ["nether portal"], name="Nether portal")
+        status, out, err = run_cli(self.env, "resume", "nether")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(out.strip(), 'kde-agent: back in the conversation "Nether portal" (dd44dd44).')
+
+    def test_resume_of_an_ambiguous_name_is_an_error_that_lists_them(self):
+        write_session(self.sessions, "ee55ee55-0000", ["q"], name="Portal plan")
+        write_session(self.sessions, "ff66ff66-0000", ["q"], name="Portal build")
+        status, out, err = run_cli(self.env, "resume", "portal")
+        self.assertEqual(status, 1)
+        self.assertEqual(out, "")
+        self.assertIn("more than one conversation matches", err)
+        self.assertIn("ee55ee55 Portal plan", err)
+        self.assertIn("ff66ff66 Portal build", err)
+
+    def test_terminal_records_the_launch_of_the_terminal_pi(self):
+        write_session(self.sessions, "11aa11aa-0000", ["redstone clock"], name="Redstone clock")
+        status, out, err = run_cli(self.env, "terminal", "redstone")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(out.strip(), 'kde-agent: opening "Redstone clock" in the terminal.')
+        path = os.path.join(self.sessions, "2026-12-13T10-00-00_11aa11aa-0000.jsonl")
+        log = self.env["FAKE_TERMINAL_LOG"]
+        end = time.monotonic() + 5
+        while not os.path.exists(log) and time.monotonic() < end:  # the launcher runs on its own: wait for its record
+            time.sleep(0.05)
+        with open(log, encoding="utf-8") as handle:
+            self.assertEqual(json.loads(handle.readline()), ["--session", path, "--home", self.env["GAME_CONTROL_AGENT_HOME"]])
+
+    def test_terminal_without_a_conversation_is_an_error(self):
+        status, _out, err = run_cli(self.env, "terminal")
+        self.assertEqual(status, 1)
+        self.assertIn("no conversation to continue yet", err)
+
+    def test_the_help_lists_the_conversation_commands(self):
+        text = kde_agent.build_parser().format_help()
+        for word in ("sessions", "resume", "terminal", "new"):
+            self.assertIn(word, text)
+        self.assertIn("kde-agent sessions", kde_agent.__doc__)
+        self.assertIn("kde-agent resume", kde_agent.__doc__)
+        self.assertIn("kde-agent terminal", kde_agent.__doc__)
+
 
 
 if __name__ == "__main__":

@@ -986,8 +986,9 @@ What a press does:
 `kde-agent toggle` still shows or hides the ask field for scripts. No shortcut needs it.
 
 `talk`, `toggle`, `ask` and `start` start the daemon (`agentd.py`) when it is not running. The other
-commands only talk to a running daemon. The Pi process starts with the first question. The conversation
-lasts until `kde-agent new`.
+commands only talk to a running daemon. The Pi process starts with the first question. A conversation
+lasts until `kde-agent new`, a question that starts with "new conversation", or a pause of 10 minutes
+(see "Conversations").
 
 ### Commands
 
@@ -1001,12 +1002,47 @@ lasts until `kde-agent new`.
     kde-agent remember "fact" | forget KEY | memory
     kde-agent stop                stop the answer that runs (the pill's Stop does the same)
     kde-agent new                 start a new conversation
+    kde-agent sessions [--json]   the recent conversations, newest first (at most 15); * is the current one
+    kde-agent resume ID|WORDS     go back to an earlier conversation (after the current answer ends)
+    kde-agent terminal [ID|WORDS] continue a conversation in a Konsole terminal (default: the current one)
     kde-agent status              the daemon's state, as JSON
     kde-agent quit                stop the daemon and its Pi process
     kde-agent print-command       the pi-bolt command line the daemon starts
 
 `ask` prints the names of the tools it used on stderr (for example `tools: bash`). It exits 1
 when the answer did not finish (error, stop).
+
+### Conversations
+
+Every conversation is a Pi session file in `<agent home>/sessions` (`GAME_CONTROL_AGENT_HOME`, default
+`~/.cache/game-control/agent-home`; Pi's `--session-dir`). The session-name extension (`session-name/index.ts` of this repo) gives each one a
+name, from a short model title of its first question; until then the name is the first words of that
+question. Nothing else is changed in the files: Pi writes them as it always does.
+
+- **New conversation.** A question that starts with "new conversation", "new chat", "start over" or
+  "start a new conversation" (any case; filler such as "okay" or "hey" and punctuation before it do not
+  count) starts a new one in the daemon. The rest of the sentence is the first question. Without a rest
+  the daemon only resets: the island shows "New conversation.". No model call is made for the phrase.
+  "What is a new chat?" is a question, not a reset. `kde-agent new` does the reset alone.
+- **Pause.** After 10 minutes without an answer (`GAME_CONTROL_IDLE_NEW_S`, seconds; 0 turns it off),
+  the next question starts a new conversation. The island shows "New conversation after a pause.".
+- **Going back.** `kde-agent sessions` lists the conversations. `kde-agent resume ID` (an id prefix
+  from the list) or `kde-agent resume WORDS` (words of the name) opens one. Two or more matches are an
+  error that lists them, so the model can ask the operator which one. The model runs these during its
+  own answer: the switch waits until that answer has ended, then it happens. The first question after a
+  resume continues that conversation, however late it comes; the pause rule counts from its first answer.
+- **Continue in a terminal.** `kde-agent terminal [ID|WORDS]` opens the conversation in Konsole with the
+  operator's terminal Pi (`pi --session FILE`, through the fish `pi` function and its read-only sandbox,
+  in the agent's folder so the sandbox can write there). Launched through `game-control/bin/host-run`.
+  During an answer it waits until the answer has ended. The daemon never writes a file that another Pi
+  writes: when the handed conversation is the one it has open, the daemon first starts a new conversation
+  of its own.
+- A conversation that another Pi process has open (a terminal Pi was started on it: `--session FILE` in
+  its command line, found in `/proc`) is refused by both `resume` and `terminal`. Two Pi processes never
+  write one file. Close that window first.
+- One change waits at a time: a second resume or terminal during the same answer replaces the first.
+- The island shows a short step for each: "Back in the conversation: NAME", "Opening in the terminal: NAME".
+- The model's own instructions for these are in `agent/SYSTEM.md` ("Conversations").
 
 ### Tools, skill and extensions
 
@@ -1017,7 +1053,8 @@ web search, `ask_user_question`, todo, codemode, subagents, computer-use-linux's
 
 Skill: `web-fetch-fallback` only. Extensions: `builtin:mcp` (bladebro registers its server
 through it), pi-localllm-provider (the strata provider), pi-prefix-cache-compaction, patch-guard,
-game-control (with `GAME_CONTROL_AGENT=1`), and bladebro's extension. No other package loads
+session-name (when the repo has it: it names the conversations), game-control (with
+`GAME_CONTROL_AGENT=1`), and bladebro's extension. No other package loads
 (`--no-extensions`, then each one with `-e`). The full command is in `agent/pi_command.py`.
 
 The prompt is `agent/SYSTEM.md`: who the agent is, the tool order (shell and file tools first,
@@ -1048,6 +1085,10 @@ daemon), `pi.log` (the Pi process's stderr). The overlay's `pill.sock` is the sh
 - `GAME_CONTROL_STATE_DIR`: the takeover flag file (`pause`). The pill's Pause writes it.
 - `GAME_CONTROL_MEMORY`: the memory file (default `~/.pi/agent/game-control/memory.json`). See "Guide helper".
 - `GAME_CONTROL_PIP_CORNER`: the picture-in-picture corner when a command does not name one (default `br`).
+- `GAME_CONTROL_IDLE_NEW_S`: seconds without an answer before the next question starts a new conversation
+  (default 600; 0 turns it off).
+- `GAME_CONTROL_TERMINAL_CMD`: the command `kde-agent terminal` runs instead of Konsole (words; `{session}`
+  and `{home}` are replaced). Tests use it to record the launch; the default is host-run + Konsole.
 - `GAME_CONTROL_DRY_RUN=1`: a test run. The picture-in-picture is recorded but never sent to the overlay.
 - `talk.log` (in the pill directory): the voice input engine's stderr.
 
@@ -1075,14 +1116,21 @@ Answers from the live run: "What is 2+2? Answer in one word." gave `Four` with n
   input. A new run is not refused; it waits at its first input.
 - The screenshot recipe of the prompt is tested with a fake desktop only (no live run yet).
 - A question while another runs is refused (one conversation at a time, one local model).
+- A Pi process that stops or is restarted (abort did not settle) starts a new conversation. The old one
+  is still in `sessions`: `kde-agent resume` brings it back.
+- The terminal hand-over is tested with a recorder (no window). Konsole with host-run is checked live only.
+- The session names come from a model call (glm53 on the other server). Without it, the first words of the
+  question are the name.
 
 ### Tests
 
 `agent/`: `test_mapping.py` (events to pill messages, and the label tables), `test_pi_command.py` (the command line, the
-override), `test_agentd.py` (the daemon with `fake_pi.py` and real sockets), `test_cli.py` (the
-CLI starts a real daemon process). `overlay/test_ask.py` and `test_ask_qt.py` (the panel, offscreen
-Qt). `test/agent-mode.test.mjs` (no bridge in agent mode). None of them reaches the desktop or the
-model.
+override, the session folder), `test_conversations.py` (the new-conversation phrase, the session files,
+the name match, the terminal command), `test_agentd.py` (the daemon with `fake_pi.py` and real sockets:
+sessions, resume, terminal, the phrase, the pause), `test_cli.py` (the CLI starts a real daemon process).
+`overlay/test_ask.py` and `test_ask_qt.py` (the panel, offscreen Qt). `test/agent-mode.test.mjs` (no
+bridge in agent mode). `test/session-name.test.mjs` (the naming over RPC). None of them reaches the desktop,
+the model or a terminal window.
 
 ## Guide helper: voice in, cards, picture-in-picture, memory (WP3b)
 
