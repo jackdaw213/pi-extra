@@ -1,0 +1,9 @@
+<!doctype html><html><head><meta charset="utf-8"><title>CUL Test Form</title></head>
+<body><h1>CUL Test Form</h1>
+<form id="f" onsubmit="event.preventDefault();document.getElementById('out').textContent='SUBMITTED name='+name.value+' email='+email.value+' color='+color.value+' agree='+agree.checked;document.title='CUL Test Form - submitted';">
+<p><label for="name">Name</label> <input id="name" name="name"></p>
+<p><label for="email">Email</label> <input id="email" name="email" type="email"></p>
+<p><label for="color">Favorite color</label> <select id="color"><option>red</option><option>green</option><option>blue</option></select></p>
+<p><input id="agree" type="checkbox"><label for="agree">I agree</label></p>
+<p><button type="submit">Send</button></p></form>
+<p id="out"></p></body></html>
