@@ -8,9 +8,12 @@
  *
  * - One REPL process per pi session, started on the first call.
  * - Calls are serialized: desktop input is stateful.
- * - A prelude runs before every script: check(), waitUntil() and a terminal
- *   guard. The guard refuses terminal windows (Konsole, kitty, ...), where pi
- *   itself may run. GAME_CONTROL_ALLOW_TERMINAL=1 turns the guard off.
+ * - A prelude runs before every script: check(), waitUntil(), a window
+ *   allow-list and a terminal guard. Every input needs its window on the
+ *   script's `windows` list (the titles or app ids the task names). Reads are
+ *   not limited. The terminal guard refuses terminal windows (Konsole, kitty,
+ *   ...), where pi itself may run. GAME_CONTROL_ALLOW_TERMINAL=1 turns that
+ *   guard off; the allow-list still applies.
  * - A process that exits or stops answering is replaced on the next call.
  */
 
@@ -41,20 +44,25 @@ const PROTOCOL_VERSION = "2025-06-18";
 const TIMEOUT_RE = /REPL execution timed out after \d+ ?ms/;
 
 export const DESCRIPTION = [
-	"Run ONE JavaScript plan on the real KDE desktop: write the whole task as one script (one call, many steps).",
+	"Run ONE JavaScript plan on the KDE desktop: the whole task, one call.",
 	"",
 	"Rules:",
-	"- After each step, check the expected state: await win.waitFor({role:'button', name:'Save'}) or await desktop.focused().",
-	"- check(cond, msg) throws msg when cond is false. Use it to fail fast.",
-	"- End with return {...}: a short summary object.",
-	"- On failure the error comes back. Fix the script and call again.",
-	"- Prefer element matchers over coordinates. Screenshot (win.screenshot({format:'jpeg'})) only if the tree is not enough.",
+	"- windows: only the windows the task names. Other windows refuse input. Reads are free.",
+	"- await every desktop call (else: \"is not a function\").",
+	"- win.title is a property, not a method.",
+	"- Matchers {role, name, text, state}: case-insensitive substrings. exactName, exactRole: exact. No wildcards: '*' matches nothing.",
+	"- check(cond, msg) throws msg when cond is false. End with return {...}.",
 	"",
-	"API: desktop.windows(), desktop.focused(); const win = await desktop.window('title or app'); win.focus(); win.find(m) (null if none), win.findAll(m), win.waitFor(m, {timeoutMs}) (throws on timeout); el.click(), el.setValue(v), el.type(t), el.press(k); win.type(t); win.hotkey(['Ctrl','L']); sleep(ms) (max 30000).",
-	"Matcher: {role, name, text, state} (substring, case-insensitive) or a function node => boolean.",
-	"Helpers: check(cond, msg); waitUntil(fn, {timeout: 10000, interval: 250}) (fn returns a truthy value to stop).",
-	"Terminal windows are off limits: touching one throws.",
-	"One run stops after 120 s.",
+	"API: desktop.windows|window(q)|focused(); win.focus|find|findAll|waitFor(m, {timeoutMs}); el.click|setValue(v)|type(t)|press(k); win.type|hotkey(keys). Helpers: check, waitUntil(fn), sleep(ms). More: return desktop.help().",
+	"Terminal windows are off limits. Runs stop at 120 s.",
+	"",
+	"Example (windows: [\"KCalc\"]):",
+	"// bash first: host-run kcalc",
+	"const win = await waitUntil(async () => (await desktop.windows()).find((w) => /KCalc/.test(w.title)));",
+	"for (const n of ['Two', 'Multiply', 'Three', 'Equals']) await (await win.waitFor({ role: 'push button', exactName: n })).click();",
+	"const shown = await win.waitFor({ role: 'label', exactName: '6' }, { interactive_only: false });",
+	"check(shown, 'no 6 on display');",
+	"return { result: shown.name };",
 ].join("\n");
 
 // ---------------------------------------------------------------------------
@@ -69,14 +77,27 @@ const PRELUDE_CORE = [
 	"g.waitUntil = async (fn, opts) => { const o = opts || {}; const timeout = o.timeout === undefined ? 10000 : o.timeout; const interval = o.interval === undefined ? 250 : o.interval; const end = Date.now() + timeout; for (;;) { const value = await fn(); if (value) return value; if (Date.now() >= end) throw new Error('waitUntil timed out after ' + timeout + ' ms'); await sleep(interval); } };",
 ];
 
-const PRELUDE_GUARD = [
-	"const d = g.desktop;",
-	"if (!d || typeof d.window !== 'function' || typeof d.windows !== 'function' || typeof d.focused !== 'function') throw new Error('desktop API missing: terminal guard not installed');",
-	"if (d.__gcGuard) return;",
-	"Object.defineProperty(d, '__gcGuard', { value: true });",
-	"const OFF = 'terminal windows are off limits';",
-	"const TERM = /konsole|kitty|alacritty|foot|wezterm|gnome-terminal|xterm/i;",
-	"const isTerm = (w) => !!w && (TERM.test((w.app_id || '') + ' ' + (w.wm_class || '')) || /konsole/i.test(String(w.title || '')));",
+/**
+ * Guard lines, run in the same REPL call as the user's code. Every desktop call
+ * reaches api.call(tool, args): the RPC that window handles, element handles,
+ * the top-level input functions, clickAll, fillForm and desktop.call() all use.
+ * The gate wraps that one function, so no input path skips it. `cua` is the same
+ * object as `desktop`. The wrappers are installed once; the allow-list is set on
+ * every call. Written as one line with no comments (see buildPrelude).
+ */
+const GATE_LINES = [
+	"const lc = (s) => String(s === undefined || s === null ? '' : s).toLowerCase();",
+	"const INPUT = new Set(['click', 'type_text', 'press_key', 'perform_action', 'set_value', 'scroll', 'drag', 'activate_window', 'move_window', 'resize_window']);",
+	"const READ = new Set(['list_windows', 'focused_window', 'list_apps', 'doctor', 'get_app_state', 'get_tree_page', 'screenshot', 'setup_accessibility', 'setup_window_targeting']);",
+	"const TARGET = ['element_index', 'element_identifier', 'name', 'role', 'states', 'title', 'app_id', 'wm_class', 'pid', 'window_title', 'app_name_or_bundle_identifier', 'tty', 'terminal_pid', 'terminal_command', 'terminal_cwd', 'browser_tab', 'snapshot_id'];",
+	"const notListed = (what) => new Error('window not in allow-list: ' + what + ' (allowed: ' + (st.allow || []).join(', ') + ')');",
+	"const judge = (w) => { if (GUARD_TERM && isTerm(w)) throw new Error(OFF + ' (' + (w.app_id || w.wm_class || 'unknown app') + ')'); if (!st.allow.some((p) => lc(w.title).includes(lc(p)) || lc(w.app_id).includes(lc(p)))) throw notListed(String(w.title || w.app_id || 'unknown window')); };",
+	"const gate = async (tool, args) => { if (READ.has(tool)) return; if (!INPUT.has(tool)) throw new Error('tool not allowed in desktop_script: ' + String(tool)); const a = args && typeof args === 'object' ? args : {}; if (!Array.isArray(st.allow) || st.allow.length === 0) throw notListed(String(tool)); if (a.window_id !== undefined && a.window_id !== null) { const res = await st.origCall('list_windows', {}); const w = ((res && res.windows) || []).find((x) => x.window_id === a.window_id); if (!w) throw notListed('window ' + a.window_id + ' is not on the desktop'); return judge(w); } if (TARGET.some((k) => a[k] !== undefined && a[k] !== null)) throw notListed(String(tool) + ' needs a window_id'); const res = await st.origCall('focused_window', {}); const w = res && res.focused_window; if (!w) throw notListed('no window has focus'); return judge(w); };",
+	"d.call = async (tool, args, options) => { await gate(tool, args); return st.origCall(tool, args, options); };",
+];
+
+/** Terminal guard (GAME_CONTROL_ALLOW_TERMINAL unset): refuses terminal windows on every path. */
+const TERMINAL_LINES = [
 	"const refuse = (w) => { if (isTerm(w)) throw new Error(OFF + ' (' + (w.app_id || w.wm_class || 'unknown app') + ')'); return w; };",
 	"const shield = (w) => !isTerm(w) ? w : new Proxy(w, { get: (t, p) => (typeof t[p] === 'function' && p !== 'toJSON') ? () => { throw new Error(OFF); } : t[p] });",
 	"const origWindow = d.window.bind(d), origWindows = d.windows.bind(d), origFocused = d.focused.bind(d);",
@@ -88,10 +109,34 @@ const PRELUDE_GUARD = [
 	"for (const k of ['click', 'doubleClick', 'rightClick', 'drag', 'hotkey']) { const orig = d[k]; if (typeof orig !== 'function') continue; d[k] = async (...args) => { refuse(await origFocused()); return orig.apply(d, args); }; }",
 ];
 
-/** The prelude as one line of JavaScript, ready to put in front of a script. */
-export function buildPrelude(guardTerminals: boolean): string {
-	const lines = guardTerminals ? [...PRELUDE_CORE, ...PRELUDE_GUARD] : PRELUDE_CORE;
-	return ";" + lines.join(" ") + " })();";
+function guardLines(guardTerminals: boolean, windows: string[]): string[] {
+	return [
+		"const d = g.desktop;",
+		"if (!d || typeof d.window !== 'function' || typeof d.windows !== 'function' || typeof d.focused !== 'function' || typeof d.call !== 'function') throw new Error('desktop API missing: guard not installed');",
+		"if (!d.__gcState) Object.defineProperty(d, '__gcState', { value: { allow: null, origCall: d.call.bind(d) } });",
+		"const st = d.__gcState;",
+		`st.allow = ${JSON.stringify(windows)};`,
+		`const GUARD_TERM = ${guardTerminals ? "true" : "false"};`,
+		"const OFF = 'terminal windows are off limits';",
+		"const TERM = /konsole|kitty|alacritty|foot|wezterm|gnome-terminal|xterm/i;",
+		"const isTerm = (w) => !!w && (TERM.test((w.app_id || '') + ' ' + (w.wm_class || '')) || /konsole/i.test(String(w.title || '')));",
+		"if (!d.__gcChoke) {",
+		"Object.defineProperty(d, '__gcChoke', { value: true });",
+		...GATE_LINES,
+		"}",
+		"if (GUARD_TERM && !d.__gcGuard) {",
+		"Object.defineProperty(d, '__gcGuard', { value: true });",
+		...TERMINAL_LINES,
+		"}",
+	];
+}
+
+/**
+ * The prelude as one line of JavaScript, ready to put in front of a script.
+ * `windows` is the allow-list for this call: titles or app ids, already validated.
+ */
+export function buildPrelude(guardTerminals: boolean, windows: string[]): string {
+	return ";" + [...PRELUDE_CORE, ...guardLines(guardTerminals, windows)].join(" ") + " })();";
 }
 
 // ---------------------------------------------------------------------------
@@ -406,18 +451,33 @@ export function tidyError(text: string, prelude = ""): string {
 	return clip(lines.join("\n").trim(), ERROR_CHARS);
 }
 
+const AWAIT_HINT = "hint: most likely a missing await (find, findAll, waitFor, window, windows, focused and click return promises), or win.title called as a method (it is a property). Run `return desktop.help()` to see the API.";
+const UNAWAITED_HINT = "hint: a desktop call was not awaited. Await every desktop call. Run `return desktop.help()` to see the API.";
+const TYPE_ERROR_RE = /TypeError|is not a function|is not iterable|Cannot read propert(?:y|ies) of (?:undefined|null)/;
+const UNAWAITED_RE = /ended before pending desktop RPC completed/;
+
+/** One line that names the likely cause of a script error, or undefined. */
+export function hintFor(error: string, logs: string[]): string | undefined {
+	if (TYPE_ERROR_RE.test(error)) return AWAIT_HINT;
+	if (UNAWAITED_RE.test(error) || logs.some((line) => UNAWAITED_RE.test(line))) return UNAWAITED_HINT;
+	return undefined;
+}
+
 /** The text the model reads: the error first, then value, logs and a screenshot count. */
 export function formatOutcome(outcome: ReplOutcome, timeoutS: number, prelude = ""): string {
 	const lines: string[] = [];
+	let error = "";
 	if (outcome.ok) {
 		lines.push(outcome.elapsedMs === undefined ? "ok" : `ok (${outcome.elapsedMs} ms)`);
 		if (outcome.value !== undefined) lines.push(`value: ${clip(JSON.stringify(outcome.value) ?? "null", VALUE_CHARS)}`);
 	} else {
-		const error = tidyError(outcome.error ?? "script failed", prelude);
+		error = tidyError(outcome.error ?? "script failed", prelude);
 		const shown = outcome.timedOut && !error.startsWith("timeout") ? `timeout (${timeoutS} s): ${error}` : error;
 		lines.push(`ERROR: ${shown}`);
 		if (outcome.elapsedMs !== undefined) lines.push(`elapsed: ${outcome.elapsedMs} ms`);
 	}
+	const hint = hintFor(error, outcome.logs);
+	if (hint) lines.push(hint);
 	if (outcome.logs.length > 0) lines.push(`logs:\n${clip(outcome.logs.join("\n"), LOG_CHARS)}`);
 	if (outcome.images.length > 0) lines.push(`${outcome.images.length} screenshot(s) attached`);
 	return lines.join("\n");
@@ -433,6 +493,36 @@ function resolveCommand(): string {
 }
 
 // ---------------------------------------------------------------------------
+// Window allow-list: the `windows` parameter.
+// ---------------------------------------------------------------------------
+
+export const MAX_WINDOWS = 8;
+const WINDOW_MIN_CHARS = 2;
+const WINDOW_MAX_CHARS = 200;
+
+export type WindowsParse = { ok: true; windows: string[] } | { ok: false; error: string };
+
+/** Check the `windows` parameter. Entries are trimmed. Each must name one window. */
+export function parseWindows(value: unknown): WindowsParse {
+	if (value === undefined || value === null) {
+		return { ok: false, error: `windows is required: give the titles or app ids of the windows the task names (1 to ${MAX_WINDOWS}).` };
+	}
+	if (!Array.isArray(value)) return { ok: false, error: `windows must be an array of 1 to ${MAX_WINDOWS} titles or app ids.` };
+	if (value.length < 1 || value.length > MAX_WINDOWS) {
+		return { ok: false, error: `windows needs 1 to ${MAX_WINDOWS} entries, got ${value.length}.` };
+	}
+	const windows: string[] = [];
+	for (const entry of value) {
+		const text = typeof entry === "string" ? entry.trim() : "";
+		if (text.length === 0) return { ok: false, error: "windows: an empty string is refused. Give the title or app id of each window the task names." };
+		if (text.length < WINDOW_MIN_CHARS) return { ok: false, error: `windows: "${text}" is too short to name one window (2+ characters).` };
+		if (text.length > WINDOW_MAX_CHARS) return { ok: false, error: `windows: an entry is longer than ${WINDOW_MAX_CHARS} characters.` };
+		if (!windows.includes(text)) windows.push(text);
+	}
+	return { ok: true, windows };
+}
+
+// ---------------------------------------------------------------------------
 // Tool registration
 // ---------------------------------------------------------------------------
 
@@ -445,7 +535,7 @@ export interface DesktopScriptDetails {
 
 export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox): void {
 	// Read at load time: GAME_CONTROL_ALLOW_TERMINAL=1 turns the terminal guard off.
-	const prelude = buildPrelude(process.env.GAME_CONTROL_ALLOW_TERMINAL !== "1");
+	const guardTerminals = process.env.GAME_CONTROL_ALLOW_TERMINAL !== "1";
 	let repl: DesktopRepl | null = null;
 
 	pi.on("session_shutdown", async () => {
@@ -458,9 +548,17 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox): void {
 		name: "desktop_script",
 		label: "Desktop script",
 		description: DESCRIPTION,
-		promptSnippet: "desktop_script: run one JavaScript plan on the desktop (waitFor, check, return a summary)",
+		promptSnippet: "desktop_script: one JavaScript plan for the desktop; windows lists the windows it may touch",
 		parameters: Type.Object({
 			code: Type.String({ description: "One JavaScript script. Top-level await and return work." }),
+			windows: Type.Array(
+				Type.String({ minLength: 1, maxLength: WINDOW_MAX_CHARS, description: "Part of a window title or an app id" }),
+				{
+					minItems: 1,
+					maxItems: MAX_WINDOWS,
+					description: "Windows this script may send input to: only the ones the task names. Each entry is a case-insensitive substring of a title or app id. Reading is not limited.",
+				},
+			),
 			timeout_s: Type.Optional(
 				Type.Number({
 					minimum: 1,
@@ -478,7 +576,16 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox): void {
 					isError: true,
 				};
 			}
+			const allowed = parseWindows(params.windows);
+			if (!allowed.ok) {
+				return {
+					content: [{ type: "text" as const, text: `ERROR: ${allowed.error}` }],
+					details: { ok: false, timedOut: false },
+					isError: true,
+				};
+			}
 			const timeoutS = clampTimeoutS(params.timeout_s);
+			const prelude = buildPrelude(guardTerminals, allowed.windows);
 			const client = repl ?? (repl = new DesktopRepl({ command: resolveCommand }));
 			const outcome = await client.run(prelude + code, timeoutS * 1000, signal);
 			// The REPL stops every run at 120 s, so that is the limit the model must hear about.

@@ -1,14 +1,15 @@
 // desktop_script tests (node:test). Run from the game-control folder: npm test
 // (or node --test test/desktop-script.test.mjs; Node 22 does not take a folder).
 // Layers:
-//   1. Extension: index.ts loads with a fake pi API and registers the tool.
+//   1. Extension: index.ts loads with a fake pi API; the schema and description.
 //   2. Real REPL: read-only scripts through the computer-use-linux binary
-//      (skipped when the binary is not installed).
-//   3. Prelude: check, waitUntil and the terminal guard, run in a vm context
-//      with a fake desktop (no desktop needed).
+//      (skipped when the binary is not installed). No input is sent.
+//   3. Prelude in a vm context with a fake desktop (test/fake-desktop.mjs):
+//      the window allow-list on every input path, the terminal guard, check and
+//      waitUntil. No input reaches a real desktop.
 //   4. Client: serialization, restart, host backstop, abort, spawn failure,
 //      against test/fake-mcp.mjs.
-//   5. Formatting and reply parsing.
+//   5. Reply parsing, formatting and the error hints.
 import { test, describe, after } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -16,11 +17,12 @@ import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
+import { KCALC, ZEN, KONSOLE, fakeDesktop, inputsSince } from "./fake-desktop.mjs";
 
 // index.ts imports "typebox", which pi provides at runtime. Map it to a stub here.
 register("./hooks.mjs", import.meta.url);
 const { default: extension } = await import("../index.ts");
-const { DesktopRepl, buildPrelude, clampTimeoutS, formatOutcome, parseReply, tidyError, DESCRIPTION } = await import("../desktop-script.ts");
+const { DesktopRepl, DESCRIPTION, MAX_WINDOWS, buildPrelude, clampTimeoutS, formatOutcome, hintFor, parseReply, parseWindows, tidyError } = await import("../desktop-script.ts");
 
 const FAKE_SERVER = fileURLToPath(new URL("./fake-mcp.mjs", import.meta.url));
 
@@ -49,6 +51,23 @@ function textOf(result) {
 		.join("\n");
 }
 
+/** The subset of JSON Schema that the windows parameter uses (typebox writes it). */
+function schemaAccepts(schema, value) {
+	if (schema.type === "array") {
+		if (!Array.isArray(value)) return false;
+		if (schema.minItems !== undefined && value.length < schema.minItems) return false;
+		if (schema.maxItems !== undefined && value.length > schema.maxItems) return false;
+		return value.every((item) => schemaAccepts(schema.items, item));
+	}
+	if (schema.type === "string") {
+		if (typeof value !== "string") return false;
+		if (schema.minLength !== undefined && value.length < schema.minLength) return false;
+		if (schema.maxLength !== undefined && value.length > schema.maxLength) return false;
+		return true;
+	}
+	return true;
+}
+
 // --- 1. Extension ----------------------------------------------------------
 
 describe("extension wiring", () => {
@@ -56,18 +75,57 @@ describe("extension wiring", () => {
 	extension(pi);
 	const tool = pi.tools.find((t) => t.name === "desktop_script");
 
-	test("registers desktop_script with code and timeout_s parameters", () => {
+	test("registers desktop_script with code, windows and timeout_s parameters", () => {
 		assert.ok(tool, "desktop_script is registered");
-		assert.deepEqual(tool.parameters.required, ["code"]);
+		assert.deepEqual(tool.parameters.required, ["code", "windows"]);
 		assert.equal(tool.parameters.properties.timeout_s.maximum, 600);
 		assert.equal(tool.parameters.properties.timeout_s.minimum, 1);
 	});
 
-	test("description is short and teaches the check and return rules", () => {
+	test("windows is an array of 1 to 8 non-empty strings", () => {
+		const schema = tool.parameters.properties.windows;
+		assert.equal(schema.type, "array");
+		assert.equal(schema.minItems, 1);
+		assert.equal(schema.maxItems, MAX_WINDOWS);
+		assert.equal(MAX_WINDOWS, 8);
+		assert.equal(schema.items.type, "string");
+		assert.equal(schema.items.minLength, 1);
+	});
+
+	test("the schema rejects a missing, empty or blank windows list and bad entries", () => {
+		const schema = tool.parameters.properties.windows;
+		assert.equal(schemaAccepts(schema, ["KCalc"]), true);
+		assert.equal(schemaAccepts(schema, ["KCalc", "Dolphin", "Kate", "Spotify", "Zen", "VS Code", "Notes", "Calendar"]), true);
+		assert.equal(schemaAccepts(schema, undefined), false, "missing");
+		assert.equal(schemaAccepts(schema, []), false, "empty list");
+		assert.equal(schemaAccepts(schema, [""]), false, "empty string");
+		assert.equal(schemaAccepts(schema, ["KCalc", ""]), false, "one empty string");
+		assert.equal(schemaAccepts(schema, Array(9).fill("KCalc")), false, "nine entries");
+		assert.equal(schemaAccepts(schema, "KCalc"), false, "a bare string");
+	});
+
+	test("description is short and teaches the one-plan, await, title and matcher rules", () => {
 		assert.ok(DESCRIPTION.length < 1200, `description is ${DESCRIPTION.length} chars`);
 		assert.match(DESCRIPTION, /check\(cond, msg\)/);
 		assert.match(DESCRIPTION, /return \{/);
 		assert.match(DESCRIPTION, /off limits/);
+		assert.match(DESCRIPTION, /await every desktop call/);
+		assert.match(DESCRIPTION, /win\.title is a property/);
+		assert.match(DESCRIPTION, /No wildcards/);
+		assert.match(DESCRIPTION, /exactName/);
+		assert.match(DESCRIPTION, /only the windows the task names/);
+		assert.match(DESCRIPTION, /one call/);
+	});
+
+	test("the description ends with an example of 10 lines or fewer", () => {
+		const lines = DESCRIPTION.split("\n");
+		const start = lines.findIndex((line) => line.startsWith("Example"));
+		assert.ok(start >= 0, "has an Example");
+		const example = lines.slice(start + 1).filter((line) => line.trim() !== "");
+		assert.ok(example.length >= 4 && example.length <= 10, `example is ${example.length} lines`);
+		assert.match(example.join("\n"), /waitUntil\(/);
+		assert.match(example.join("\n"), /waitFor\(/);
+		assert.match(example.join("\n"), /return \{/);
 	});
 
 	test("session_shutdown handler is registered", () => {
@@ -80,16 +138,62 @@ describe("extension wiring", () => {
 	});
 });
 
-// --- 2. Real REPL ----------------------------------------------------------
+describe("windows parameter (parseWindows)", () => {
+	test("keeps trimmed entries and drops repeats", () => {
+		assert.deepEqual(parseWindows(["KCalc", " Dolphin ", "KCalc"]), { ok: true, windows: ["KCalc", "Dolphin"] });
+	});
+
+	test("refuses a missing or non-array value", () => {
+		assert.match(parseWindows(undefined).error, /windows is required/);
+		assert.match(parseWindows("KCalc").error, /must be an array/);
+	});
+
+	test("refuses zero or more than eight entries", () => {
+		assert.match(parseWindows([]).error, /needs 1 to 8 entries, got 0/);
+		assert.match(parseWindows(Array(9).fill("KCalc")).error, /got 9/);
+	});
+
+	test("refuses an empty or blank string, and a string too short to name one window", () => {
+		assert.match(parseWindows([""]).error, /empty string is refused/);
+		assert.match(parseWindows(["   "]).error, /empty string is refused/);
+		assert.match(parseWindows(["K"]).error, /too short/);
+		assert.match(parseWindows(["KCalc", 5]).error, /empty string is refused/);
+	});
+
+	test("refuses an entry over 200 characters", () => {
+		assert.match(parseWindows(["x".repeat(201)]).error, /longer than 200/);
+	});
+});
+
+describe("execute() refuses a bad windows list before any REPL call", () => {
+	const pi = fakePi();
+	extension(pi);
+	const tool = pi.tools.find((t) => t.name === "desktop_script");
+	const run = (params) => tool.execute("bad-windows", { code: "return 1", ...params }, undefined, undefined, {});
+
+	test("a missing windows list is an error", async () => {
+		const result = await run({});
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /^ERROR: windows is required/);
+	});
+
+	test("an empty list and an empty string are errors", async () => {
+		assert.match(textOf(await run({ windows: [] })), /needs 1 to 8 entries/);
+		assert.match(textOf(await run({ windows: [""] })), /empty string is refused/);
+	});
+});
+
+// --- 2. Real REPL (read-only) ----------------------------------------------
 
 const realBin = process.env.COMPUTER_USE_LINUX_BIN ?? "";
 const realReady = realBin !== "" && existsSync(realBin);
+const NO_MATCH = ["zzz-no-such-window"];
 
 describe("desktop_script on the real REPL", { skip: realReady ? false : "computer-use-linux launcher not installed" }, () => {
 	const pi = fakePi();
 	extension(pi);
 	const tool = pi.tools.find((t) => t.name === "desktop_script");
-	const run = (params) => tool.execute("test-call", params, undefined, undefined, {});
+	const run = (params) => tool.execute("test-call", { windows: NO_MATCH, ...params }, undefined, undefined, {});
 	after(async () => {
 		await pi.shutdown();
 	});
@@ -109,13 +213,13 @@ describe("desktop_script on the real REPL", { skip: realReady ? false : "compute
 		assert.match(textOf(result), /^ERROR: .*boom/m);
 	});
 
-	test("(c) the terminal guard refuses desktop.window('Konsole')", async (t) => {
+	test("(c) the terminal guard refuses desktop.window('Konsole') even when Konsole is listed", async (t) => {
 		const probe = await run({ code: 'return (await desktop.windows()).some((w) => /konsole/i.test(w.app_id || ""))' });
 		if (!/value: true/.test(textOf(probe))) {
-			t.skip("no Konsole window is open; the guard is covered by the prelude tests");
+			t.skip("no Konsole window is open; the guard is covered by the fake-desktop tests");
 			return;
 		}
-		const result = await run({ code: "await desktop.window('Konsole')" });
+		const result = await run({ windows: ["Konsole"], code: "await desktop.window('Konsole')" });
 		assert.equal(result.isError, true);
 		assert.match(textOf(result), /off limits/);
 	});
@@ -130,12 +234,42 @@ describe("desktop_script on the real REPL", { skip: realReady ? false : "compute
 		assert.match(textOf(next), /value: "still works"/);
 	});
 
-	test("the prelude helpers exist in the REPL", async () => {
-		const result = await run({ code: "return [typeof check, typeof waitUntil, typeof desktop.__gcGuard]" });
-		assert.match(textOf(result), /"function","function","boolean"/);
+	test("the prelude helpers and the guard exist in the REPL, and cua is desktop", async () => {
+		const result = await run({ code: "return [typeof check, typeof waitUntil, typeof desktop.__gcGuard, desktop.__gcChoke === true, cua === desktop, typeof desktop.call]" });
+		assert.match(textOf(result), /"function","function","boolean",true,true,"function"/);
 	});
 
-	test("GAME_CONTROL_ALLOW_TERMINAL=1 at load turns the guard off", async () => {
+	test("a call to a window outside the list is refused before anything is sent", async () => {
+		// Window id 1 is not on the desktop, so even a wrong guard could send nothing.
+		const result = await run({ code: "return await desktop.call('activate_window', { window_id: 1 })" });
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /window not in allow-list: window 1 is not on the desktop \(allowed: zzz-no-such-window\)/);
+	});
+
+	test("a tool that is not on the read or input lists is refused", async () => {
+		const result = await run({ code: "return await desktop.call('run_shell', { command: 'true' })" });
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /tool not allowed in desktop_script: run_shell/);
+	});
+
+	test("reads still work for a window outside the list, and for a listed window", async () => {
+		const titles = await run({ code: "return (await desktop.windows()).map((w) => ({ t: w.title, a: w.app_id }))" });
+		assert.equal(titles.isError, false, textOf(titles));
+		const found = JSON.parse(textOf(titles).match(/^value: (.*)$/m)[1]);
+		const pick = found.find((w) => w.t && w.t.length >= 2 && w.t.length <= 200 && !/konsole|kitty|alacritty|foot|wezterm|gnome-terminal|xterm/i.test(`${w.a} ${w.t}`));
+		if (!pick) return; // only terminals are open; the fake-desktop tests cover reads
+		const listed = pick.t;
+		const read = await run({
+			windows: [listed],
+			code: `const w = await desktop.window(${JSON.stringify(listed)}); const st = await w.state(); return { id: w.window_id, hasState: typeof st.snapshot_id !== "undefined" }`,
+		});
+		assert.equal(read.isError, false, textOf(read));
+		assert.match(textOf(read), /hasState/);
+		const other = await run({ code: "return (await desktop.focused()) !== undefined" });
+		assert.equal(other.isError, false, textOf(other));
+	});
+
+	test("GAME_CONTROL_ALLOW_TERMINAL=1 at load turns the terminal guard off", async () => {
 		const before = process.env.GAME_CONTROL_ALLOW_TERMINAL;
 		process.env.GAME_CONTROL_ALLOW_TERMINAL = "1";
 		const open = fakePi();
@@ -146,110 +280,330 @@ describe("desktop_script on the real REPL", { skip: realReady ? false : "compute
 			else process.env.GAME_CONTROL_ALLOW_TERMINAL = before;
 		}
 		const openTool = open.tools.find((t) => t.name === "desktop_script");
-		const result = await openTool.execute("open-call", { code: "return desktop.__gcGuard === true" }, undefined, undefined, {});
+		const result = await openTool.execute("open-call", { windows: NO_MATCH, code: "return desktop.__gcGuard === true" }, undefined, undefined, {});
 		await open.shutdown();
 		assert.match(textOf(result), /value: false/);
+	});
+
+	test("the example's lookup and waitFor lines run on the real REPL, with no click", async (t) => {
+		const probe = await run({ code: "return (await desktop.windows()).some((w) => /KCalc/.test(w.title))" });
+		if (!/value: true/.test(textOf(probe))) {
+			t.skip("KCalc is not open; the example needs host-run kcalc first");
+			return;
+		}
+		const result = await run({
+			windows: ["KCalc"],
+			code: `const win = await waitUntil(async () => (await desktop.windows()).find((w) => /KCalc/.test(w.title)));
+				const two = await win.waitFor({ role: 'push button', exactName: 'Two' });
+				const zero = await win.waitFor({ role: 'label', exactName: '0' }, { interactive_only: false });
+				return { button: typeof two.click, label: zero.name };`,
+		});
+		assert.equal(result.isError, false, textOf(result));
+		assert.match(textOf(result), /value: \{"button":"function","label":"0"\}/);
+	});
+
+	test("a TypeError from the REPL gets the hint line", async () => {
+		const result = await run({ code: "return (await desktop.windows())[0].title()" });
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /^hint: most likely a missing await/m);
+		assert.match(textOf(result), /return desktop\.help\(\)/);
 	});
 });
 
 // --- 3. Prelude (vm, fake desktop) ----------------------------------------
 
-function fakeWindow(title, appId, wmClass = appId) {
-	return {
-		title,
-		app_id: appId,
-		wm_class: wmClass,
-		window_id: title.length,
-		focus: async () => `focused ${title}`,
-		toJSON: () => ({ title, app_id: appId, wm_class: wmClass, window_id: title.length }),
-	};
-}
-
-/** A stand-in for the REPL's `desktop` object: the methods the prelude wraps. */
-function fakeDesktop(windows, state = { focusedIndex: 0 }) {
-	const calls = { window: 0, app: 0, click: 0 };
-	const find = (q) => windows.find((w) => w.title.toLowerCase().includes(String(q).toLowerCase()));
-	const internalWindow = async (q) => {
-		const w = find(q);
-		if (!w) throw new Error(`No matching window found for ${JSON.stringify(q)}`);
-		return w;
-	};
-	const desktop = {
-		async window(q) {
-			calls.window++;
-			return internalWindow(q);
-		},
-		async app(q) {
-			calls.app++;
-			return internalWindow(q);
-		},
-		async windows() {
-			return windows;
-		},
-		async focused() {
-			return windows[state.focusedIndex] ?? null;
-		},
-		async click() {
-			calls.click++;
-			return "clicked";
-		},
-		async hotkey() {
-			return "hotkey";
-		},
-	};
-	return { desktop, calls, state };
-}
-
-function runtime(desktop, { guard = true, prelude = true } = {}) {
+/**
+ * Run the prelude in a vm context around a fake desktop. `run(code)` runs a
+ * script; `prelude(windows)` runs the prelude again, as a later call does, with
+ * a new allow-list.
+ */
+function runtime(api, { guard = true, windows = ["KCalc"] } = {}) {
 	const sandbox = createContext({
-		desktop,
+		desktop: api,
+		cua: api,
 		sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 		setTimeout,
 	});
-	if (prelude) runInContext(buildPrelude(guard), sandbox);
-	return (code) => runInContext(`(async () => { ${code} })()`, sandbox);
+	runInContext(buildPrelude(guard, windows), sandbox);
+	return {
+		run: (code) => runInContext(`(async () => { ${code} })()`, sandbox),
+		prelude: (next, withGuard = guard) => runInContext(buildPrelude(withGuard, next), sandbox),
+	};
 }
 
-const KONSOLE = fakeWindow("pi : Konsole", "org.kde.konsole");
-const ZEN = fakeWindow("Some article - Zen Browser", "zen");
+const LIST = ["KCalc"];
+const OFF_LIST = /window not in allow-list: Zen Browser \(allowed: KCalc\)/;
 
 describe("prelude: check and waitUntil", () => {
 	test("check passes on true and throws msg on false", async () => {
-		const run = runtime(fakeDesktop([ZEN]).desktop);
+		const run = runtime(fakeDesktop([ZEN]).desktop, { windows: ["Zen"] }).run;
 		assert.equal(await run("return check(true, 'x')"), true);
 		await assert.rejects(run("check(false, 'nope')"), /nope/);
 		await assert.rejects(run("check(0)"), /check failed/);
 	});
 
 	test("waitUntil returns the first truthy value", async () => {
-		const run = runtime(fakeDesktop([ZEN]).desktop);
+		const run = runtime(fakeDesktop([ZEN]).desktop, { windows: ["Zen"] }).run;
 		assert.equal(await run("let n = 0; return waitUntil(async () => (++n >= 3 ? 'done' : false), { interval: 5 })"), "done");
 	});
 
 	test("waitUntil throws on timeout", async () => {
-		const run = runtime(fakeDesktop([ZEN]).desktop);
+		const run = runtime(fakeDesktop([ZEN]).desktop, { windows: ["Zen"] }).run;
 		await assert.rejects(run("return waitUntil(() => false, { timeout: 30, interval: 5 })"), /waitUntil timed out after 30 ms/);
 	});
 
 	test("the prelude is one line, so user line numbers stay right", () => {
-		assert.equal(buildPrelude(true).includes("\n"), false);
-		assert.equal(buildPrelude(false).includes("\n"), false);
+		assert.equal(buildPrelude(true, ["KCalc", "Zen"]).includes("\n"), false);
+		assert.equal(buildPrelude(false, ["KCalc"]).includes("\n"), false);
 	});
 });
 
-describe("prelude: terminal guard", () => {
+describe("prelude: window allow-list on input paths", () => {
+	test("reads work everywhere, listed or not", async () => {
+		const fake = fakeDesktop([KCALC, ZEN]);
+		const run = runtime(fake.desktop, { windows: LIST }).run;
+		const from = fake.rpcs.length;
+		const out = await run(`
+			const ws = await desktop.windows();
+			const z = await desktop.window('Zen');
+			const f = await desktop.focused();
+			const all = await z.findAll(() => true);
+			const one = await z.find({ role: 'push button' });
+			const w = await z.waitFor({ role: 'push button' });
+			const sum = await z.summary();
+			const st = await z.state();
+			const shot = await z.screenshot({ format: 'png' });
+			return { n: ws.length, focused: f.title, all: all.length, one: !!one, w: !!w, sum: sum.length, st: !!st, shot: !!shot };
+		`);
+		assert.equal(out.n, 2);
+		assert.equal(out.focused, KCALC.title);
+		assert.equal(out.all, 2);
+		assert.equal(out.one, true);
+		assert.equal(out.w, true);
+		assert.equal(out.sum, 2);
+		assert.equal(out.st, true);
+		assert.equal(out.shot, true);
+		assert.deepEqual(inputsSince(fake.rpcs, from), [], "no input was sent");
+	});
+
+	const WINDOW_INPUTS = [
+		["focus", "await z.focus()"],
+		["activate", "await z.activate()"],
+		["click", "await z.click(10, 10)"],
+		["click by name", "await z.click('Close tab')"],
+		["doubleClick", "await z.doubleClick(10, 10)"],
+		["rightClick", "await z.rightClick(10, 10)"],
+		["clickAll", "await z.clickAll([{ x: 1, y: 1 }])"],
+		["fillForm", "await z.fillForm([{ name: 'Search', value: 'x' }])"],
+		["type", "await z.type('x')"],
+		["press", "await z.press('Enter')"],
+		["key", "await z.key('Enter')"],
+		["hotkey", "await z.hotkey(['Ctrl', 'Shift', 'N'])"],
+		["scroll", "await z.scroll('down', 1)"],
+		["drag", "await z.drag(1, 1, 2, 2)"],
+		["move", "await z.move(0, 0)"],
+		["resize", "await z.resize(800, 600)"],
+	];
+
+	for (const [name, call] of WINDOW_INPUTS) {
+		test(`window handle ${name} is refused for a window not in the list`, async () => {
+			const fake = fakeDesktop([KCALC, ZEN]);
+			const run = runtime(fake.desktop, { windows: LIST }).run;
+			const from = fake.rpcs.length;
+			await assert.rejects(run(`const z = await desktop.window('Zen'); ${call}`), OFF_LIST);
+			assert.deepEqual(inputsSince(fake.rpcs, from), [], "nothing was sent");
+		});
+	}
+
+	const ELEMENT_INPUTS = [
+		["click", "await e.click()"],
+		["doubleClick", "await e.doubleClick()"],
+		["rightClick", "await e.rightClick()"],
+		["setValue", "await e.setValue('x')"],
+		["type", "await e.type('x')"],
+		["press", "await e.press('Enter')"],
+		["performAction", "await e.performAction('click')"],
+	];
+
+	for (const [name, call] of ELEMENT_INPUTS) {
+		test(`element handle ${name} is refused when the element is in a window not in the list`, async () => {
+			const fake = fakeDesktop([KCALC, ZEN]);
+			const run = runtime(fake.desktop, { windows: LIST }).run;
+			const from = fake.rpcs.length;
+			await assert.rejects(run(`const z = await desktop.window('Zen'); const e = await z.find({ role: 'push button' }); ${call}`), OFF_LIST);
+			assert.deepEqual(inputsSince(fake.rpcs, from), [], "nothing was sent");
+		});
+
+		test(`element from findAll ${name} is refused too`, async () => {
+			const fake = fakeDesktop([KCALC, ZEN]);
+			const run = runtime(fake.desktop, { windows: LIST }).run;
+			await assert.rejects(run(`const z = await desktop.window('Zen'); const [e] = await z.findAll({ role: 'push button' }); ${call}`), OFF_LIST);
+		});
+	}
+
+	const TOP_INPUTS = [
+		"await desktop.click(10, 10)",
+		"await desktop.doubleClick(10, 10)",
+		"await desktop.rightClick(10, 10)",
+		"await desktop.middleClick(10, 10)",
+		"await desktop.drag(1, 1, 2, 2)",
+		"await desktop.hotkey(['Ctrl', 'Shift', 'N'])",
+		"await desktop.type('x')",
+		"await desktop.press('Enter')",
+		"await desktop.key('Enter')",
+		"await desktop.pressKey('Enter')",
+		"await desktop.typeText('x')",
+		"await desktop.scroll({ direction: 'down', pages: 1 })",
+		"await desktop.clickAll([{ x: 1, y: 1 }])",
+		"await desktop.fillForm([{ name: 'Search', value: 'x' }])",
+		"await desktop.performAction({ action: 'click', element_index: 0 })",
+		"await desktop.setValue({ element_index: 0, value: 'x' })",
+	];
+
+	for (const call of TOP_INPUTS) {
+		test(`top-level ${call.slice(6, 40)} is refused, with or without a window outside the list focused`, async () => {
+			const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
+			const run = runtime(fake.desktop, { windows: LIST }).run;
+			const from = fake.rpcs.length;
+			await assert.rejects(run(call), /window not in allow-list: /);
+			assert.deepEqual(inputsSince(fake.rpcs, from), [], "nothing was sent");
+		});
+	}
+
+	test("top-level inputs that name an element or a window by selector need a window handle", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const run = runtime(fake.desktop, { windows: LIST }).run;
+		const from = fake.rpcs.length;
+		await assert.rejects(run("await desktop.performAction({ action: 'click', element_index: 0 })"), /perform_action needs a window_id \(allowed: KCalc\)/);
+		await assert.rejects(run("await desktop.setValue({ element_index: 0, value: 'x' })"), /set_value needs a window_id/);
+		await assert.rejects(run("await desktop.fillForm([{ name: 'Search', value: 'x' }])"), /set_value needs a window_id/);
+		assert.deepEqual(inputsSince(fake.rpcs, from), []);
+	});
+
+	test("the same top-level input goes through when the focused window is listed", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const run = runtime(fake.desktop, { windows: LIST }).run;
+		const from = fake.rpcs.length;
+		await run("await desktop.hotkey(['Shift']); await desktop.click(3, 4);");
+		const sent = inputsSince(fake.rpcs, from).map((r) => r.tool);
+		assert.deepEqual(sent, ["press_key", "click"]);
+	});
+
+	test("cua is the same object as desktop, so cua is guarded too", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
+		const run = runtime(fake.desktop, { windows: LIST }).run;
+		await assert.rejects(run("await cua.hotkey(['Ctrl', 'Shift', 'N'])"), OFF_LIST);
+		assert.equal(await run("return cua === desktop"), true);
+	});
+
+	test("the desktop.call escape hatch is guarded: every input tool, with or without a window", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
+		const run = runtime(fake.desktop, { windows: LIST }).run;
+		const from = fake.rpcs.length;
+		for (const code of [
+			"await desktop.call('click', { window_id: 3518511013205108, x: 1, y: 1 })",
+			"await desktop.call('press_key', { key: 'Enter' })",
+			"await cua.call('activate_window', { window_id: 3518511013205108 })",
+			"await desktop.call('type_text', { text: 'x' })",
+			"await desktop.call('scroll', { direction: 'down', pages: 1 })",
+			"await desktop.call('drag', { start_x: 1, start_y: 1, end_x: 2, end_y: 2 })",
+			"await desktop.call('move_window', { window_id: 3518511013205108, x: 0, y: 0 })",
+			"await desktop.call('resize_window', { window_id: 3518511013205108, width: 9, height: 9 })",
+			"await desktop.call('set_value', { window_id: 3518511013205108, element_index: 0, value: 'x' })",
+			"await desktop.call('perform_action', { window_id: 3518511013205108, element_index: 0 })",
+		]) {
+			await assert.rejects(run(code), OFF_LIST, code);
+		}
+		assert.deepEqual(inputsSince(fake.rpcs, from), [], "no input reached the server");
+	});
+
+	test("a raw call without a window id that names a target is refused, not sent at the focus", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const run = runtime(fake.desktop, { windows: LIST }).run;
+		const from = fake.rpcs.length;
+		await assert.rejects(run("await desktop.call('click', { name: 'Two' })"), /click needs a window_id/);
+		await assert.rejects(run("await desktop.call('click', { element_index: 0 })"), /click needs a window_id/);
+		assert.deepEqual(inputsSince(fake.rpcs, from), []);
+	});
+
+	test("a window id that is not on the desktop is refused", async () => {
+		const fake = fakeDesktop([KCALC, ZEN]);
+		const run = runtime(fake.desktop, { windows: LIST }).run;
+		await assert.rejects(run("await desktop.call('click', { window_id: 999, x: 1, y: 1 })"), /window 999 is not on the desktop/);
+	});
+
+	test("run_batch and run_shell are not on either list, so they are refused", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const run = runtime(fake.desktop, { windows: LIST }).run;
+		await assert.rejects(run("await desktop.call('run_batch', { steps: [] })"), /tool not allowed in desktop_script: run_batch/);
+		await assert.rejects(run("await desktop.call('run_shell', { command: 'true' })"), /tool not allowed in desktop_script: run_shell/);
+	});
+
+	test("a listed window's inputs go through, by title or app id, in any case", async () => {
+		for (const entry of ["KCalc", "kcalc", "org.kde.kcalc"]) {
+			const fake = fakeDesktop([KCALC, ZEN]);
+			const run = runtime(fake.desktop, { windows: [entry] }).run;
+			const from = fake.rpcs.length;
+			await run(`
+				const k = await desktop.window('KCalc');
+				await k.focus();
+				await k.click(5, 5);
+				const two = await k.find({ role: 'push button', exactName: 'Two' });
+				await two.click();
+			`);
+			assert.deepEqual(
+				inputsSince(fake.rpcs, from).map((r) => r.tool),
+				["activate_window", "click", "click"],
+				entry,
+			);
+		}
+	});
+
+	test("the allow-list is set on every call, so a later list replaces the earlier one", async () => {
+		const fake = fakeDesktop([KCALC, ZEN]);
+		const session = runtime(fake.desktop, { windows: ["Zen"] });
+		await session.run("await (await desktop.window('Zen')).focus()");
+		session.prelude(["KCalc"]);
+		await assert.rejects(session.run("await (await desktop.window('Zen')).focus()"), OFF_LIST);
+		await session.run("await (await desktop.window('KCalc')).focus()");
+	});
+
+	test("the gate is installed once: one focus lookup per input, even after many preludes", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const session = runtime(fake.desktop, { windows: LIST, guard: false });
+		session.prelude(LIST);
+		session.prelude(LIST);
+		session.prelude(LIST);
+		const from = fake.rpcs.length;
+		await session.run("await desktop.hotkey(['Shift'])");
+		const tools = fake.rpcs.slice(from).map((r) => r.tool);
+		assert.deepEqual(tools, ["focused_window", "press_key"], "one lookup, one send");
+	});
+
+	test("an input with the focused window missing is refused", async () => {
+		const fake = fakeDesktop([KCALC], { focused: null });
+		const run = runtime(fake.desktop, { windows: LIST }).run;
+		await assert.rejects(run("await desktop.hotkey(['Shift'])"), /no window has focus/);
+	});
+});
+
+describe("prelude: terminal guard (with the allow-list)", () => {
+	const TERM_WINDOW = (title, appId, wmClass = appId, id = title.length) => ({ window_id: id, title, app_id: appId, wm_class: wmClass });
+
 	test("desktop.window refuses a terminal and passes other windows", async () => {
-		const run = runtime(fakeDesktop([ZEN, KONSOLE]).desktop);
+		const fake = fakeDesktop([ZEN, KONSOLE]);
+		const run = runtime(fake.desktop, { windows: ["Zen", "Konsole"] }).run;
 		await assert.rejects(run("return desktop.window('Konsole')"), /terminal windows are off limits/);
 		assert.equal(await run("return (await desktop.window('zen')).title"), ZEN.title);
 	});
 
 	test("desktop.app refuses a terminal too", async () => {
-		const run = runtime(fakeDesktop([KONSOLE]).desktop);
+		const fake = fakeDesktop([KONSOLE]);
+		const run = runtime(fake.desktop, { windows: ["konsole"] }).run;
 		await assert.rejects(run("return desktop.app('konsole')"), /off limits/);
 	});
 
-	test("every common terminal class or app id is refused", async () => {
+	test("every common terminal class or app id is refused, even when listed", async () => {
 		for (const [appId, wmClass] of [
 			["kitty", "kitty"],
 			["Alacritty", "Alacritty"],
@@ -258,47 +612,40 @@ describe("prelude: terminal guard", () => {
 			["gnome-terminal-server", "gnome-terminal-server"],
 			["xterm", "XTerm"],
 		]) {
-			const run = runtime(fakeDesktop([fakeWindow(`term ${appId}`, appId, wmClass)]).desktop);
-			await assert.rejects(run(`return desktop.window('term')`), /off limits/, appId);
+			const fake = fakeDesktop([TERM_WINDOW(`term ${appId}`, appId, wmClass)]);
+			const run = runtime(fake.desktop, { windows: ["term"] }).run;
+			await assert.rejects(run("return desktop.window('term')"), /off limits/, appId);
+			await assert.rejects(run("await (await desktop.window('term')).focus()"), /off limits/, appId);
 		}
 	});
 
 	test("windows() returns terminal handles whose actions throw, but metadata and JSON still work", async () => {
-		const run = runtime(fakeDesktop([ZEN, KONSOLE]).desktop);
+		const fake = fakeDesktop([ZEN, KONSOLE]);
+		const run = runtime(fake.desktop, { windows: ["Zen", "Konsole"] }).run;
 		await assert.rejects(run("const k = (await desktop.windows())[1]; return k.focus()"), /off limits/);
 		assert.equal(await run("return (await desktop.windows())[1].title"), KONSOLE.title);
 		assert.equal(await run("return JSON.parse(JSON.stringify((await desktop.windows())[1])).app_id"), "org.kde.konsole");
-		assert.equal(await run("return (await desktop.windows())[0].focus()"), `focused ${ZEN.title}`);
 	});
 
-	test("top-level input is refused while a terminal has focus, allowed otherwise", async () => {
-		const state = { focusedIndex: 1 };
-		const fake = fakeDesktop([ZEN, KONSOLE], state);
-		const run = runtime(fake.desktop);
-		await assert.rejects(run("return desktop.click(10, 10)"), /off limits/);
-		await assert.rejects(run("return desktop.hotkey(['Ctrl', 'L'])"), /off limits/);
-		assert.equal(fake.calls.click, 0);
-		state.focusedIndex = 0;
-		assert.equal(await run("return desktop.click(10, 10)"), "clicked");
-		assert.equal(fake.calls.click, 1);
+	test("a listed terminal is still refused for input", async () => {
+		const fake = fakeDesktop([KONSOLE], { focused: 0 });
+		const run = runtime(fake.desktop, { windows: ["Konsole"] }).run;
+		const from = fake.rpcs.length;
+		await assert.rejects(run("await desktop.call('press_key', { window_id: 4732136258403296, key: 'Enter' })"), /off limits/);
+		await assert.rejects(run("await desktop.hotkey(['Ctrl', 'L'])"), /off limits/);
+		assert.deepEqual(inputsSince(fake.rpcs, from), []);
 	});
 
-	test("the guard is installed once even when the prelude runs again", async () => {
-		const fake = fakeDesktop([ZEN]);
-		const run = runtime(fake.desktop);
-		runInContext(buildPrelude(true), createContext({ desktop: fake.desktop, sleep: () => Promise.resolve() }));
-		await run("return desktop.window('zen')");
-		assert.equal(fake.calls.window, 1, "one underlying call, so the wrapper did not stack");
-	});
-
-	test("GAME_CONTROL_ALLOW_TERMINAL=1 builds a prelude without the guard", async () => {
-		const run = runtime(fakeDesktop([KONSOLE]).desktop, { guard: false });
+	test("GAME_CONTROL_ALLOW_TERMINAL=1 builds a prelude without the terminal guard, and a listed terminal works", async () => {
+		const fake = fakeDesktop([KONSOLE]);
+		const run = runtime(fake.desktop, { guard: false, windows: ["Konsole"] }).run;
 		assert.equal(await run("return (await desktop.window('Konsole')).title"), KONSOLE.title);
+		assert.equal(await run("return typeof desktop.__gcGuard"), "undefined");
 	});
 
 	test("fails closed when the desktop API is missing", () => {
 		const sandbox = createContext({ desktop: { window() {} } });
-		assert.throws(() => runInContext(buildPrelude(true), sandbox), /terminal guard not installed/);
+		assert.throws(() => runInContext(buildPrelude(true, ["KCalc"]), sandbox), /desktop API missing: guard not installed/);
 	});
 });
 
@@ -425,7 +772,7 @@ describe("client against a fake MCP server", () => {
 	});
 });
 
-// --- 5. Reply parsing and formatting ---------------------------------------
+// --- 5. Reply parsing, formatting and hints --------------------------------
 
 describe("reply parsing", () => {
 	test("keeps at most two image blocks", () => {
@@ -456,7 +803,7 @@ describe("reply parsing", () => {
 	});
 
 	test("tidyError drops stack frames and cuts the prelude out of the source line", () => {
-		const prelude = buildPrelude(true);
+		const prelude = buildPrelude(true, ["KCalc"]);
 		const text = `repl.mjs:2\n${prelude}const q = ;\n    at new Script (node:vm:117:7)\nSyntaxError: Unexpected token ';'`;
 		const tidy = tidyError(text, prelude);
 		assert.equal(tidy.includes("    at "), false);
@@ -505,5 +852,50 @@ describe("formatting for the model", () => {
 		);
 		assert.match(text, /logs:\none\ntwo/);
 		assert.match(text, /1 screenshot\(s\) attached/);
+	});
+});
+
+describe("error hints", () => {
+	test("a TypeError gets the missing-await hint, one line, before the logs", () => {
+		const text = formatOutcome(
+			{ ok: false, error: "TypeError: b.click is not a function\n    at eval (x:1:1)", logs: ["one"], timedOut: false, images: [], elapsedMs: 585 },
+			90,
+		);
+		const lines = text.split("\n");
+		assert.equal(lines[0], "ERROR: TypeError: b.click is not a function");
+		assert.equal(lines[1], "elapsed: 585 ms");
+		assert.match(lines[2], /^hint: most likely a missing await/);
+		assert.match(lines[2], /win\.title called as a method/);
+		assert.match(lines[2], /`return desktop\.help\(\)` to see the API/);
+		assert.ok(text.endsWith("logs:\none"), text);
+	});
+
+	test("'is not iterable' and an unreadable property also get the hint", () => {
+		assert.match(hintFor("TypeError: win.findAll(...).map is not a function", []), /missing await/);
+		assert.match(hintFor("TypeError: x is not iterable", []), /missing await/);
+		assert.match(hintFor("TypeError: Cannot read properties of undefined (reading 'click')", []), /missing await/);
+	});
+
+	test("an error that is not a TypeError gets no hint", () => {
+		assert.equal(hintFor("Error: boom", []), undefined);
+		const text = formatOutcome({ ok: false, error: "Error: no button 7", logs: [], timedOut: false, images: [] }, 90);
+		assert.equal(text.includes("hint:"), false);
+	});
+
+	test("a check() failure gets no hint", () => {
+		const text = formatOutcome({ ok: false, error: "Error: folder4 not in list", logs: [], timedOut: false, images: [] }, 90);
+		assert.equal(text.includes("hint:"), false);
+	});
+
+	test("an un-awaited desktop call in the logs gets the await hint, on ok results too", () => {
+		const logs = ["[unhandledRejection] Error: js evaluation ended before pending desktop RPC completed"];
+		assert.match(hintFor("", logs), /a desktop call was not awaited/);
+		const text = formatOutcome({ ok: true, value: 1, logs, timedOut: false, images: [], elapsedMs: 3 }, 90);
+		assert.match(text, /^hint: a desktop call was not awaited/m);
+	});
+
+	test("a clean ok result gets no hint", () => {
+		const text = formatOutcome({ ok: true, value: 1, logs: [], timedOut: false, images: [], elapsedMs: 3 }, 90);
+		assert.equal(text.includes("hint:"), false);
 	});
 });

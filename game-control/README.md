@@ -38,12 +38,98 @@ Each step runs at native speed. One model turn does many steps.
 
 Parameters:
 
-- `code` (string): the script. Top-level `await` and `return` work.
-- `timeout_s` (number): stops the run after this many seconds. Default 90,
-  maximum 600. The REPL stops every run at 120 s.
+- `code` (string, required): the script. Top-level `await` and `return` work.
+- `windows` (string array, required): the windows the script may send input to.
+  Give 1 to 8 entries. Each entry is a title or an app id. Matching is a
+  case-insensitive substring. An entry must be at least 2 characters. An
+  empty entry is refused. List only the windows the task names.
+- `timeout_s` (number, optional): stops the run after this many seconds.
+  Default 90, maximum 600. The REPL stops every run at 120 s.
 
 The result shows `ok` or `ERROR:` first. Then it shows `value`, `logs` and
 the number of screenshots. Up to two screenshots come back as images.
+
+### Window allow-list
+
+Input is refused unless its window matches `windows`.
+
+- Reading is always allowed: `windows()`, `window()`, `focused()`, `find`,
+  `findAll`, `waitFor`, `state`, `summary`, `screenshot`.
+- Window actions need the window to match: `focus`, `click`, `doubleClick`,
+  `rightClick`, `clickAll`, `fillForm`, `type`, `press`, `hotkey`, `scroll`,
+  `drag`, `move`, `resize`.
+- Element actions need the element's window to match: `click`, `doubleClick`,
+  `rightClick`, `setValue`, `type`, `press`, `performAction`.
+- Top-level input (`desktop.click()`, `desktop.hotkey()` and so on) needs the
+  focused window to match. The check reads the focus again at each call.
+- A match is checked by title or app id at each call. A window that opens
+  during the script is checked when it is used.
+
+A refused call throws before anything is sent:
+
+    ERROR: window not in allow-list: Zen Browser (allowed: KCalc)
+
+Other refusals:
+
+- A top-level input that names a window or an element by selector (for
+  example `name`, `element_index` or `title`) is refused. Use a window handle.
+- A window id that is not on the desktop is refused.
+- A tool that is not a known read or input (for example `run_batch` or
+  `run_shell`) is refused.
+
+Each `desktop_script` call sets its own list. The list does not carry over.
+
+### How the guard is wired
+
+The prelude runs in front of every script. It wraps `desktop.call`, which is
+the one function the REPL uses for every desktop RPC. Window handles, element
+handles, the top-level input functions, `clickAll`, `fillForm` and a direct
+`desktop.call(...)` all pass through it. `cua` is the same object as
+`desktop`, so `cua` is guarded too. The wrap is installed once per REPL
+process. Each call sets the new list. Each input costs one extra
+`list_windows` or `focused_window` read.
+
+### Terminal guard
+
+Terminal windows are off limits. The guard covers Konsole, kitty, alacritty,
+foot, WezTerm, gnome-terminal and xterm. It matches the app id, the window
+class, or a title that contains "Konsole". A terminal stays refused when
+`windows` names it.
+
+- `desktop.window()`, `desktop.app()` and `desktop.getWindow()` throw for a terminal.
+- Handles from `desktop.windows()` and `desktop.focused()` throw on any action
+  for a terminal. Their properties stay readable.
+- Input to a terminal throws, by window id or while a terminal has focus.
+- The guard checks names, not content. A browser tab titled "Konsole" is refused too.
+
+Environment:
+
+- `COMPUTER_USE_LINUX_BIN`: the program run as `<program> mcp`. Default: the launcher above.
+- `GAME_CONTROL_ALLOW_TERMINAL=1` (read at extension load): turns the terminal guard off.
+  The allow-list still applies. A terminal then works only when `windows` names it.
+- The extension sets `COMPUTER_USE_LINUX_REPL_ONLY=1` for the REPL process only.
+
+### Errors and hints
+
+A TypeError gets one hint line. So does an "is not a function" error or an
+"is not iterable" error. The likely causes are a missing `await` and
+`win.title` used as a method. The hint points to `return desktop.help()`. An
+un-awaited desktop call gets its own hint.
+
+### Known gaps
+
+- A top-level coordinate click, drag or scroll uses the focused window. It does
+  not check the window under the pointer. A click can reach another window.
+- The title match can hit a page title. A tab titled "Kate ..." in a browser
+  matches `Kate`. Use distinct names: the app id, or a full window title.
+- The focus check and the send are two steps. Focus can change between them.
+  This applies to top-level input only. Window-targeted input waits for the
+  server to verify focus.
+- The guard runs in the REPL's own JavaScript heap. A script can read or change
+  its state. It stops mistakes. It is not a sandbox. The REPL is not a sandbox
+  either.
+- `screenshot` with a window id raises that window. It is a read, so it is allowed.
+- `setup_accessibility` and `setup_window_targeting` are allowed. They send no input.
 
 How the process works:
 
@@ -58,28 +144,12 @@ Prelude helpers. Each script gets these before its own code:
 - `waitUntil(fn, {timeout = 10000, interval = 250})`: calls `fn` until it
   returns a truthy value. It throws on timeout. An error from `fn` stops the wait.
 
-Terminal guard. Terminal windows are off limits. The guard covers Konsole,
-kitty, alacritty, foot, WezTerm, gnome-terminal and xterm. It matches the app
-id, the window class, or a title that contains "Konsole". The match is case-insensitive.
-
-- `desktop.window()`, `desktop.app()` and `desktop.getWindow()` throw for a terminal window.
-- Handles from `desktop.windows()` and `desktop.focused()` throw on any action
-  for a terminal window. Their properties stay readable.
-- `desktop.click()`, `doubleClick()`, `rightClick()`, `drag()` and `hotkey()`
-  throw while a terminal has focus.
-- The guard checks names, not content. A browser tab titled "Konsole" is refused too.
-- Known gap: `desktop.click(x, y)` checks the focused window only. It does not
-  check the window under the pointer.
-
-Environment:
-
-- `COMPUTER_USE_LINUX_BIN`: the program run as `<program> mcp`. Default: the launcher above.
-- `GAME_CONTROL_ALLOW_TERMINAL=1` (read at extension load): turns the terminal guard off.
-- The extension sets `COMPUTER_USE_LINUX_REPL_ONLY=1` for the REPL process only.
-
 Tests (from this folder): `npm test`. It runs `node --test test/desktop-script.test.mjs`.
 Node 22 does not accept a folder as the `--test` argument. The real-REPL tests
-run only when the launcher exists. The other tests use a fake MCP server.
+run only when the launcher exists and read the desktop only. The example's
+lookup test skips when KCalc is not open. The other tests use a fake MCP
+server and a fake desktop (`test/fake-desktop.mjs`), so no input reaches the
+desktop.
 
 ## host-run: start apps in the normal session
 

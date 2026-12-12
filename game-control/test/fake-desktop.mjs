@@ -1,0 +1,269 @@
+// Fake of the computer-use-linux REPL `desktop` object, for the window
+// allow-list tests (desktop-script.test.mjs, section 3). It follows the real
+// API's shape, read from the REPL source in the computer-use-linux binary:
+//   - window handles, element handles and the top-level input functions all
+//     end in api.call(tool, args), the one RPC function of the REPL;
+//   - `cua` is the same object as `desktop`.
+// The guard wraps api.call. Every call that gets past the guard reaches `server`
+// below, which records it in `rpcs`. Nothing here sends input to a desktop.
+
+export const KCALC = { window_id: 6017230868999237, title: "KCalc", app_id: "org.kde.kcalc", wm_class: "org.kde.kcalc" };
+export const ZEN = { window_id: 3518511013205108, title: "Zen Browser", app_id: "zen", wm_class: "zen" };
+export const KONSOLE = { window_id: 4732136258403296, title: "pi-extra : systemd-run — Konsole", app_id: "org.kde.konsole", wm_class: "org.kde.konsole" };
+
+/** Accessibility nodes per window title, as get_app_state would return them. */
+const NODES = {
+	KCalc: [
+		{ index: 0, role: "push button", name: "Two" },
+		{ index: 1, role: "push button", name: "Equals" },
+		{ index: 2, role: "label", name: "6" },
+	],
+	"Zen Browser": [
+		{ index: 0, role: "push button", name: "Close tab" },
+		{ index: 1, role: "entry", name: "Search" },
+	],
+};
+
+export function normalizeHotkey(keyOrChord) {
+	if (Array.isArray(keyOrChord)) return keyOrChord.map((part) => String(part).trim()).filter(Boolean).join("+");
+	return String(keyOrChord);
+}
+
+function matchesWindow(win, query) {
+	if (typeof query === "number") return win.window_id === query;
+	if (typeof query === "function") return Boolean(query(win));
+	if (typeof query === "string") {
+		const q = query.toLowerCase();
+		return [win.title, win.app_id, win.wm_class].some((v) => String(v || "").toLowerCase().includes(q));
+	}
+	return false;
+}
+
+function matchesNode(node, matcher) {
+	if (typeof matcher === "function") return Boolean(matcher(node));
+	if (!matcher || typeof matcher !== "object") return false;
+	if (matcher.role !== undefined && !String(node.role).toLowerCase().includes(String(matcher.role).toLowerCase())) return false;
+	if (matcher.exactRole !== undefined && node.role !== matcher.exactRole) return false;
+	if (matcher.name !== undefined && !String(node.name || "").toLowerCase().includes(String(matcher.name).toLowerCase())) return false;
+	if (matcher.exactName !== undefined && node.name !== matcher.exactName) return false;
+	return true;
+}
+
+/** The argument shape the REPL's click functions build from (target, y) or (opts). */
+function clickParams(targetOrX = {}, yOrOpts, maybeOpts) {
+	if (typeof targetOrX === "number" && typeof yOrOpts === "number") return { ...(maybeOpts || {}), x: targetOrX, y: yOrOpts };
+	if (typeof targetOrX === "string") return { ...(yOrOpts && typeof yOrOpts === "object" ? yOrOpts : {}), name: targetOrX };
+	if (targetOrX && typeof targetOrX === "object") return { ...targetOrX, ...(yOrOpts && typeof yOrOpts === "object" ? yOrOpts : {}) };
+	return {};
+}
+
+function elementHandle(api, node, windowId, snapshotId) {
+	const wid = windowId ?? null;
+	const el = {
+		...node,
+		_node: node,
+		_windowId: wid,
+		_snapshotId: snapshotId,
+		click: async (opts = {}) => api.click({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index }),
+		doubleClick: async (opts = {}) => api.click({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, click_count: 2 }),
+		rightClick: async (opts = {}) => api.click({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, button: "right" }),
+		performAction: async (action, opts = {}) => api.performAction({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, ...(action ? { action } : {}) }),
+		setValue: async (value, opts = {}) => api.setValue({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, value: String(value) }),
+		type: async (text, opts = {}) => api.typeText({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, text: String(text) }),
+		press: async (key, opts = {}) => api.pressKey({ ...(wid != null ? { window_id: wid } : {}), ...opts, element_index: node.index, key: normalizeHotkey(key) }),
+		toJSON: () => node,
+	};
+	return el;
+}
+
+function windowHandle(api, win) {
+	const wid = win.window_id;
+	const h = {
+		...win,
+		id: wid,
+		window_id: wid,
+		focus: async (opts = {}) => api.call("activate_window", { ...opts, window_id: wid }),
+		activate: async (opts = {}) => h.focus(opts),
+		move: async (x, y, opts = {}) => api.call("move_window", { ...opts, window_id: wid, x, y }),
+		resize: async (width, height, opts = {}) => api.call("resize_window", { ...opts, window_id: wid, width, height }),
+		state: async (opts = {}) => api.getAppState({ ...opts, window_id: wid }),
+		summary: async (opts = {}) => (await h.state(opts)).accessibility_tree.map((n) => `[${n.index}] ${n.role} ${n.name}`),
+		find: async (matcher, opts = {}) => {
+			const st = await h.state(opts);
+			const node = st.accessibility_tree.find((n) => matchesNode(n, matcher));
+			return node ? elementHandle(api, node, wid, st.snapshot_id) : null;
+		},
+		findAll: async (matcher, opts = {}) => {
+			const st = await h.state(opts);
+			return st.accessibility_tree.filter((n) => matchesNode(n, matcher)).map((n) => elementHandle(api, n, wid, st.snapshot_id));
+		},
+		waitFor: async (matcher, opts = {}) => {
+			const st = await h.state({ interactive_only: opts.interactive_only ?? true });
+			const node = st.accessibility_tree.find((n) => matchesNode(n, matcher));
+			if (node) return elementHandle(api, node, wid, st.snapshot_id);
+			throw new Error(`waitFor element timed out after ${opts.timeoutMs ?? 5000}ms`);
+		},
+		click: async (t, y, m) => api.click({ ...clickParams(t, y, m), window_id: wid, ...(typeof t === "number" ? { relative: true } : {}) }),
+		doubleClick: async (t, y, m) => api.click({ ...clickParams(t, y, m), window_id: wid, click_count: 2 }),
+		rightClick: async (t, y, m) => api.click({ ...clickParams(t, y, m), window_id: wid, button: "right" }),
+		clickAll: async (targets, opts = {}) => api.clickAll(targets, { ...opts, window_id: wid }),
+		fillForm: async (fields, opts = {}) => api.fillForm(fields, { ...opts, window_id: wid }),
+		type: async (text, opts = {}) => api.typeText(text, { ...opts, window_id: wid }),
+		key: async (k, opts = {}) => api.pressKey(normalizeHotkey(k), { ...opts, window_id: wid }),
+		press: async (k, opts = {}) => h.key(k, opts),
+		hotkey: async (keys, opts = {}) => h.key(keys, opts),
+		scroll: async (dirOrOpts, pages) => api.call("scroll", typeof dirOrOpts === "string" ? { direction: dirOrOpts, pages, window_id: wid } : { ...dirOrOpts, window_id: wid }),
+		drag: async (x1, y1, x2, y2, opts = {}) => api.call("drag", { ...opts, window_id: wid, start_x: x1, start_y: y1, end_x: x2, end_y: y2 }),
+		screenshot: async (opts = {}) => api.call("screenshot", { format: "jpeg", quality: 75, ...opts, window_id: wid }),
+		toJSON: () => win,
+	};
+	return h;
+}
+
+/**
+ * A fake desktop. `windows` are the open windows; `state.focused` is the index of
+ * the focused one (null for none). `rpcs` lists every call that reached the server.
+ */
+export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
+	const state = { focused: options.focused === undefined ? 0 : options.focused, nodes: options.nodes ?? NODES };
+	const rpcs = [];
+	const listing = (w) => ({
+		window_id: w.window_id,
+		title: w.title,
+		app_id: w.app_id,
+		wm_class: w.wm_class,
+		pid: 4242,
+		focused: false,
+		hidden: false,
+		backend: "kwin",
+		client_type: "wayland",
+	});
+	const server = async (tool, args) => {
+		switch (tool) {
+			case "list_windows":
+				return { windows: windows.map(listing) };
+			case "focused_window": {
+				const w = state.focused === null ? undefined : windows[state.focused];
+				return { focused_window: w ? listing(w) : null };
+			}
+			case "get_app_state": {
+				const w = windows.find((x) => x.window_id === args.window_id);
+				return { snapshot_id: `snap-${w?.window_id ?? "desktop"}`, window_context: { window_id: w?.window_id ?? null }, accessibility_tree: w ? state.nodes[w.title] ?? [] : [] };
+			}
+			default:
+				return { ok: true, tool };
+		}
+	};
+	const api = {
+		async call(tool, args = {}) {
+			rpcs.push({ tool, args });
+			return server(tool, args);
+		},
+		async getAppState(opts = {}) {
+			return api.call("get_app_state", { include_screenshot: false, interactive_only: true, ...opts });
+		},
+		async listWindows() {
+			return api.call("list_windows", {});
+		},
+		async windows() {
+			const res = await api.listWindows();
+			return res.windows.map((w) => windowHandle(api, w));
+		},
+		async focusedWindow() {
+			return api.call("focused_window", {});
+		},
+		async focused() {
+			const res = await api.focusedWindow();
+			return res.focused_window ? windowHandle(api, res.focused_window) : null;
+		},
+		async window(query) {
+			const found = (await api.windows()).find((w) => matchesWindow(w, query));
+			if (!found) throw new Error(`No matching window found for ${JSON.stringify(query)}`);
+			return found;
+		},
+		async app(query) {
+			return api.window(query);
+		},
+		async getWindow(query) {
+			return api.window(query);
+		},
+		async screenshot(opts = {}) {
+			return api.call("screenshot", opts);
+		},
+		find: (st, matcher) => {
+			const node = st.accessibility_tree.find((n) => matchesNode(n, matcher));
+			return node ? elementHandle(api, node, st.window_context?.window_id ?? null, st.snapshot_id) : null;
+		},
+		// Top-level input. Each one ends in api.call, as in the REPL.
+		async click(targetOrX, yOrOpts, maybeOpts) {
+			return api.call("click", clickParams(targetOrX, yOrOpts, maybeOpts));
+		},
+		async doubleClick(targetOrX, yOrOpts, maybeOpts) {
+			return api.call("click", { ...clickParams(targetOrX, yOrOpts, maybeOpts), click_count: 2 });
+		},
+		async rightClick(targetOrX, yOrOpts, maybeOpts) {
+			return api.call("click", { ...clickParams(targetOrX, yOrOpts, maybeOpts), button: "right" });
+		},
+		async middleClick(targetOrX, yOrOpts, maybeOpts) {
+			return api.call("click", { ...clickParams(targetOrX, yOrOpts, maybeOpts), button: "middle" });
+		},
+		async performAction(opts = {}) {
+			return api.call("perform_action", { ...opts });
+		},
+		async setValue(opts = {}) {
+			return api.call("set_value", { ...opts, value: String(opts.value) });
+		},
+		async scroll(opts = {}) {
+			return api.call("scroll", { ...opts });
+		},
+		async drag(opts = {}) {
+			return api.call("drag", { ...opts });
+		},
+		async typeText(textOrOpts, extra = {}) {
+			return api.call("type_text", typeof textOrOpts === "string" ? { ...extra, text: textOrOpts } : { ...textOrOpts });
+		},
+		async type(text, extra) {
+			return api.typeText(text, extra);
+		},
+		async pressKey(keyOrOpts, extra = {}) {
+			return api.call("press_key", typeof keyOrOpts === "string" || Array.isArray(keyOrOpts) ? { ...extra, key: normalizeHotkey(keyOrOpts) } : { ...keyOrOpts });
+		},
+		async key(key, extra) {
+			return api.pressKey(key, extra);
+		},
+		async press(key, extra) {
+			return api.pressKey(key, extra);
+		},
+		async hotkey(keys, extra) {
+			return api.pressKey(normalizeHotkey(keys), extra);
+		},
+		async clickAll(targets, opts = {}) {
+			const results = [];
+			for (const t of targets) results.push(await api.click(typeof t === "number" ? { ...opts, element_index: t } : { ...opts, ...clickParams(t) }));
+			return { ok: true, results };
+		},
+		async fillForm(fields, opts = {}) {
+			const results = [];
+			for (const f of fields) {
+				if (f.mode === "type") {
+					await api.click({ ...opts, ...f });
+					results.push(await api.typeText(f.value, opts.window_id !== undefined ? { window_id: opts.window_id } : {}));
+				} else {
+					results.push(await api.setValue({ ...opts, ...f }));
+				}
+			}
+			return { ok: true, results };
+		},
+		sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+		help: () => "Desktop JS REPL API (`desktop` / alias `cua`, persistent bindings, top-level await, sleep(ms), viewImage(shot)):",
+	};
+	return { desktop: api, rpcs, state, windows };
+}
+
+/** The input tools: the ones the allow-list must stop. */
+export const INPUT_TOOLS = new Set(["click", "type_text", "press_key", "perform_action", "set_value", "scroll", "drag", "activate_window", "move_window", "resize_window"]);
+
+/** Input calls the server received after index `from` of the rpc log. */
+export function inputsSince(rpcs, from = 0) {
+	return rpcs.slice(from).filter((r) => INPUT_TOOLS.has(r.tool));
+}
