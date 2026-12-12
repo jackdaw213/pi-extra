@@ -23,6 +23,11 @@
  *    straight into the temp path. Spectacle gets its own config dir, so a
  *    capture never goes to the user's clipboard.
  *
+ * 3. KDE dialogs. computer-use-linux runs kreadconfig6 (KWin tablet check).
+ *    With a read-only ~/.config that opens a blocking "not writable" dialog.
+ *    The launcher execs the binary through bin/kde-run, so every KDE program
+ *    it starts writes config to /tmp/game-control/kde-xdg instead.
+ *
  * Opt-outs: GAME_CONTROL_LAUNCHER=off (no launcher at all),
  * GAME_CONTROL_SCREENSHOT=portal (keep the portal route). A
  * COMPUTER_USE_LINUX_BIN or COMPUTER_USE_LINUX_SCREENSHOT_BACKEND that is
@@ -32,6 +37,7 @@
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "game-control");
@@ -43,6 +49,16 @@ const SPECTACLE_CONFIG_DIR = join(CACHE_DIR, "spectacle-config");
 const AGENT_DIR = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
 const PACKAGE_BIN_DIR = join(AGENT_DIR, "npm", "node_modules", "@avifen", "computer-use-linux", "npm", "bin");
 const REAL_BINARY = join(PACKAGE_BIN_DIR, `computer-use-linux-${process.platform}-${process.arch}`);
+
+// bin/kde-run from this folder; the agent-dir symlink covers compiled Pi-Bolt,
+// where import.meta.url does not point at the source tree.
+function findKdeRun(): string | null {
+	const candidates: string[] = [join(AGENT_DIR, "extensions", "game-control", "bin", "kde-run")];
+	try {
+		candidates.unshift(fileURLToPath(new URL("./bin/kde-run", import.meta.url)));
+	} catch {}
+	return candidates.find(isExecutableFile) ?? null;
+}
 
 const SPECTACLE_RC = "[General]\nclipboardGroup=PostScreenshotDoNothing\n";
 
@@ -67,7 +83,7 @@ code=$?
 exit 0
 `;
 
-function launcherScript(spectacleShim: boolean): string {
+function launcherScript(spectacleShim: boolean, kdeRun: string | null): string {
 	return `#!/bin/sh
 # game-control: computer-use-linux launcher. Written by
 # pi-extra/game-control/index.ts; edits here are overwritten.
@@ -90,7 +106,7 @@ ${
 fi
 `
 		: ""
-}exec "${REAL_BINARY}" "$@"
+}exec ${kdeRun ? `"${kdeRun}" ` : ""}"${REAL_BINARY}" "$@"
 `;
 }
 
@@ -128,7 +144,7 @@ function setupLauncher(): void {
 			writeIfChanged(join(SPECTACLE_CONFIG_DIR, "spectaclerc"), SPECTACLE_RC);
 			writeIfChanged(join(SHIM_DIR, "gnome-screenshot"), SCREENSHOT_SHIM, 0o755);
 		}
-		writeIfChanged(launcher, launcherScript(spectacleShim), 0o755);
+		writeIfChanged(launcher, launcherScript(spectacleShim, findKdeRun()), 0o755);
 	} catch {
 		return; // leave the package defaults in place
 	}
