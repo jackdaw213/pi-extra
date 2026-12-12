@@ -914,6 +914,45 @@ with one shortcut (`kde-agent talk`), or types under the island (hover it, see "
 overlay section). A terminal can ask with `kde-agent ask`. The terminal Pi and its full tool set are
 not changed.
 
+### Install with the script
+
+`agent/install.sh` sets up the hotkey for `kde-agent talk`. Run it in a normal terminal, outside the
+Pi sandbox. It needs a KDE Plasma session and `python3`:
+
+    game-control/agent/install.sh                    # Meta+Space
+    game-control/agent/install.sh --key Meta+Shift+T
+
+It does this:
+
+- Writes `~/.local/share/applications/net.local.kde-agent-talk.desktop`. Its command is this
+  checkout's `bin/kde-agent talk`.
+- Writes the key to `~/.config/kglobalshortcutsrc`, in `[services][net.local.kde-agent-talk.desktop]`.
+- Tells kglobalaccel about the change over D-Bus. Nothing restarts. If kglobalaccel does not answer,
+  the key works after the next login.
+- Removes the old `.desktop` entries that run this checkout's `kde-agent`, such as
+  `net.local.kde-agent.desktop`. It prints each removal.
+- Copies `kglobalshortcutsrc` to `kglobalshortcutsrc.kde-agent.bak` before it edits the file.
+
+Flags:
+
+- `--key KEY`: the key. The default is `Meta+Space`.
+- `--force`: take the key away from the action that has it now. Without it, the script stops.
+- `--autostart`: run the daemon with the graphical session (user unit `kde-agent.service`). Without
+  it, the daemon starts on the first key press.
+- `--uninstall`: remove the entry, the shortcut, the unit and the old entries.
+- `--dry-run`: print every file write and command. Change nothing.
+
+Run it again at any time. A second run changes nothing.
+
+Conflict: one key belongs to one action. On the operator's PC, `Meta+Space` belongs to
+"Mouse Tiler: Toggle Visibility" (component `kwin`, a KWin script). The script stops and names that
+action. Choose another key with `--key`, or run `--force`. `--force` sets the other action to `none`.
+Its default stays in the file, so System Settings can set it back.
+
+Test: press the key, say a question, and pause. The answer shows under the pill.
+
+The steps below set the same shortcut by hand.
+
 ### Bind the hotkey
 
 One shortcut does everything: `kde-agent talk`. Bind only that one. This is for Plasma 6. The old
