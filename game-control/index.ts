@@ -39,10 +39,16 @@
  *    through KWin's EIS interface, which shows no "Allow remote control?" dialog.
  *    When the daemon does not start, the launcher keeps the portal route.
  *
+ * 6. On-screen overlay. The launcher points COMPUTER_USE_LINUX_INDICATOR_BIN at
+ * overlay/overlay-indicator (a PySide6 + QML program: the same indicator protocol,
+ * plus the Pi status pill). Not on GNOME, which has no layer-shell, and only when
+ * PySide6 imports. The upstream indicator stays otherwise.
+ *
  * Opt-outs: GAME_CONTROL_LAUNCHER=off (no launcher at all),
  * GAME_CONTROL_SCREENSHOT=portal (keep the portal route), GAME_CONTROL_EIS=off
- * (keep the portal keyboard). A COMPUTER_USE_LINUX_BIN or
- * COMPUTER_USE_LINUX_SCREENSHOT_BACKEND that is already set wins.
+ * (keep the portal keyboard), GAME_CONTROL_OVERLAY=off (keep the upstream
+ * indicator, no pill). A COMPUTER_USE_LINUX_BIN, COMPUTER_USE_LINUX_INDICATOR_BIN
+ * or COMPUTER_USE_LINUX_SCREENSHOT_BACKEND that is already set wins.
  *
  * Part 2: the desktop_script tool. The model writes one JavaScript plan; it
  * runs in the computer-use-linux REPL (desktop-script.ts). See README.
@@ -52,6 +58,8 @@
  * (input/takeover.py, started here and before each run) and the REPL channel
  * (input/repl-channel-preload.mjs, through the node wrapper set in the launcher).
  * See takeover-setup.ts and the README section "Takeover pause".
+ * Part 4: the status pill (pill.ts). Pi's thinking, tool steps and the desktop
+ * script log feed the overlay's pill; its Stop and Pause buttons come back here.
  */
 
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -60,9 +68,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { registerDesktopScript } from "./desktop-script.ts";
+import { registerDesktopScript, setOperatorPause } from "./desktop-script.ts";
 import type { WatchStatus } from "./desktop-script.ts";
 import { buildIdlewatch, ensureTakeoverWatch, findNode, isExecutable, nodeReplScript, writeNodeRepl } from "./takeover-setup.ts";
+import { registerPill } from "./pill.ts";
 
 const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "game-control");
 const BIN_DIR = join(CACHE_DIR, "bin");
@@ -160,13 +169,30 @@ fi
 `;
 }
 
-export function launcherScript(spectacleShim: boolean, kdeRun: string | null, eis: EisRoute | null = null, nodeRepl: string | null = null): string {
+// The indicator line. With the overlay: it wins, except on GNOME (no layer-shell) and
+// when PySide6 does not import; then the upstream indicator is used, as before.
+function indicatorBlock(overlay: string | null): string {
+	const upstream = `[ ! -x "$pkg/computer-use-linux-indicator" ] || export COMPUTER_USE_LINUX_INDICATOR_BIN="$pkg/computer-use-linux-indicator"`;
+	if (!overlay) return `[ -n "$COMPUTER_USE_LINUX_INDICATOR_BIN" ] || ${upstream}\n`;
+	return `if [ -z "$COMPUTER_USE_LINUX_INDICATOR_BIN" ]; then
+  case ":$XDG_CURRENT_DESKTOP:" in
+    *:GNOME:*) ${upstream} ;;
+    *) if [ -x "${overlay}" ] && python3 -c 'import PySide6.QtQml' >/dev/null 2>&1; then
+         export COMPUTER_USE_LINUX_INDICATOR_BIN="${overlay}"
+       else
+         ${upstream}
+       fi ;;
+  esac
+fi
+`;
+}
+
+export function launcherScript(spectacleShim: boolean, kdeRun: string | null, eis: EisRoute | null = null, overlay: string | null = null, nodeRepl: string | null = null): string {
 	return `#!/bin/sh
 # game-control: computer-use-linux launcher. Written by
 # pi-extra/game-control/index.ts; edits here are overwritten.
 pkg="${PACKAGE_BIN_DIR}"
-[ -n "$COMPUTER_USE_LINUX_INDICATOR_BIN" ] || [ ! -x "$pkg/computer-use-linux-indicator" ] || export COMPUTER_USE_LINUX_INDICATOR_BIN="$pkg/computer-use-linux-indicator"
-[ -n "$COMPUTER_USE_LINUX_COSMIC_HELPER" ] || [ ! -x "$pkg/computer-use-linux-cosmic" ] || export COMPUTER_USE_LINUX_COSMIC_HELPER="$pkg/computer-use-linux-cosmic"
+${indicatorBlock(overlay)}[ -n "$COMPUTER_USE_LINUX_COSMIC_HELPER" ] || [ ! -x "$pkg/computer-use-linux-cosmic" ] || export COMPUTER_USE_LINUX_COSMIC_HELPER="$pkg/computer-use-linux-cosmic"
 ${nodeRepl ? `# The takeover pause: the REPL worker runs under this node wrapper (channel to the watcher).\n[ -n "$COMPUTER_USE_LINUX_NODE_BIN" ] || [ ! -x "${nodeRepl}" ] || export COMPUTER_USE_LINUX_NODE_BIN="${nodeRepl}"\n` : ""}# Remember the RemoteDesktop portal grant across processes (one dialog, not
 # one per pi session). The restore token lives in $XDG_STATE_HOME, mode 0600.
 export COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP="\${COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP:-1}"
@@ -221,6 +247,12 @@ function isExecutableFile(path: string): boolean {
 	}
 }
 
+/** The overlay wrapper (overlay/overlay-indicator), unless GAME_CONTROL_OVERLAY=off. */
+export function overlayIndicator(): string | null {
+	if (process.env.GAME_CONTROL_OVERLAY === "off") return null;
+	return findGameControlFile("overlay/overlay-indicator", isExecutableFile);
+}
+
 function setupLauncher(nodeRepl: string | null): void {
 	if (process.env.GAME_CONTROL_LAUNCHER === "off") return;
 	if (process.env.COMPUTER_USE_LINUX_BIN?.trim()) return; // user choice wins
@@ -236,7 +268,7 @@ function setupLauncher(nodeRepl: string | null): void {
 			writeIfChanged(join(SPECTACLE_CONFIG_DIR, "spectaclerc"), SPECTACLE_RC);
 			writeIfChanged(join(SHIM_DIR, "gnome-screenshot"), SCREENSHOT_SHIM, 0o755);
 		}
-		writeIfChanged(launcher, launcherScript(spectacleShim, findKdeRun(), eisRoute(), nodeRepl), 0o755);
+		writeIfChanged(launcher, launcherScript(spectacleShim, findKdeRun(), eisRoute(), overlayIndicator(), nodeRepl), 0o755);
 	} catch {
 		return; // leave the package defaults in place
 	}
@@ -305,5 +337,19 @@ export default function (pi: ExtensionAPI) {
 	// starts the desktop process, so setting it at load time is early enough.
 	const takeover = setupTakeover();
 	setupLauncher(takeover.nodeRepl);
-	registerDesktopScript(pi, Type, { ensureWatch: takeover.ensureWatch });
+	const pill = registerPill(pi, {
+		bridge: findGameControlFile("overlay/pill_bridge.py", isFile),
+		enabled: overlayIndicator() !== null,
+		host: {
+			// Stop: end the turn, restart the desktop REPL.
+			resetDesktop: (reason) => control.reset(reason),
+			// Pause: refuse new runs and set the takeover flag file, so a running script waits too.
+			setPause: (paused) => setOperatorPause(paused),
+		},
+	});
+	const control = registerDesktopScript(pi, Type, {
+		ensureWatch: takeover.ensureWatch,
+		onStep: (text) => pill.step(text),
+		onShutdown: () => pill.dispose(),
+	});
 }

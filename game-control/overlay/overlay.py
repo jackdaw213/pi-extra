@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""game-control overlay: a drop-in for computer-use-linux-indicator, plus the Pi status pill.
+
+Indicator (the upstream protocol, see protocol.py and capture.py): the same socket, the same
+capture lock and acknowledgement, the same cursor, click ripple, keycaps and typing line, with
+no upstream "is using your computer" pill. Click-through everywhere.
+
+Pill (the shared contract, PLAN-desktop-agent.md): top centre, from $GAME_CONTROL_PILL_DIR/pill.sock.
+Stop and Pause/Resume are the only clickable parts. Their events go to pill-events.sock.
+
+Both are hidden while a server captures the screen, when idle, and the process exits after
+ten idle minutes. One instance runs per session (lock file).
+
+Run it with no arguments. It needs a Wayland session with wlr-layer-shell (KDE Plasma, sway,
+wlroots). The launcher sets COMPUTER_USE_LINUX_INDICATOR_BIN to bin/computer-use-linux-indicator
+(this folder), and the Pi extension starts it for the pill (pill_bridge.py).
+
+Environment:
+  GAME_CONTROL_PILL_DIR          default /tmp/game-control (pill.sock, pill-events.sock)
+  GAME_CONTROL_OVERLAY_OFFSCREEN=1  tests only: run on the offscreen Qt platform, no Wayland
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import os
+import socket
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from capture import CaptureGate  # noqa: E402
+from paths import (  # noqa: E402
+    capture_lock,
+    ensure_private_dir,
+    fix_environment,
+    indicator_lock,
+    indicator_socket,
+    pill_dir,
+    pill_events_socket,
+    pill_socket,
+)
+from protocol import (  # noqa: E402
+    BIN,
+    HELP,
+    MAX_DATAGRAM,
+    USAGE_EXIT,
+    UsageError,
+    agent_color,
+    encode_event,
+    parse_indicator,
+    parse_invocation,
+    parse_pill,
+)
+from scene import (  # noqa: E402
+    BUBBLE_OFFSET,
+    BUBBLE_SIZE,
+    CURSOR_SIZE,
+    EDGE,
+    EXIT_AFTER_IDLE,
+    PILL_BUBBLE_GAP,
+    PILL_CONTENT,
+    PILL_SHADOW,
+    PILL_TOP,
+    Indicator,
+    Pill,
+    Rect,
+    bounding_box,
+    output_index,
+)
+
+OFFSCREEN_ENV = "GAME_CONTROL_OVERLAY_OFFSCREEN"
+LAYER_SHELL_MISSING = "Failed to initialize layer-shell integration"
+SIDES = ("top", "bottom", "left", "right")
+FRAME_BUSY_MS = 16
+FRAME_REST_MS = 250
+HOLD_POLL_MS = 40
+EXIT_CHECK_MS = 5_000
+PILL_PINK = agent_color("Pi")
+
+
+def _hex(rgb: tuple[int, int, int]) -> str:
+    return "#%02x%02x%02x" % rgb
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+@dataclass
+class Spec:
+    """One window the frame needs: its QML component, creation-time values, and per-frame values."""
+
+    kind: str
+    screen: object
+    initial: dict = field(default_factory=dict)
+    props: dict = field(default_factory=dict)
+    mask: Optional[tuple[int, int, int, int]] = None
+
+
+class Surfaces:
+    """The layer-shell windows, keyed by what they show. Creates, updates and destroys them."""
+
+    def __init__(self, engine, components: dict, log: Callable[[str], None]) -> None:
+        self.engine = engine
+        self.components = components
+        self.log = log
+        self.live: dict[tuple, object] = {}
+        self.cache: dict[tuple, dict] = {}
+        self.graveyard: list[object] = []
+
+    def count(self) -> int:
+        return len(self.live)
+
+    def sync(self, specs: dict[tuple, Spec]) -> int:
+        """Make the windows match `specs`. Returns how many windows were destroyed."""
+        destroyed = 0
+        for key in list(self.live):
+            if key not in specs:
+                self.destroy(key)
+                destroyed += 1
+        for key, spec in specs.items():
+            window = self.live.get(key)
+            if window is None:
+                window = self.create(key, spec)
+                if window is None:
+                    continue
+            self.update(key, spec.props)
+        return destroyed
+
+    def clear(self) -> int:
+        keys = list(self.live)
+        for key in keys:
+            self.destroy(key)
+        return len(keys)
+
+    def create(self, key: tuple, spec: Spec):
+        component = self.components.get(spec.kind)
+        if component is None:
+            return None
+        initial = dict(spec.initial)
+        initial["outputScreen"] = spec.screen
+        window = component.createWithInitialProperties(initial)
+        if window is None:
+            self.log(f"could not create {spec.kind}: {component.errorString()}")
+            return None
+        if spec.mask is not None:
+            from PySide6.QtCore import QRect
+            from PySide6.QtGui import QRegion
+
+            x, y, w, h = spec.mask
+            window.setMask(QRegion(QRect(x, y, w, h)))
+        window.setVisible(True)
+        self.live[key] = window
+        self.cache[key] = {}
+        return window
+
+    def update(self, key: tuple, props: dict) -> None:
+        window = self.live[key]
+        cache = self.cache[key]
+        for name, value in props.items():
+            if name not in cache or cache[name] != value:
+                window.setProperty(name, value)
+                cache[name] = value
+
+    def destroy(self, key: tuple) -> None:
+        window = self.live.pop(key)
+        self.cache.pop(key, None)
+        window.setVisible(False)
+        window.deleteLater()
+        self.graveyard.append(window)
+
+    def collect(self) -> None:
+        """Drop the Python references to windows Qt has deleted (deleteLater ran)."""
+        self.graveyard.clear()
+
+
+class Bridge:
+    """The QObject that QML calls: the pill's buttons send their events through here."""
+
+    def __init__(self, send: Callable[[str], None]) -> None:
+        from PySide6.QtCore import QObject, Slot
+
+        class _Bridge(QObject):
+            @Slot(str)
+            def pillEvent(self, name: str) -> None:  # noqa: N802 (QML name)
+                send(name)
+
+        self.qobject = _Bridge()
+
+
+class Overlay:
+    """The running overlay: the sockets, the frame loop, the capture gate and the windows."""
+
+    def __init__(self, app, runtime: str, lock_fd: int, pills: str) -> None:
+        from PySide6.QtCore import QObject, QSocketNotifier, QTimer, QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+
+        self.app = app
+        self.clock = time.monotonic
+        self.indicator = Indicator(self.clock)
+        self.pill = Pill(self.clock)
+        self.lock_fd = lock_fd
+        self.gate = CaptureGate(lock_path=capture_lock(runtime))
+        self.last_activity = self.clock()
+        self.last_render = self.clock()
+
+        self.indicator_path = indicator_socket(runtime)
+        self.pill_path = pill_socket(pills)
+        self.events_path = pill_events_socket(pills)
+        self.indicator_sock = self._bind(self.indicator_path)
+        self.pill_sock = self._bind(self.pill_path)
+        self.events_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.events_sock.setblocking(False)
+
+        self.engine = QQmlEngine()
+        self.bridge = Bridge(self.send_pill_event)
+        self.engine.rootContext().setContextProperty("overlay", self.bridge.qobject)
+        here = os.path.join(HERE, "qml")
+        self.components = {}
+        for name in ("Edge", "Cursor", "Bubble", "Pill"):
+            component = QQmlComponent(self.engine, QUrl.fromLocalFile(os.path.join(here, f"{name}.qml")))
+            if component.isError():
+                raise RuntimeError(f"{name}.qml: " + "; ".join(e.toString() for e in component.errors()))
+            self.components[f"{name}.qml"] = component
+        self.surfaces = Surfaces(self.engine, self.components, self.log)
+
+        self.timer = QTimer()
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.render)
+        self.hold_timer = QTimer()
+        self.hold_timer.setInterval(HOLD_POLL_MS)
+        self.hold_timer.timeout.connect(self.poll_capture)
+        self.exit_timer = QTimer()
+        self.exit_timer.setInterval(EXIT_CHECK_MS)
+        self.exit_timer.timeout.connect(self.check_exit)
+        self.notifiers = [
+            QSocketNotifier(self.indicator_sock.fileno(), QSocketNotifier.Type.Read),
+            QSocketNotifier(self.pill_sock.fileno(), QSocketNotifier.Type.Read),
+        ]
+        self.notifiers[0].activated.connect(lambda _fd: self.on_indicator_readable())
+        self.notifiers[1].activated.connect(lambda _fd: self.on_pill_readable())
+        self.exit_timer.start()
+        self.kick()
+
+    # -- sockets -----------------------------------------------------------
+
+    def _bind(self, path: str) -> socket.socket:
+        try:
+            os.unlink(path)  # we hold the lock: a leftover socket is stale
+        except FileNotFoundError:
+            pass
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.bind(path)
+        sock.setblocking(False)
+        return sock
+
+    def log(self, message: str) -> None:
+        sys.stderr.write(f"[{BIN}] {message}\n")
+        sys.stderr.flush()
+
+    def touch(self) -> None:
+        self.last_activity = self.clock()
+
+    def send_pill_event(self, name: str) -> None:
+        try:
+            self.events_sock.sendto(encode_event(name), self.events_path)
+        except OSError:
+            pass  # no listener (the Pi extension is not running): not an error
+
+    def on_indicator_readable(self) -> None:
+        while True:
+            try:
+                data, sender = self.indicator_sock.recvfrom(4096)
+            except OSError:
+                break
+            event = parse_indicator(data)
+            if event is None:
+                continue
+            self.touch()
+            now = self.clock()
+            if event.capture == "begin":
+                had_surfaces = self.surfaces.count() > 0
+                reply = self.gate.begin(had_surfaces, now)
+                if self.surfaces.clear():
+                    self.gate.note_removed(now)
+                self.hold_timer.start()
+                if sender:
+                    try:
+                        self.indicator_sock.sendto(reply, sender)
+                    except OSError:
+                        pass
+            elif event.capture == "end":
+                self.gate.resume_if_free()
+            elif event.tool:
+                self.indicator.on_event(event, self.layout())
+            self.kick()
+
+    def on_pill_readable(self) -> None:
+        while True:
+            try:
+                data, _sender = self.pill_sock.recvfrom(MAX_DATAGRAM)
+            except OSError:
+                break
+            message = parse_pill(data)
+            if message is None:
+                continue
+            self.touch()
+            self.pill.apply(message, self.clock())
+            self.kick()
+
+    def poll_capture(self) -> None:
+        """While a capture holds the lock, wait; resume as soon as it is free."""
+        if not self.gate.suspended:
+            self.hold_timer.stop()
+            return
+        if not self.gate.resume_if_free():
+            self.hold_timer.stop()
+            self.kick()
+
+    # -- frame loop --------------------------------------------------------
+
+    def kick(self, delay_ms: int = 0) -> None:
+        """Run the frame loop within `delay_ms` (sooner if it is already due sooner)."""
+        if self.timer.isActive():
+            if self.timer.remainingTime() <= delay_ms:
+                return
+            self.timer.stop()
+        self.timer.start(delay_ms)
+
+    def outputs(self) -> list[tuple[object, Rect]]:
+        result = []
+        for screen in self.app.screens():
+            geometry = screen.geometry()
+            result.append((screen, Rect(geometry.x(), geometry.y(), geometry.width(), geometry.height())))
+        return result
+
+    def layout(self) -> Optional[Rect]:
+        return bounding_box([rect for _screen, rect in self.outputs()])
+
+    def render(self) -> None:
+        """One frame: advance the animations, then make the windows match the state."""
+        now = self.clock()
+        self.indicator.tick(now)
+        self.pill.tick(now, now - self.last_render)
+        self.last_render = now
+        if self.gate.suspended:
+            if self.surfaces.clear():
+                self.gate.note_removed(now)
+            self.kick(FRAME_REST_MS)
+            return
+        outs = self.outputs()
+        specs = self.build_specs(now, outs)
+        if self.surfaces.sync(specs):
+            self.gate.note_removed(now)
+        self.surfaces.collect()
+        if _FATAL["reason"]:
+            self.log(_FATAL["reason"])
+            self.surfaces.clear()
+            self.app.exit(1)
+            return
+        busy = self.indicator.busy(now) or self.pill.busy(now)
+        self.kick(FRAME_BUSY_MS if busy else FRAME_REST_MS)
+
+    def build_specs(self, now: float, outs: list[tuple[object, Rect]]) -> dict[tuple, Spec]:
+        specs: dict[tuple, Spec] = {}
+        rects = [rect for _screen, rect in outs]
+        frame = self.indicator.frame(now)
+        if frame.active and outs:
+            for screen, rect in outs:
+                for side in SIDES:
+                    horizontal = side in ("top", "bottom")
+                    specs[("edge", screen.name(), side)] = Spec(
+                        "Edge.qml",
+                        screen,
+                        initial={
+                            "side": side,
+                            "outputWidth": int(rect.w),
+                            "outputHeight": int(rect.h),
+                            "thickness": EDGE,
+                        },
+                        props={"tint": _hex(frame.color), "alpha": frame.alpha},
+                    )
+        if frame.cursor is not None and frame.active and outs:
+            tip = frame.cursor
+            index = output_index(tip, rects)
+            screen, rect = outs[index]
+            left = round(_clamp(tip[0] - CURSOR_SIZE / 2 - rect.x, 0, rect.w - CURSOR_SIZE))
+            top = round(_clamp(tip[1] - CURSOR_SIZE / 2 - rect.y, 0, rect.h - CURSOR_SIZE))
+            tip_x = tip[0] - (rect.x + left)
+            tip_y = tip[1] - (rect.y + top)
+            props = {
+                "marginTop": top,
+                "marginLeft": left,
+                "tipX": tip_x,
+                "tipY": tip_y,
+                "tint": _hex(frame.color),
+                "alpha": frame.alpha,
+                "angle": frame.angle,
+                "pressScale": frame.scale,
+                "ringOn": False,
+                "ringX": 0.0,
+                "ringY": 0.0,
+                "ringR": 0.0,
+                "ringAlpha": 0.0,
+            }
+            if frame.pulse is not None:
+                t, px, py = frame.pulse
+                props.update(
+                    ringOn=True,
+                    ringX=px - (rect.x + left),
+                    ringY=py - (rect.y + top),
+                    ringR=10.0 + 30.0 * (1.0 - (1.0 - t) ** 3),
+                    ringAlpha=0.9 * (1.0 - t) * frame.alpha,
+                )
+            specs[("cursor", screen.name())] = Spec(
+                "Cursor.qml", screen, initial={"marginTop": top, "marginLeft": left}, props=props
+            )
+        if (frame.keys or frame.text is not None) and outs:
+            if frame.cursor is not None:
+                anchor = (frame.cursor[0] + BUBBLE_OFFSET[0], frame.cursor[1] + BUBBLE_OFFSET[1])
+                index = output_index(frame.cursor, rects)
+            else:
+                index = 0
+                screen_rect = rects[index]
+                anchor = (
+                    screen_rect.x + (screen_rect.w - BUBBLE_SIZE[0]) / 2,
+                    screen_rect.y + PILL_TOP + PILL_SHADOW + PILL_CONTENT[1] + PILL_BUBBLE_GAP,
+                )
+            screen, rect = outs[index]
+            left = round(_clamp(anchor[0] - rect.x, 0, rect.w - BUBBLE_SIZE[0]))
+            top = round(_clamp(anchor[1] - rect.y, 0, rect.h - BUBBLE_SIZE[1]))
+            specs[("bubble", screen.name())] = Spec(
+                "Bubble.qml",
+                screen,
+                initial={"marginTop": top, "marginLeft": left},
+                props={
+                    "marginTop": top,
+                    "marginLeft": left,
+                    "tint": _hex(frame.color),
+                    "alpha": frame.alpha * frame.keys_alpha,
+                    "mode": "keys" if frame.keys else "text",
+                    "keys": list(frame.keys),
+                    "typed": frame.text or "",
+                    "blink": frame.blink,
+                },
+            )
+        pill = self.pill.frame(now)
+        if pill.presence > 0.001 and outs:
+            # The pill sits on the output the agent works on, else the first output.
+            index = output_index(frame.cursor, rects) if frame.cursor is not None else 0
+            screen, rect = outs[index]
+            left = round((rect.w - (PILL_CONTENT[0] + 2 * PILL_SHADOW)) / 2)
+            specs[("pill", screen.name())] = Spec(
+                "Pill.qml",
+                screen,
+                initial={"marginTop": PILL_TOP, "marginLeft": left},
+                props={
+                    "marginTop": PILL_TOP,
+                    "marginLeft": left,
+                    "presence": pill.presence,
+                    "pillState": pill.state,
+                    "paused": pill.paused,
+                    "stream": pill.stream,
+                    "step": pill.step,
+                    "note": pill.note,
+                    "takeover": pill.takeover,
+                    "breath": pill.breath,
+                    "tint": _hex(PILL_PINK),
+                },
+                mask=(int(PILL_SHADOW), int(PILL_SHADOW), int(PILL_CONTENT[0]), int(PILL_CONTENT[1])),
+            )
+        return specs
+
+    def check_exit(self) -> None:
+        """Exit after ten idle minutes, when nothing is on screen and no pill is active."""
+        if _FATAL["reason"]:
+            self.app.exit(1)
+            return
+        now = self.clock()
+        if (
+            self.surfaces.count() == 0
+            and not self.indicator.active
+            and self.pill.presence <= 0.001
+            and not self.gate.suspended
+            and now - self.last_activity >= EXIT_AFTER_IDLE
+        ):
+            self.app.quit()
+
+    def close(self) -> None:
+        for path in (self.indicator_path, self.pill_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        self.gate.close()
+
+
+def _take_instance_lock(runtime: str) -> Optional[int]:
+    """The single-instance lock. None when another overlay holds it."""
+    fd = os.open(indicator_lock(runtime), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as err:
+        os.close(fd)
+        if err.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return None
+        raise
+    return fd
+
+
+# Set by the Qt message handler. The frame loop reads it and exits.
+_FATAL: dict[str, Optional[str]] = {"reason": None}
+
+
+def _message_handler(_kind, _context, message: str) -> None:
+    """Qt's log: keep it on stderr, and remember when the compositor has no layer-shell.
+
+    Without layer-shell LayerShellQt leaves each window as an ordinary toplevel, which must not
+    be drawn over the desktop. So the overlay exits, and the server treats it as unavailable.
+    """
+    if LAYER_SHELL_MISSING in message and not _FATAL["reason"]:
+        _FATAL["reason"] = "the compositor has no wlr-layer-shell: the overlay cannot draw (the server falls back to no indicator)"
+    sys.stderr.write(message + "\n")
+
+
+def run() -> int:
+    runtime = fix_environment(os.environ, os.path.expanduser("~"))
+    try:
+        lock_fd = _take_instance_lock(runtime)
+    except OSError as err:
+        sys.stderr.write(f"[{BIN}] lock file in {runtime}: {err}\n")
+        return 1
+    if lock_fd is None:
+        return 0  # another overlay runs in this session
+    offscreen = bool(os.environ.get(OFFSCREEN_ENV))
+    if not os.environ.get("WAYLAND_DISPLAY") and not offscreen:
+        sys.stderr.write(f"[{BIN}] no Wayland session (WAYLAND_DISPLAY is not set)\n")
+        return 1
+    if os.environ.get("WAYLAND_DISPLAY"):
+        os.environ.setdefault("QT_QPA_PLATFORM", "wayland")
+        os.environ.setdefault("QT_WAYLAND_SHELL_INTEGRATION", "layer-shell")
+        os.environ.setdefault("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1")
+
+    from PySide6.QtCore import qInstallMessageHandler
+    from PySide6.QtGui import QGuiApplication
+
+    qInstallMessageHandler(_message_handler)
+    app = QGuiApplication([BIN])
+    app.setQuitOnLastWindowClosed(False)
+    pills = pill_dir(os.environ)
+    try:
+        ensure_private_dir(pills)
+    except OSError as err:
+        sys.stderr.write(f"[{BIN}] {pills}: {err}\n")
+        return 1
+    try:
+        overlay = Overlay(app, runtime, lock_fd, pills)
+    except (OSError, RuntimeError) as err:
+        sys.stderr.write(f"[{BIN}] {err}\n")
+        return 1
+    # Removes the sockets when the event loop ends, however it ends.
+    app.aboutToQuit.connect(overlay.close)
+    return app.exec()
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    try:
+        mode = parse_invocation(arguments)
+    except UsageError as err:
+        sys.stderr.write(f"{BIN}: {err}\nUsage: {BIN}\nRun '{BIN} --help' for details.\n")
+        return USAGE_EXIT
+    if mode == "help":
+        sys.stdout.write(HELP)
+        return 0
+    return run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

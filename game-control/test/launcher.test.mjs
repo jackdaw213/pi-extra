@@ -19,8 +19,8 @@ const EIS = { py: "/opt/gc/input/eis.py", binDir: "/opt/gc/bin" };
 const SOCKET = "/tmp/game-control/.ydotool_socket";
 
 /** The generated launcher with its final exec replaced by env: runs the shell logic only. */
-function probeScript(eis) {
-	const text = launcherScript(false, null, eis);
+function probeScript(eis, overlay = null) {
+	const text = launcherScript(false, null, eis, overlay);
 	return text.replace(/^exec .*$/m, "env");
 }
 
@@ -32,7 +32,7 @@ function sandbox({ eisExists = true } = {}) {
 	mkdirSync(bin, { recursive: true });
 	writeFileSync(
 		join(bin, "python3"),
-		`#!/bin/sh\necho "$@" >> "${log}"\ncase " $* " in *" ensure "*) ;; *) exit 0 ;; esac\nif [ "\${FAKE_FAIL:-0}" = 1 ]; then echo '{"ok": false, "error": "no KWin EIS"}'; exit 1; fi\necho '{"ok": true, "ydotool_socket": "${SOCKET}"}'\nexit 0\n`,
+		`#!/bin/sh\necho "$@" >> "${log}"\ncase " $* " in *PySide6*) if [ "\${FAKE_NO_PYSIDE:-0}" = 1 ]; then exit 1; fi; exit 0 ;; esac\ncase " $* " in *" ensure "*) ;; *) exit 0 ;; esac\nif [ "\${FAKE_FAIL:-0}" = 1 ]; then echo '{"ok": false, "error": "no KWin EIS"}'; exit 1; fi\necho '{"ok": true, "ydotool_socket": "${SOCKET}"}'\nexit 0\n`,
 	);
 	chmodSync(join(bin, "python3"), 0o755);
 	const eisPath = join(dir, "eis.py");
@@ -41,8 +41,8 @@ function sandbox({ eisExists = true } = {}) {
 	return { dir, bin, log, eisPath, script, runtime: join(dir, "runtime") };
 }
 
-function runLauncher(sb, eis, env = {}) {
-	const text = probeScript(eis);
+function runLauncher(sb, eis, env = {}, overlay = null) {
+	const text = probeScript(eis, overlay);
 	writeFileSync(sb.script, text);
 	chmodSync(sb.script, 0o755);
 	const result = spawnSync("/bin/sh", [sb.script], {
@@ -147,3 +147,61 @@ describe("the socket name matches the daemon", () => {
 		assert.match(eisPy, /STATE_DIR = "\/tmp\/game-control"/);
 	});
 });
+
+describe("the overlay as the indicator (COMPUTER_USE_LINUX_INDICATOR_BIN)", () => {
+	const OVERLAY = "/opt/gc/overlay/overlay-indicator";
+
+	test("with the overlay, the launcher points the indicator at it and keeps the GNOME case upstream", () => {
+		const text = launcherScript(false, null, null, OVERLAY);
+		assert.ok(text.includes("*:GNOME:*)"), "GNOME case");
+		assert.ok(text.includes(`export COMPUTER_USE_LINUX_INDICATOR_BIN="${OVERLAY}"`), "the overlay is exported");
+		assert.ok(text.includes("import PySide6.QtQml"), "PySide6 is checked");
+	});
+
+	test("without the overlay, the indicator line is the upstream one, byte for byte", () => {
+		const text = launcherScript(false, null, null, null);
+		const upstream = '[ -n "$COMPUTER_USE_LINUX_INDICATOR_BIN" ] || [ ! -x "$pkg/computer-use-linux-indicator" ] || export COMPUTER_USE_LINUX_INDICATOR_BIN="$pkg/computer-use-linux-indicator"';
+		assert.ok(text.split("\n").includes(upstream), "the upstream line is a line of its own");
+		assert.equal(text.includes("overlay"), false);
+	});
+
+	test("the generated script with the overlay parses as sh", () => {
+		const sb = sandbox();
+		writeFileSync(sb.script, launcherScript(true, "/opt/gc/bin/kde-run", EIS, OVERLAY));
+		const check = spawnSync("/bin/sh", ["-n", sb.script], { encoding: "utf8" });
+		assert.equal(check.status, 0, check.stderr);
+	});
+
+	test("PySide6 imports: the overlay is the indicator; an indicator already set wins", () => {
+		const sb = sandbox();
+		const overlay = join(sb.dir, "overlay-indicator");
+		writeFileSync(overlay, "#!/bin/sh\n");
+		chmodSync(overlay, 0o755);
+		const run = runLauncher(sb, null, {}, overlay);
+		assert.equal(run.status, 0, run.stderr);
+		assert.equal(run.vars.COMPUTER_USE_LINUX_INDICATOR_BIN, overlay);
+		const preset = runLauncher(sb, null, { COMPUTER_USE_LINUX_INDICATOR_BIN: "/my/indicator" }, overlay);
+		assert.equal(preset.vars.COMPUTER_USE_LINUX_INDICATOR_BIN, "/my/indicator");
+	});
+
+	test("PySide6 does not import: the upstream indicator is kept", () => {
+		const sb = sandbox();
+		const overlay = join(sb.dir, "overlay-indicator");
+		writeFileSync(overlay, "#!/bin/sh\n");
+		chmodSync(overlay, 0o755);
+		const run = runLauncher(sb, null, { FAKE_NO_PYSIDE: "1" }, overlay);
+		assert.equal(run.status, 0, run.stderr);
+		assert.notEqual(run.vars.COMPUTER_USE_LINUX_INDICATOR_BIN, overlay);
+	});
+
+	test("on GNOME the upstream indicator is kept, even with PySide6", () => {
+		const sb = sandbox();
+		const overlay = join(sb.dir, "overlay-indicator");
+		writeFileSync(overlay, "#!/bin/sh\n");
+		chmodSync(overlay, 0o755);
+		const run = runLauncher(sb, null, { XDG_CURRENT_DESKTOP: "ubuntu:GNOME" }, overlay);
+		assert.equal(run.status, 0, run.stderr);
+		assert.notEqual(run.vars.COMPUTER_USE_LINUX_INDICATOR_BIN, overlay);
+	});
+});
+

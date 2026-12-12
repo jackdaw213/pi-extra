@@ -1,0 +1,5 @@
+#!/bin/sh
+# game-control: the on-screen overlay for computer-use-linux (COMPUTER_USE_LINUX_INDICATOR_BIN).
+# Runs overlay.py with the python3 on PATH. Takes no arguments; -h prints help.
+here=$(cd "$(dirname "$0")" && pwd)
+exec python3 "$here/overlay.py" "$@"

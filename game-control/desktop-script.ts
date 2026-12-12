@@ -21,6 +21,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -578,15 +579,59 @@ export interface DesktopScriptDetails {
 	timeoutS?: number;
 }
 
-export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: DesktopScriptOptions = {}): void {
+/** Optional callbacks for the status pill (pill.ts). Each gets one short line of text. */
+export interface DesktopScriptHooks {
+	onStep?: (text: string) => void;
+	/** Pi's session is ending (the pill closes its bridge here). */
+	onShutdown?: () => void;
+}
+
+/** What the caller can do with the tool: stop the REPL (the pill's Stop button). */
+export interface DesktopScriptControl {
+	reset: (reason: string) => void;
+}
+
+// Operator pause (the pill's Pause button). Set by setOperatorPause(); checked before each run.
+// The flag file also makes a running script wait before its next input (takeover pause).
+let operatorPaused = false;
+
+// The takeover flag file (input/repl-channel.mjs): a running script waits while it exists.
+export const PAUSE_FLAG_DIR = process.env.GAME_CONTROL_STATE_DIR || "/tmp/game-control";
+
+export function setOperatorPause(paused: boolean, dir: string = PAUSE_FLAG_DIR): void {
+	operatorPaused = paused;
+	const flag = `${dir}/pause`;
+	try {
+		if (paused) {
+			mkdirSync(dir, { recursive: true, mode: 0o700 });
+			writeFileSync(flag, "pill\n");
+		} else rmSync(flag, { force: true });
+	} catch {
+		// the in-process flag still refuses new runs
+	}
+}
+
+export function isOperatorPaused(): boolean {
+	return operatorPaused;
+}
+
+export const PAUSED_MESSAGE = "ERROR: the operator paused the desktop from the status pill. Do not retry; the run is refused until the operator resumes.";
+
+export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: DesktopScriptOptions & DesktopScriptHooks = {}): DesktopScriptControl {
+	const hooks = options;
 	// Read at load time: GAME_CONTROL_ALLOW_TERMINAL=1 turns the terminal guard off.
 	const guardTerminals = process.env.GAME_CONTROL_ALLOW_TERMINAL !== "1";
 	let repl: DesktopRepl | null = null;
 
-	pi.on("session_shutdown", async () => {
+	const reset = (reason: string): void => {
 		const client = repl;
 		repl = null;
-		client?.dispose("pi session ended");
+		client?.dispose(reason);
+	};
+
+	pi.on("session_shutdown", async () => {
+		reset("pi session ended");
+		hooks.onShutdown?.();
 	});
 
 	pi.registerTool({
@@ -629,12 +674,21 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: 
 					isError: true,
 				};
 			}
+			if (operatorPaused) {
+				return {
+					content: [{ type: "text" as const, text: PAUSED_MESSAGE }],
+					details: { ok: false, timedOut: false },
+					isError: true,
+				};
+			}
 			const timeoutS = clampTimeoutS(params.timeout_s);
 			const replMs = replTimeoutMs(timeoutS);
 			const prelude = buildPrelude(guardTerminals, allowed.windows, replMs);
 			const watch: WatchStatus = options.ensureWatch ? await options.ensureWatch() : { ok: true };
 			const client = repl ?? (repl = new DesktopRepl({ command: resolveCommand }));
+			hooks.onStep?.(`desktop_script: ${allowed.windows.join(", ")}`);
 			const outcome = await client.run(prelude + code, replMs, signal);
+			hooks.onStep?.(stepText(outcome));
 			// The REPL stops every run at 120 s, so that is the limit the model must hear about.
 			const effectiveS = Math.min(timeoutS, REPL_MAX_MS / 1000);
 			const watchNote = watch.ok ? "" : `takeover watch: ${watch.error ?? "not running"}\n`;
@@ -648,4 +702,13 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: 
 			};
 		},
 	});
+
+	return { reset };
+}
+
+/** The last log line of a run, or its error, for the status pill. */
+export function stepText(outcome: ReplOutcome): string {
+	const last = outcome.logs.length > 0 ? outcome.logs[outcome.logs.length - 1] : "";
+	if (!outcome.ok) return `desktop_script failed: ${clip(outcome.error ?? "error", 160)}`;
+	return last ? clip(last, 160) : "desktop_script done";
 }

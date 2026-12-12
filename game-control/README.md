@@ -29,9 +29,10 @@ gets the changed environment; the pi process keeps its own. The launcher fixes:
   with its own config (`~/.cache/game-control/spectacle-config/`), so a capture
   never goes to the clipboard.
 
-Opt-outs: `GAME_CONTROL_LAUNCHER=off`, `GAME_CONTROL_SCREENSHOT=portal`, `GAME_CONTROL_EIS=off`. A
-`COMPUTER_USE_LINUX_BIN` or `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND` that is
-already set wins.
+Opt-outs: `GAME_CONTROL_LAUNCHER=off`, `GAME_CONTROL_SCREENSHOT=portal`, `GAME_CONTROL_EIS=off`,
+`GAME_CONTROL_OVERLAY=off` (the upstream indicator, see the overlay section). A
+`COMPUTER_USE_LINUX_BIN`, `COMPUTER_USE_LINUX_INDICATOR_BIN` or `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND`
+that is already set wins.
 
 ## desktop_script: one plan per call
 
@@ -210,8 +211,8 @@ shows the countdown: "No input detected — resuming in N s".
     touch /tmp/game-control/pause     # the next input waits
     rm /tmp/game-control/pause        # the run goes on
 
-The overlay's Pause button (WP1) is meant to set this flag. Nothing in this package
-sets it yet.
+The overlay's Pause button sets this flag (`setOperatorPause` in `desktop-script.ts`), and
+Resume removes it.
 
 ### The budget
 
@@ -435,6 +436,87 @@ Limits:
 - The daemon releases keys that a ydotool client pressed when that client is
   silent for 5 seconds.
 - The shim has no `stdin` command. Use `type --file -`.
+
+## Overlay: the indicator and the Pi status pill
+
+`overlay/` is a PySide6 + QML + LayerShellQt program for Wayland with wlr-layer-shell
+(KDE Plasma, sway, wlroots). It replaces the upstream `computer-use-linux-indicator`. The
+launcher sets `COMPUTER_USE_LINUX_INDICATOR_BIN` to `overlay/overlay-indicator` (a shell wrapper
+for `overlay/overlay.py`) when PySide6 imports and the session is not GNOME. An indicator that is
+already set wins.
+
+### Indicator
+
+- The upstream protocol: the same socket (`$XDG_RUNTIME_DIR/computer-use-linux-indicator.sock`),
+  the same single-instance lock, the same capture lock (`.capture`), and the same `shown` / `empty`
+  answer to `capture: begin`. It draws nothing while a server captures the screen.
+- The look is upstream's, from agent-sh/computer-use-linux v0.7.68
+  (`src/bin/computer-use-linux-indicator/main.rs` and `draw.rs`, `src/indicator.rs`): the edge
+  glow (26 px strips, 0.55 / 0.18 / 0 alpha), the cursor sprite (112 px, white rim, body and fog
+  tinted with the agent colour, soft shadow), the sway, the press scale (0.88), the glide along a
+  bent arc with the same spring, the click ripple, keycaps (at the cursor + 18, 22), the typing
+  line (last 40 characters, blinking caret), the fades (0.2 s in, 0.35 s out after 8 s idle) and
+  the agent colours.
+- Not copied: upstream's "... is using your computer" pill.
+- Every window is click-through (an empty input region). Nothing takes focus.
+- The overlay hides when idle and exits after ten idle minutes. One instance runs per session.
+
+### Status pill
+
+- Top centre of the output under the cursor, else the first output. 760 x 160 px, font 18 px
+  in the header and 17 px in the text (about 1.3 times the upstream pill's 14 px).
+- It shows the state (thinking, acting, paused, done, error, stopped), the last three lines of
+  thinking and text, the current step, and the takeover countdown ("No input detected —
+  resuming in N s", in amber).
+- Two buttons: Pause or Resume, and Stop. Only the pill rectangle takes clicks (the window's
+  input mask). Everything else in the window is click-through.
+- The pill hides after 8 s idle, after 15 s in done, error or stopped, after 10 minutes without a
+  message, and during captures.
+- Messages: JSON datagrams to `$GAME_CONTROL_PILL_DIR/pill.sock` (default `/tmp/game-control`,
+  mode 0700): `{"kind": "status", "state": ...}`, `{"kind": "thinking" | "text", "text": ...}`,
+  `{"kind": "step", "text": ...}`, `{"kind": "takeover", "seconds": N}` (0 ends it) and
+  `{"kind": "clear"}`. The clicks go back as `{"event": "stop" | "pause" | "resume"}` to
+  `pill-events.sock`. With no listener the click is dropped.
+
+### Pi side
+
+- `pill.ts` maps Pi's events to pill messages. `agent_start` clears the pill and shows thinking.
+  Thinking and text deltas are clipped to 500 characters. `tool_execution_start` and `_end` give
+  acting and a step line. `agent_settled` gives done, or stopped when the run was aborted. Each
+  `desktop_script` run adds a step line (its last log line, or its error).
+- Stop aborts the turn (`ctx.abort()`) and restarts the desktop REPL. Pause sets the operator
+  pause: `desktop_script` refuses new runs with `PAUSED_MESSAGE` until Resume, and the flag file
+  `/tmp/game-control/pause` makes a running script wait before its next input.
+- Node cannot send unix datagrams, so `overlay/pill_bridge.py` runs as a child process: JSON lines
+  in (messages), JSON lines out (clicks). The bridge starts an overlay only with
+  `GAME_CONTROL_PILL_AUTOSTART=1`. Otherwise the overlay runs when the launcher starts it on the
+  first desktop action, or when you run `overlay/overlay-indicator` in the session.
+
+### Environment
+
+- `GAME_CONTROL_OVERLAY=off`: no overlay, so the upstream indicator and no pill.
+- `GAME_CONTROL_PILL_DIR`: the directory of the pill sockets (default `/tmp/game-control`).
+- `GAME_CONTROL_PILL_AUTOSTART=1`: the pill bridge starts the overlay when a message finds none.
+- `GAME_CONTROL_OVERLAY_OFFSCREEN=1`: tests only. The offscreen Qt platform, no Wayland.
+
+### Limits
+
+- Needs wlr-layer-shell. On GNOME the launcher keeps the upstream indicator, and the pill does
+  not show. Without layer-shell the overlay exits with "the compositor has no wlr-layer-shell".
+- The look and the input region are verified offscreen (the QML renders, and the windows are
+  created). A live desktop test is still open.
+- Pause holds a running script before its next input. Only Stop ends it.
+- `~/.cache/game-control/bin/computer-use-linux` is shared by all checkouts. The extension that
+  loads last writes it.
+- Only one bridge can listen on `pill-events.sock`. A second bridge takes it over.
+
+### Tests
+
+From this folder, `npm test` runs `test/pill.test.mjs`, the launcher tests, and
+`python3 -m unittest discover -s overlay`. The Python tests cover the protocol, the capture
+handshake, the animation state, the overlay in-process on the offscreen Qt platform, and the
+processes (the command line, one instance, the capture reply over a real socket, the bridge). They
+run in temporary directories and never touch a live overlay.
 
 ## Install
 

@@ -2,6 +2,12 @@
   "name": "game-control",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --test test/desktop-script.test.mjs test/launcher.test.mjs test/takeover.test.mjs && python3 -m unittest discover -s input" },
-  "pi": { "extensions": ["./index.ts"] }
+  "scripts": {
+    "test": "node --test test/desktop-script.test.mjs test/launcher.test.mjs test/takeover.test.mjs test/pill.test.mjs && python3 -m unittest discover -s input && python3 -m unittest discover -s overlay"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
 }

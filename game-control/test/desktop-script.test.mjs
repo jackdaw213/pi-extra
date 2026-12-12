@@ -17,6 +17,9 @@ import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { KCALC, ZEN, KONSOLE, fakeDesktop, inputsSince } from "./fake-desktop.mjs";
 
 // index.ts imports "typebox", which pi provides at runtime. Map it to a stub here.
@@ -25,6 +28,10 @@ register("./hooks.mjs", import.meta.url);
 // no watcher: takeover.test.mjs covers the build and the watcher with fakes, and the ensure
 // step of desktop_script is covered below with a fake.
 process.env.GAME_CONTROL_TAKEOVER = "off";
+// These tests run desktop_script without a desktop. The status pill would start a bridge with the
+// live session's environment, so the overlay is switched off and the pill directory is a temp dir.
+process.env.GAME_CONTROL_OVERLAY = "off";
+process.env.GAME_CONTROL_PILL_DIR = mkdtempSync(join(tmpdir(), "gc-ds-pill-"));
 const { default: extension } = await import("../index.ts");
 const { DesktopRepl, DESCRIPTION, MAX_WINDOWS, buildPrelude, clampTimeoutS, formatOutcome, hintFor, parseReply, parseWindows, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
 const { Type: StubType } = await import("./typebox-stub.mjs");

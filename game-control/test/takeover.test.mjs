@@ -376,10 +376,10 @@ describe("ensureTakeoverWatch", () => {
 
 describe("launcher and load-time setup", () => {
 	test("the launcher exports the node wrapper for the REPL worker only when the wrapper exists", () => {
-		const with_ = launcherScript(false, null, null, "/home/u/.cache/game-control/bin/node-repl");
+		const with_ = launcherScript(false, null, null, null, "/home/u/.cache/game-control/bin/node-repl");
 		assert.match(with_, /export COMPUTER_USE_LINUX_NODE_BIN="\/home\/u\/\.cache\/game-control\/bin\/node-repl"/);
 		assert.match(with_, /\[ -n "\$COMPUTER_USE_LINUX_NODE_BIN" \]/, "a node the user set wins");
-		const without = launcherScript(false, null, null, null);
+		const without = launcherScript(false, null, null, null, null);
 		assert.doesNotMatch(without, /COMPUTER_USE_LINUX_NODE_BIN/);
 	});
 
