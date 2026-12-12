@@ -32,15 +32,10 @@ from scene import (
     GLIDE,
     IDLE_BEFORE_FADE,
     KEYS_SHOWN,
-    PILL_IDLE_HIDE,
-    PILL_STALE,
-    PILL_STREAM_LIMIT,
-    PILL_TERMINAL_HIDE,
     PULSE,
     SETTLE,
     Glide,
     Indicator,
-    Pill,
     Rect,
     bounding_box,
     output_index,
@@ -404,147 +399,6 @@ class IndicatorAnimationTest(unittest.TestCase):
     def test_an_agent_colour_reaches_the_frame(self) -> None:
         self.click()
         self.assertEqual(self.ind.frame(self.clock.now).color, (0xE0, 0x8A, 0x67))
-
-
-class PillStateTest(unittest.TestCase):
-    def setUp(self) -> None:
-        from protocol import PillMessage
-
-        self.clock = FakeClock()
-        self.pill = Pill(self.clock)
-        self.msg = PillMessage
-
-    def status(self, state: str, text: str = "") -> None:
-        self.pill.apply(self.msg(kind="status", state=state, text=text), self.clock.now)
-
-    def test_takeover_shows_paused_and_resume_clears_the_countdown(self) -> None:
-        self.status("acting")
-        self.pill.apply(self.msg(kind="takeover", seconds=4, text="No input detected"), self.clock.now)
-        frame = self.pill.frame(self.clock.now)
-        self.assertEqual(frame.state, "paused")
-        self.assertEqual(frame.takeover, 4)
-        self.assertFalse(frame.paused, "the Pause button follows the operator pause, not the takeover")
-        self.status("acting")
-        frame = self.pill.frame(self.clock.now)
-        self.assertEqual(frame.state, "acting")
-        self.assertEqual(frame.takeover, 0)
-
-    def test_nothing_shows_before_the_first_status(self) -> None:
-        self.pill.tick(self.clock.now, 1.0)
-        self.assertEqual(self.pill.presence, 0.0)
-        self.assertFalse(self.pill.wants_visible(self.clock.now))
-
-    def test_active_states_stay_visible(self) -> None:
-        for state in ("thinking", "acting", "paused"):
-            self.status(state)
-            self.clock.advance(60)
-            self.assertTrue(self.pill.wants_visible(self.clock.now), state)
-
-    def test_terminal_states_show_for_a_while(self) -> None:
-        self.status("done")
-        self.clock.advance(PILL_TERMINAL_HIDE - 1)
-        self.assertTrue(self.pill.wants_visible(self.clock.now))
-        self.clock.advance(2)
-        self.assertFalse(self.pill.wants_visible(self.clock.now))
-
-    def test_idle_hides_after_a_while(self) -> None:
-        self.status("thinking")
-        self.status("idle")
-        self.clock.advance(PILL_IDLE_HIDE - 1)
-        self.assertTrue(self.pill.wants_visible(self.clock.now))
-        self.clock.advance(2)
-        self.assertFalse(self.pill.wants_visible(self.clock.now))
-
-    def test_a_countdown_keeps_the_pill_up(self) -> None:
-        self.status("idle")
-        self.pill.apply(self.msg(kind="takeover", seconds=5), self.clock.now)
-        self.clock.advance(PILL_IDLE_HIDE + 5)
-        self.assertTrue(self.pill.wants_visible(self.clock.now))
-        self.pill.apply(self.msg(kind="takeover", seconds=0), self.clock.now)
-        self.assertFalse(self.pill.wants_visible(self.clock.now))
-
-    def test_a_silent_pi_is_shown_as_idle(self) -> None:
-        self.status("thinking")
-        self.clock.advance(PILL_STALE + 1)
-        self.assertEqual(self.pill.effective_state(self.clock.now), "idle")
-        self.assertEqual(self.pill.frame(self.clock.now).state, "idle")
-
-    def test_the_stream_keeps_its_tail(self) -> None:
-        self.pill.apply(self.msg(kind="thinking", text="a" * 1500), self.clock.now)
-        self.pill.apply(self.msg(kind="text", text="END"), self.clock.now)
-        self.assertEqual(len(self.pill.stream), PILL_STREAM_LIMIT)
-        self.assertTrue(self.pill.stream.endswith("END"))
-
-    def test_steps_and_clear(self) -> None:
-        self.status("acting")
-        self.pill.apply(self.msg(kind="thinking", text="hello"), self.clock.now)
-        self.pill.apply(self.msg(kind="step", text="  desktop_script: click Save  "), self.clock.now)
-        self.assertEqual(self.pill.step, "desktop_script: click Save")
-        self.pill.apply(self.msg(kind="takeover", seconds=3), self.clock.now)
-        self.pill.apply(self.msg(kind="clear"), self.clock.now)
-        self.assertEqual((self.pill.stream, self.pill.step, self.pill.takeover), ("", "", 0))
-        self.pill.apply(self.msg(kind="step", text="   "), self.clock.now)
-        self.assertEqual(self.pill.step, "")
-
-    def test_presence_ramps_up_and_down(self) -> None:
-        self.status("thinking")
-        self.pill.tick(self.clock.now, FADE_IN / 2)
-        self.assertAlmostEqual(self.pill.presence, 0.5)
-        self.pill.tick(self.clock.now, FADE_IN)
-        self.assertEqual(self.pill.presence, 1.0)
-        self.status("idle")
-        self.clock.advance(PILL_IDLE_HIDE + 1)
-        self.pill.tick(self.clock.now, FADE_OUT / 2)
-        self.assertAlmostEqual(self.pill.presence, 0.5)
-
-    def test_frame_flags(self) -> None:
-        self.status("paused")
-        self.assertTrue(self.pill.frame(self.clock.now).paused)
-        self.status("thinking")
-        self.assertFalse(self.pill.frame(self.clock.now).paused)
-
-    def test_a_steady_pill_keeps_its_presence_exactly(self) -> None:
-        # Regression: presence at its target used to fall by one fade step on every frame and
-        # climb back on the next, so a steady pill blinked (opacity 1 -> 0.5 -> 1 ...).
-        self.status("thinking")
-        for _ in range(10):
-            self.pill.tick(self.clock.now, FADE_IN)
-        self.assertEqual(self.pill.presence, 1.0)
-        for _ in range(500):
-            self.clock.advance(0.01)
-            self.pill.tick(self.clock.now, 0.01)
-            self.assertEqual(self.pill.presence, 1.0)
-            self.assertFalse(self.pill.busy(self.clock.now))
-        self.status("idle")
-        for _ in range(int(PILL_IDLE_HIDE * 100) - 100):
-            self.clock.advance(0.01)
-            self.pill.tick(self.clock.now, 0.01)
-            self.assertEqual(self.pill.presence, 1.0, "idle must stay steady until it hides")
-
-    def test_hiding_fades_out_once_and_stays_hidden(self) -> None:
-        self.status("done")
-        self.pill.tick(self.clock.now, 1.0)
-        self.clock.advance(PILL_TERMINAL_HIDE + 1)
-        steps = []
-        for _ in range(100):
-            self.pill.tick(self.clock.now, 0.05)
-            steps.append(self.pill.presence)
-        self.assertEqual(steps[-1], 0.0)
-        self.assertEqual(sorted(steps, reverse=True), steps, "one monotone fade out, no bounce")
-        self.assertFalse(self.pill.busy(self.clock.now))
-
-    def test_a_new_message_fades_the_pill_in_once(self) -> None:
-        self.status("done")
-        self.clock.advance(PILL_TERMINAL_HIDE + 1)
-        self.pill.tick(self.clock.now, 1.0)
-        self.assertEqual(self.pill.presence, 0.0)
-        self.status("thinking")
-        values = []
-        for _ in range(60):
-            self.pill.tick(self.clock.now, 0.02)
-            values.append(self.pill.presence)
-        self.assertEqual(sorted(values), values, "one monotone fade in, no bounce")
-        self.assertEqual(values[-1], 1.0)
 
 
 if __name__ == "__main__":

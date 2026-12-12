@@ -13,30 +13,87 @@ class ClipTests(unittest.TestCase):
         self.assertEqual(m.clip_text("a\r\x01b\x7fc", 10), "abc")
 
 
-class ToolSummaryTests(unittest.TestCase):
-    def test_desktop_script_names_its_windows(self):
-        self.assertEqual(m.tool_summary("desktop_script", {"windows": ["KCalc", "Dolphin"]}), "desktop_script: KCalc, Dolphin")
+class ToolLabelTests(unittest.TestCase):
+    """Design section 2: the short action label of each tool call. The table is the same as pill.ts's."""
 
-    def test_bash_shows_the_first_command_line(self):
-        self.assertEqual(m.tool_summary("bash", {"command": "ls /tmp\nrm x"}), "bash: ls /tmp")
+    def test_host_run_opens_the_program_with_its_friendly_name(self):
+        self.assertEqual(m.tool_label("bash", {"command": "host-run dolphin /tmp"}), "Open Dolphin")
+        self.assertEqual(m.tool_label("bash", {"command": "host-run kcalc"}), "Open KCalc")
+        self.assertEqual(m.tool_label("bash", {"command": "host-run systemsettings"}), "Open System Settings")
+        self.assertEqual(m.tool_label("bash", {"command": "/home/x/bin/host-run zen-browser"}), "Open Zen Browser")
+        self.assertEqual(m.tool_label("bash", {"command": "host-run gimp"}), "Open gimp", "an unknown program is named as it is")
 
-    def test_a_path_argument_is_shown(self):
-        self.assertEqual(m.tool_summary("read", {"path": "/tmp/a.txt"}), "read: /tmp/a.txt")
+    def test_known_commands_have_their_labels(self):
+        cases = {
+            'yt-dlp "ytsearch5:nether portal" --dump-json': "Searching videos",
+            "mv a.txt b.txt": "Rename file",
+            "mkdir -p folder4": "Create folder",
+            "find ~ -name x": "Looking at files",
+            "ls -la /tmp": "Looking at files",
+            "grep -r foo .": "Looking at files",
+            "make build": "Running a command",
+            "": "Running a command",
+        }
+        for command, label in cases.items():
+            self.assertEqual(m.tool_label("bash", {"command": command}), label, command)
 
-    def test_an_unknown_shape_gives_the_tool_name(self):
-        self.assertEqual(m.tool_summary("mcp__bladebro__see", None), "mcp__bladebro__see")
+    def test_the_first_known_segment_of_a_chain_gives_the_label(self):
+        self.assertEqual(m.tool_label("bash", {"command": "cd /tmp && mkdir folder4"}), "Create folder")
+        self.assertEqual(m.tool_label("bash", {"command": "make && host-run dolphin"}), "Open Dolphin")
+        self.assertEqual(m.tool_label("bash", {"command": "ls | grep x"}), "Looking at files")
+
+    def test_file_tools_name_the_file_by_its_base_name(self):
+        self.assertEqual(m.tool_label("read", {"path": "/home/a/notes.txt"}), "Reading notes.txt")
+        self.assertEqual(m.tool_label("edit", {"path": "/home/a/x/config.json"}), "Editing config.json")
+        self.assertEqual(m.tool_label("write", {"path": "/tmp/out.md"}), "Writing out.md")
+        self.assertEqual(m.tool_label("read", {}), "Reading a file")
+
+    def test_search_tools_say_searching_files(self):
+        self.assertEqual(m.tool_label("grep", {"pattern": "x"}), "Searching files")
+        self.assertEqual(m.tool_label("find", {"path": "/tmp"}), "Searching files")
+
+    def test_bladebro_opens_the_site_reads_the_page_or_clicks_the_name(self):
+        self.assertEqual(m.tool_label("mcp__bladebro__act", {"url": "https://www.youtube.com/results?q=x"}), "Opening youtube.com")
+        self.assertEqual(m.tool_label("mcp__bladebro__see", {"url": "https://wiki.example.org/a"}), "Opening wiki.example.org")
+        self.assertEqual(m.tool_label("mcp__bladebro__see", {}), "Reading the page")
+        self.assertEqual(m.tool_label("mcp__bladebro__act", {"action": "click", "label": "Accept all"}), "Clicking Accept all")
+        self.assertEqual(m.tool_label("mcp__bladebro__act", {"text": "Next"}), "Clicking Next")
+        self.assertEqual(m.tool_label("mcp__bladebro__act", {"action": "type", "label": "Search"}), "Using the browser")
+        self.assertEqual(m.tool_label("mcp__bladebro__run", {"steps": []}), "Using the browser")
+
+    def test_desktop_script_is_its_label_argument_or_the_desktop(self):
+        self.assertEqual(m.tool_label("desktop_script", {"label": "Create folder folder4", "code": "..."}), "Create folder folder4")
+        self.assertEqual(m.tool_label("desktop_script", {"label": "   ", "code": "..."}), "Using the desktop")
+        self.assertEqual(m.tool_label("desktop_script", {"windows": ["KCalc"]}), "Using the desktop")
+
+    def test_an_unknown_tool_gives_its_name(self):
+        self.assertEqual(m.tool_label("web_fetch", None), "web_fetch")
+        self.assertEqual(m.tool_label("mcp__bladebro__state", None), "Using the browser", "bladebro's other tools share the browser label")
+
+    def test_a_long_label_is_clipped(self):
+        self.assertLessEqual(len(m.tool_label("bash", {"command": "host-run " + "x" * 500})), m.LABEL_CHARS)
 
 
-class DesktopStepTests(unittest.TestCase):
-    def test_the_last_log_line_is_the_step(self):
-        text = "ok (12 ms)\nvalue: 1\nlogs:\nstep one\nstep two"
-        self.assertEqual(m.desktop_step(text, False), "step two")
+class SiteHostTests(unittest.TestCase):
+    def test_the_host_without_www(self):
+        self.assertEqual(m.site_host("https://www.reddit.com/r/x"), "reddit.com")
+        self.assertEqual(m.site_host("http://localhost:8080/a"), "localhost")
+        self.assertEqual(m.site_host("not a url"), "")
+        self.assertEqual(m.site_host(None), "")
 
-    def test_no_logs_gives_done(self):
-        self.assertEqual(m.desktop_step("ok (5 ms)\nvalue: 1", False), "desktop_script done")
 
-    def test_an_error_gives_its_first_line(self):
-        self.assertEqual(m.desktop_step("ERROR: window not in allow-list: Zen\nhint: x", True), "desktop_script failed: ERROR: window not in allow-list: Zen")
+class ToolEndTests(unittest.TestCase):
+    def test_a_successful_tool_adds_no_end_step(self):
+        ok = {"content": [{"type": "text", "text": "fine"}]}
+        self.assertEqual(m.tool_end_step("read", {"path": "/a/b.txt"}, ok, False), "")
+        self.assertEqual(m.tool_end_step("desktop_script", {"label": "Save"}, ok, False), "")
+
+    def test_a_failed_file_tool_says_which_step_failed(self):
+        self.assertEqual(m.tool_end_step("read", {"path": "/a/b.txt"}, None, True), "Reading b.txt failed")
+
+    def test_a_failed_desktop_script_gives_its_first_error_line(self):
+        err = {"content": [{"type": "text", "text": "ERROR: window not in allow-list: Zen\nhint: x"}]}
+        self.assertEqual(m.tool_end_step("desktop_script", {}, err, True), "Failed: ERROR: window not in allow-list: Zen")
 
     def test_result_text_joins_text_blocks_only(self):
         result = {"content": [{"type": "text", "text": "a"}, {"type": "image", "data": "x"}, {"type": "text", "text": "b"}]}
@@ -59,7 +116,7 @@ class PillForEventTests(unittest.TestCase):
 
     def test_a_tool_start_acts_and_records_the_tool(self):
         messages, notes = m.pill_for_event({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "ls"}}, None, False)
-        self.assertEqual(messages, [{"kind": "status", "state": "acting"}, {"kind": "step", "text": "bash: ls"}])
+        self.assertEqual(messages, [{"kind": "status", "state": "acting"}, {"kind": "step", "text": "Looking at files"}])
         self.assertEqual(notes, {"tool": "bash"})
 
     def test_paused_keeps_the_status(self):
@@ -68,7 +125,7 @@ class PillForEventTests(unittest.TestCase):
 
     def test_a_tool_end_reports_done_or_failed(self):
         messages, _ = m.pill_for_event({"type": "tool_execution_end", "toolName": "read", "isError": True}, None, False)
-        self.assertEqual(messages[0], {"kind": "step", "text": "read failed"})
+        self.assertEqual(messages[0], {"kind": "step", "text": "Reading a file failed"})
         self.assertEqual(messages[1], {"kind": "status", "state": "thinking"})
 
     def test_an_error_message_is_noted(self):
@@ -114,8 +171,8 @@ class KdeAgentStepTests(unittest.TestCase):
 
     def test_the_bash_step_text_is_the_human_one(self):
         import mapping as m
-        self.assertEqual(m.tool_summary("bash", {"command": "kde-agent pip close"}), "Closing picture-in-picture")
-        self.assertEqual(m.tool_summary("bash", {"command": "ls -la\nmore"}), "bash: ls -la")
+        self.assertEqual(m.tool_label("bash", {"command": "kde-agent pip close"}), "Closing picture-in-picture")
+        self.assertEqual(m.tool_label("bash", {"command": "ls -la\nmore"}), "Looking at files")
 
     def test_a_successful_kde_agent_call_adds_no_end_line_and_a_failed_one_says_why(self):
         import mapping as m
@@ -123,7 +180,7 @@ class KdeAgentStepTests(unittest.TestCase):
         self.assertEqual(m.tool_end_step("bash", {"command": "kde-agent pip choose 9"}, ok, False), "")
         failed = {"content": [{"type": "text", "text": "kde-agent: no card 9 (the pill shows 5)"}]}
         self.assertEqual(m.tool_end_step("bash", {"command": "kde-agent pip choose 9"}, failed, True), "Failed: kde-agent: no card 9 (the pill shows 5)")
-        self.assertEqual(m.tool_end_step("bash", {"command": "ls"}, ok, False), "bash done")
+        self.assertEqual(m.tool_end_step("bash", {"command": "ls"}, ok, False), "", "a successful command adds no end line")
 
 
 class ToolArgsFromStartTests(unittest.TestCase):
@@ -148,7 +205,9 @@ class ToolArgsFromStartTests(unittest.TestCase):
         messages, _ = m.pill_for_event({"type": "tool_execution_end", "toolCallId": "c2", "toolName": "bash", "isError": False, "result": {"content": []}}, run, False)
         self.assertEqual([x for x in messages if x["kind"] == "step"], [])
 
-    def test_an_unknown_end_without_a_start_keeps_the_plain_line(self):
+    def test_an_unknown_successful_end_adds_no_step_and_a_failed_one_says_so(self):
         import mapping as m
         messages, _ = m.pill_for_event({"type": "tool_execution_end", "toolCallId": "zz", "toolName": "bash", "isError": False}, m.Run(question="q", source="pill"), False)
-        self.assertEqual(messages[0]["text"], "bash done")
+        self.assertEqual([x for x in messages if x["kind"] == "step"], [])
+        messages, _ = m.pill_for_event({"type": "tool_execution_end", "toolCallId": "zy", "toolName": "bash", "isError": True}, m.Run(question="q", source="pill"), False)
+        self.assertEqual([x for x in messages if x["kind"] == "step"], [{"kind": "step", "text": "bash failed"}])

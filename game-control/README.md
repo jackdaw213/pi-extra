@@ -558,7 +558,7 @@ Limits:
   silent for 5 seconds.
 - The shim has no `stdin` command. Use `type --file -`.
 
-## Overlay: the indicator and the Pi status pill
+## Overlay: the indicator and the Dynamic Island
 
 `overlay/` is a PySide6 + QML + LayerShellQt program for Wayland with wlr-layer-shell
 (KDE Plasma, sway, wlroots). It replaces the upstream `computer-use-linux-indicator`. The
@@ -586,32 +586,62 @@ already set wins.
   anti-aliased and the surfaces use 4x multisampling. Nothing pulses except the press and the ring.
 - Fades happen once: in when content arrives, out when idle. A steady overlay does not redraw.
 
-### Status pill
+### Dynamic Island
 
-- Top centre of the output under the cursor, else the first output. 760 x 160 px, font 18 px
-  in the header and 17 px in the text (about 1.3 times the upstream pill's 14 px).
-- It shows the state (thinking, acting, paused, done, error, stopped), the last three lines of
-  thinking and text, the current step, and the takeover countdown ("No input detected —
-  resuming in N s", in amber).
-- The pill does not pulse. Its opacity moves only while it fades in or out, so a steady pill is
-  steady for as long as it shows.
-- Two buttons: Pause or Resume, and Stop. Dark translucent capsules with a hairline border, the
-  pill's font size and family, a lighter fill on hover and on press. Only the pill rectangle takes
-  clicks (the window's input mask). Everything else in the window is click-through.
-- The pill hides after 8 s idle, after 15 s in done, error or stopped, after 10 minutes without a
-  message, and during captures.
-- Messages: JSON datagrams to `$GAME_CONTROL_PILL_DIR/pill.sock` (default `/tmp/game-control`,
-  mode 0700): `{"kind": "status", "state": ...}`, `{"kind": "thinking" | "text", "text": ...}`,
-  `{"kind": "step", "text": ...}`, `{"kind": "takeover", "seconds": N}` (0 ends it) and
-  `{"kind": "clear"}`. The clicks go back as `{"event": "stop" | "pause" | "resume"}` to
-  `pill-events.sock`. With no listener the click is dropped.
+The status pill is now the Dynamic Island (`DESIGN-dynamic-island.md`): one surface at the top
+centre, flush with the top edge, whose shape follows what it shows. `scene.py` (`Island`) decides
+the state and the size; `qml/Island.qml` draws it.
+
+- **Hidden**: nothing before the first question, and after `kde-agent new` (a `clear`).
+- **Line** (640 x 36 px): the current action in bold, with an accent dot. Before the first step it
+  says "Thinking…", then "Working…" while a tool runs. Paused: an amber dot, "Paused" or the
+  countdown "Paused — resuming in N s".
+- **Hover on the line** (expands): the state word, the last four steps (100, 60, 35 and 15 % from the
+  newest at the bottom; a new step slides the list up in 200 ms), and two icon buttons: play/pause (a
+  single toggle: pause while the agent runs, play while paused) and stop (a square).
+- **Answer** (after the agent is done): the question as the title, a close mark (✕), and the text.
+  It is as wide as its text, up to 900 px, and as tall as its text, up to 35 % of the screen height
+  (504 px on a 1440 px screen); longer text scrolls inside. It closes after 8 s plus 1 s per line (at
+  most 30 s). Hover holds it open. Thinking is never shown, and the streaming text is collected
+  silently: the answer appears when the run is done.
+- **Idle line** (after the answer closes): the last result's title, dim. Hover shows the last answer
+  again.
+- **Error**: a red dot and the short error line for 15 s, then the idle line with "Failed: …".
+- Shape changes animate about 200 ms (ease-out). Opacity changes only on show and hide, and on the
+  step list's fade (the older steps fade).
+- Pointer: only the island's rounded outline takes the pointer (the window's input region, set again
+  on every shape change). Everything else is click-through. Nothing takes the keyboard: the ask field
+  (`overlay/ask.py`, `qml/AskPanel.qml`) is the only window that does, while it is open.
+- Blur: KWin's blur behind the island, through `KWindowEffects::enableBlurBehind` (`blur.py`, ctypes on
+  `/usr/lib/libKF6WindowSystem.so.6`), with a 55 % black tint and a hairline border. The same call is
+  made for the ask field. Outside a KDE session (or without the library) the island uses a darker,
+  less transparent fill, and the reason is logged once to the overlay's log.
+- The cards strip (`kde-agent search --show`) sits under the island's bottom edge. The picture-in-picture
+  is its own window.
+
+Steps come from the tools (`mapping.py` in the KDE agent, `pill.ts` in the terminal Pi, the same table):
+`host-run dolphin` is "Open Dolphin" (friendly names for Dolphin, Kate, KCalc, System Settings and Zen
+Browser), `yt-dlp ytsearch` is "Searching videos", `mv` is "Rename file", `mkdir` is "Create folder",
+`find`, `ls` and `grep` are "Looking at files", any other command is "Running a command". `read`,
+`edit` and `write` are "Reading", "Editing" and "Writing" the file's name, `grep` and `find` (Pi's tools)
+are "Searching files". Bladebro's `act` opens a site ("Opening youtube.com") or clicks a name ("Clicking
+Accept all"), `see` is "Reading the page". `desktop_script` is its `label` argument when it has one, else
+"Using the desktop". A successful tool adds no step; a failed one says which step failed. No extra model
+call makes a label.
+
+Messages (JSON datagrams to `$GAME_CONTROL_PILL_DIR/pill.sock`, default `/tmp/game-control`, mode 0700):
+`{"kind": "status", "state": ...}`, `{"kind": "step", "text": ...}` (an action label; `step` from inside
+a running script works the same), `{"kind": "text", "text": ...}` (collected, not shown until done),
+`{"kind": "takeover", "seconds": N}` (0 ends it), `{"kind": "clear"}`, and `{"kind": "ask", ...}` for the
+question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go back as
+`{"event": "stop" | "pause" | "resume"}` to `pill-events.sock`. With no listener the click is dropped.
 
 ### Pi side
 
-- `pill.ts` maps Pi's events to pill messages. `agent_start` clears the pill and shows thinking.
-  Thinking and text deltas are clipped to 500 characters. `tool_execution_start` and `_end` give
-  acting and a step line. `agent_settled` gives done, or stopped when the run was aborted. Each
-  `desktop_script` run adds a step line (its last log line, or its error).
+- `pill.ts` maps Pi's events to island messages. `agent_start` clears the island and shows thinking.
+  Thinking is not shown; text deltas are collected and shown when the run is done. `tool_execution_start`
+  gives acting and the tool's action label (`toolLabel`), and a failed `tool_execution_end` a step line
+  (`failureStep`). `agent_settled` gives done, or stopped when the run was aborted.
 - Stop aborts the turn (`ctx.abort()`) and restarts the desktop REPL. Pause sets the operator
   pause: `desktop_script` refuses new runs with `PAUSED_MESSAGE` until Resume, and the flag file
   `/tmp/game-control/pause` makes a running script wait before its next input.
@@ -644,12 +674,15 @@ already set wins.
 
 ### Limits
 
-- Needs wlr-layer-shell. On GNOME the launcher keeps the upstream indicator, and the pill does
+- Needs wlr-layer-shell. On GNOME the launcher keeps the upstream indicator, and the island does
   not show. Without layer-shell the overlay exits with "the compositor has no wlr-layer-shell".
-- The look and the input region are verified offscreen (the QML renders, and the windows are
-  created). A live desktop test is still open. `python3 overlay/shots.py OUTDIR` renders the
-  review scenes to PNG offscreen (cursor, glide, ripple, keycaps, typing line, edge halo, the pill
-  states, the button states).
+- The look, the input region and the blur call are verified offscreen. The blur itself (KWin) and
+  the hover on a live pointer are a live desktop test. Offscreen there is no KWin, so the blur
+  falls back to the solid fill, and the ctypes call is made against a real window only when the
+  session check is forced (the tests use a fake library, see `test_blur.py`).
+- `python3 overlay/shots.py OUTDIR` renders the review scenes to PNG offscreen (cursor, glide,
+  ripple, keycaps, typing line, edge halo, the island's line, paused line, expanded steps, short and
+  capped answers with scroll, idle line and its hover, error, the buttons).
 - Pause holds a running script before its next input. Only Stop ends it.
 - `~/.cache/game-control/bin/computer-use-linux` is shared by all checkouts. The extension that
   loads last writes it.
@@ -657,13 +690,16 @@ already set wins.
 
 ### Tests
 
-From this folder, `npm test` runs `test/pill.test.mjs`, the launcher tests, and
-`python3 -m unittest discover -s overlay`. The Python tests cover the protocol, the capture
+From this folder, `npm test` runs `test/pill.test.mjs` (the labels and the clicks), the launcher tests,
+and `python3 -m unittest discover -s overlay`. The Python tests cover the protocol, the capture
 handshake, the animation state, the sprite (`test_sprite.py`), the environment rules and the socket
-files (`test_environment.py`), the overlay in-process on the offscreen Qt platform (steady opacity
-for five seconds, the sprite loaded by QML, the button hover), and the processes (the command line,
-one instance, the capture reply over a real socket, startup datagrams, SIGTERM cleanup, the wrapper's
-environment, the bridge). They run in temporary directories and never touch a live overlay.
+files (`test_environment.py`), the island's state machine and geometry (`test_island.py`: the lines, the
+answer, the hold, the cap, the animation, the outlines), the blur helper with a fake library
+(`test_blur.py`), the ask field (`test_ask.py`), the overlay in-process on the offscreen Qt platform
+(`test_qt.py`, `test_ask_qt.py`: the steady opacity, the sprite, the island's windows, the bridge calls,
+the buttons, the mask and the blur re-applied on each shape change), and the processes (the command
+line, one instance, the capture reply over a real socket, startup datagrams, SIGTERM cleanup, the
+wrapper's environment, the bridge). They run in temporary directories and never touch a live overlay.
 
 ## KDE agent: a desktop Pi with an ask field
 
@@ -777,7 +813,7 @@ Answers from the live run: "What is 2+2? Answer in one word." gave `Four` with n
 
 ### Tests
 
-`agent/`: `test_mapping.py` (events to pill messages), `test_pi_command.py` (the command line, the
+`agent/`: `test_mapping.py` (events to pill messages, and the label tables), `test_pi_command.py` (the command line, the
 override), `test_agentd.py` (the daemon with `fake_pi.py` and real sockets), `test_cli.py` (the
 CLI starts a real daemon process). `overlay/test_ask.py` and `test_ask_qt.py` (the panel, offscreen
 Qt). `test/agent-mode.test.mjs` (no bridge in agent mode). None of them reaches the desktop or the

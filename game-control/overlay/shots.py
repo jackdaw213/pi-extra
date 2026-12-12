@@ -63,7 +63,6 @@ class Scene:
         o = self.overlay
         o.clock = self.clock
         o.indicator.clock = self.clock
-        o.pill.clock = self.clock
         o.last_render = self.clock.now
         o.last_activity = self.clock.now
         self.screen = self.app.screens()[0]
@@ -111,16 +110,30 @@ class Scene:
         self.overlay.on_indicator_readable()
 
     def send_pill(self, payload: dict) -> None:
-        """A pill message, applied as the pill socket's notifier would apply it."""
+        """A pill message: sent over pill.sock and read by the overlay's own reader (as the notifier does)."""
         import json
 
-        from protocol import parse_pill
+        sock = self._socket.socket(self._socket.AF_UNIX, self._socket.SOCK_DGRAM)
+        try:
+            sock.sendto(json.dumps(payload).encode(), self.pill_path)
+        finally:
+            sock.close()
+        self.overlay.on_pill_readable()
 
-        message = parse_pill(json.dumps(payload).encode())
-        assert message is not None, payload
-        self.overlay.touch()
-        self.overlay.pill.apply(message, self.clock.now)
-        self.overlay.kick()
+    def settle_island(self) -> None:
+        """Let the window appear and its first hover event arrive, reset the hover (the offscreen pointer may
+        rest over the island), then let the shape and the QML animations (real time) settle."""
+        self.advance(0.3)
+        self.pump(0.3)
+        self.overlay.island_hover(False)
+        self.advance(1.0)
+        self.pump(0.45)
+
+    def island_item(self, name: str):
+        from PySide6.QtCore import QObject
+
+        window = self.overlay.surfaces.live.get(("island", self.screen.name()))
+        return None if window is None else window.findChild(QObject, name)
 
     # -- pictures ---------------------------------------------------------
 
@@ -235,91 +248,117 @@ def render_all(outdir: str) -> list[str]:
     finally:
         scene.close()
 
+    def crop(image, x: int, y: int, w: int, h: int):
+        return image.copy(x, y, w, h)
+
+    def island_picture(scene: Scene, name: str) -> object:
+        """The whole canvas, and the island's strip (centre top) at 1x. QML animations run in real time: wait for them."""
+        scene.pump(0.45)
+        image = picture(scene, name)
+        save(crop(image, 1000, 0, 1440, 620), os.path.join(outdir, name + "-top.png"))
+        written.append(os.path.join(outdir, name + "-top.png"))
+        return image
+
+    # 7. the line: the current action, bold, with the accent dot (the agent works).
     scene = Scene()
     try:
-        # 7. pill: thinking with streamed text and the current step.
-        scene.send_pill({"kind": "status", "state": "thinking", "source": "extension"})
-        scene.send_pill({"kind": "thinking", "text": "The Save dialog is open. Its button is at the bottom right, so I will check the window title first and then click it."})
-        scene.send_pill({"kind": "step", "text": "desktop_script: click Save"})
-        scene.advance(1.0)
-        image = picture(scene, "07-pill-thinking")
-        save(zoom(image, 1320, 20, 800, 200, 2), os.path.join(outdir, "07-pill-thinking-zoom.png"))
-        written.append(os.path.join(outdir, "07-pill-thinking-zoom.png"))
-        scene.advance(3.0)
+        scene.send_pill({"kind": "status", "state": "thinking", "source": "agent"})
+        scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
+        scene.send_pill({"kind": "step", "text": "Searching videos for nether portal", "source": "agent"})
+        scene.settle_island()
+        island_picture(scene, "01-island-line")
+    finally:
+        scene.close()
 
-        # 8. takeover countdown.
-        scene.send_pill({"kind": "takeover", "seconds": 4, "text": "No input detected \u2014 resuming in 4 s", "source": "takeover"})
-        scene.advance(1.0)
-        image = picture(scene, "08-pill-takeover")
-        save(zoom(image, 1320, 20, 800, 200, 2), os.path.join(outdir, "08-pill-takeover-zoom.png"))
-        written.append(os.path.join(outdir, "08-pill-takeover-zoom.png"))
-        scene.send_pill({"kind": "takeover", "seconds": 0, "source": "takeover"})
-        scene.send_pill({"kind": "status", "state": "paused", "source": "extension"})
-        scene.advance(1.0)
-        picture(scene, "08b-pill-paused")
-        scene.advance(3.0)
+    # 8. the line while paused: amber, the countdown of the takeover.
+    scene = Scene()
+    try:
+        scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
+        scene.send_pill({"kind": "step", "text": "Create folder folder4", "source": "agent"})
+        scene.send_pill({"kind": "takeover", "seconds": 4, "source": "takeover"})
+        scene.settle_island()
+        island_picture(scene, "02-island-paused")
+    finally:
+        scene.close()
 
-        # 9. pill idle: after the demo ended, steady, before it fades out (8 s).
-        scene.send_pill({"kind": "status", "state": "done", "source": "extension"})
-        scene.send_pill({"kind": "status", "state": "idle", "source": "extension"})
-        scene.advance(2.0)
-        image = picture(scene, "09-pill-idle")
-        save(zoom(image, 1320, 20, 800, 200, 2), os.path.join(outdir, "09-pill-idle-zoom.png"))
-        written.append(os.path.join(outdir, "09-pill-idle-zoom.png"))
+    # 9. hover: the steps (the last four, the newest at the bottom), play/pause and stop.
+    scene = Scene()
+    try:
+        scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
+        for text in ("Open Dolphin", "Create folder folder4", "Open the folder", "Searching videos for nether portal"):
+            scene.send_pill({"kind": "step", "text": text, "source": "agent"})
+        scene.settle_island()
+        scene.overlay.island_hover(True)
+        scene.advance(1.0)
+        scene.pump(0.3)
+        island_picture(scene, "03-island-expanded")
+        from PySide6.QtCore import Qt as _Qt
+
+        buttons = scene.compose().copy(1940, 0, 110, 44)
+        save(buttons.scaled(440, 176, _Qt.AspectRatioMode.IgnoreAspectRatio, _Qt.TransformationMode.FastTransformation), os.path.join(outdir, "03-island-buttons-zoom.png"))
+        written.append(os.path.join(outdir, "03-island-buttons-zoom.png"))
+    finally:
+        scene.close()
+
+    # 10. an answer: short, then the cap at 35 % of the 1440 px screen (504 px) with the text scrolled inside.
+    scene = Scene()
+    try:
+        scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
+        scene.send_pill({"kind": "ask", "state": "answer", "text": "What is 2+2?", "source": "agent"})
+        scene.send_pill({"kind": "text", "text": "Four.", "source": "agent"})
+        scene.send_pill({"kind": "status", "state": "done", "source": "agent"})
+        scene.settle_island()
+        island_picture(scene, "04-island-answer-short")
     finally:
         scene.close()
 
     scene = Scene()
     try:
-        # 10. the buttons at rest, under the pointer, and pressed (synthetic mouse events).
-        from PySide6.QtCore import QPoint, QPointF, Qt
-        from PySide6.QtGui import QColor, QImage, QPainter
-        from PySide6.QtTest import QTest
-
-        scene.send_pill({"kind": "status", "state": "thinking", "source": "extension"})
-        scene.send_pill({"kind": "step", "text": "desktop_script: click Save"})
-        scene.advance(1.0)
-        key, window = next((k, w) for k, w in scene.windows() if k[0] == "pill")
-        pause = next(item for item in _pill_buttons(window.contentItem()) if item.property("label") == "Pause")
-        centre = pause.mapToScene(QPointF(pause.width() / 2, pause.height() / 2))
-        point = QPoint(int(centre.x()), int(centre.y()))
-        images = []
-        scene.pump(0.2)
+        long_text = "\n".join(
+            f"Line {n}: the video shows how to build the nether portal, step {n} of the guide, with the obsidian frame first."
+            for n in range(1, 41)
+        )
+        scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
+        scene.send_pill({"kind": "ask", "state": "answer", "text": "Find a guide for the nether portal", "source": "agent"})
+        scene.send_pill({"kind": "text", "text": long_text, "source": "agent"})
+        scene.send_pill({"kind": "status", "state": "done", "source": "agent"})
+        scene.settle_island()
+        island_picture(scene, "05-island-answer-cap")
+        flick = scene.island_item("islandAnswer")
+        if flick is not None:
+            flick.setProperty("contentY", 520.0)
         scene.advance(0.3)
-        # The colour changes are QML transitions on real time: wait, do not step the fake clock.
-        QTest.mouseMove(window, point)
-        scene.pump(0.4)
-        images.append(window.grabWindow())
-        QTest.mousePress(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
-        scene.pump(0.4)
-        images.append(window.grabWindow())
-        QTest.mouseRelease(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
-        QTest.mouseMove(window, QPoint(0, 0))
-        scene.pump(0.4)
-        rest = window.grabWindow()
-        # Three rows, 3x: at rest, under the pointer, pressed. The crop is the Pause and Stop area.
-        row_h = 130
-        strip = QImage(510, 3 * row_h, QImage.Format.Format_ARGB32_Premultiplied)
-        strip.fill(QColor(20, 20, 24))
-        painter = QPainter(strip)
-        for row, image in enumerate((rest, images[0], images[1])):
-            painter.drawImage(0, row * row_h + 5, zoom(image, 600, 14, 170, 40, 3))
-        painter.end()
-        save(strip, os.path.join(outdir, "10-pill-buttons.png"))
-        written.append(os.path.join(outdir, "10-pill-buttons.png"))
+        island_picture(scene, "06-island-answer-cap-scrolled")
+    finally:
+        scene.close()
+
+    # 11. the idle line after the answer closed (the last result's title), and the hover that shows it again.
+    scene = Scene()
+    try:
+        scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
+        scene.send_pill({"kind": "ask", "state": "answer", "text": "What is 2+2?", "source": "agent"})
+        scene.send_pill({"kind": "text", "text": "Four.", "source": "agent"})
+        scene.send_pill({"kind": "status", "state": "done", "source": "agent"})
+        scene.settle_island()
+        scene.overlay.island_close()
+        scene.advance(1.0)
+        island_picture(scene, "07-island-idle")
+        scene.overlay.island_hover(True)
+        scene.advance(1.0)
+        island_picture(scene, "08-island-idle-hover")
+    finally:
+        scene.close()
+
+    # 12. the error: a red dot and the short error line.
+    scene = Scene()
+    try:
+        scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
+        scene.send_pill({"kind": "status", "state": "error", "text": "The model returned an error: quota exceeded", "source": "agent"})
+        scene.settle_island()
+        island_picture(scene, "09-island-error")
     finally:
         scene.close()
     return written
-
-
-def _pill_buttons(item) -> list:
-    """Every PillButton (the items with a label) under item."""
-    found = []
-    for child in item.childItems():
-        if child.property("label") is not None and child.property("label") != "":
-            found.append(child)
-        found.extend(_pill_buttons(child))
-    return found
 
 
 if __name__ == "__main__":

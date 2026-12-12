@@ -96,13 +96,13 @@ class AskTests(DaemonCase):
         result = self.ask("bash")
         self.assertEqual(result["tools"], ["bash"])
         self.assertEqual(result["answer"], "There are 3 files.")
-        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "bash: ls /tmp/x" for m in ms)))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "Looking at files" for m in ms)))
 
-    def test_a_desktop_script_shows_its_last_log_line(self):
+    def test_a_desktop_script_shows_its_action_label(self):
+        # The island shows the action label (design section 2); a successful run adds no end line.
         result = self.ask("desktop")
         self.assertEqual(result["tools"], ["desktop_script"])
-        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "desktop_script: KCalc" for m in ms)))
-        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "step two" for m in ms)))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "Using the desktop" for m in ms)))
 
     def test_thinking_is_not_streamed_to_the_pill_and_not_to_the_answer(self):
         # WP3b: the pill shows action steps, not the thinking stream. The answer is still the text.

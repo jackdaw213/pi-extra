@@ -1,7 +1,8 @@
-"""The ask panel in the overlay, on the offscreen Qt platform: its window, its props, the bridge calls.
+"""The ask field in the overlay, on the offscreen Qt platform: its window, its props, the bridge calls.
 
 It runs in this process next to test_qt.py: it reuses the one QGuiApplication (Qt allows one per
-process) and its own temporary runtime and pill directories. No live overlay is touched.
+process) and its own temporary runtime and pill directories. No live overlay is touched. The field
+is the only ask window: the answer is shown by the island.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ os.environ["GAME_CONTROL_OVERLAY_OFFSCREEN"] = "1"
 os.environ.pop("WAYLAND_DISPLAY", None)
 
 import overlay as ov  # noqa: E402
-from scene import PILL_CONTENT, PILL_SHADOW, PILL_TOP  # noqa: E402
+from scene import ISLAND_GAP  # noqa: E402
 
 
 def pump(app, seconds: float) -> None:
@@ -58,7 +59,9 @@ class AskPanelQtTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.overlay.ask = ov.AskPanel(self.overlay.clock)
+        self.overlay.island = ov.Island(measure=ov.make_measure())
         self.overlay.surfaces.clear()
+        self.overlay.island.set_hover(False, self.overlay.clock())
         pump(self.app, 0.05)
         self.listener.setblocking(False)
         while True:  # drop events from earlier tests
@@ -85,13 +88,32 @@ class AskPanelQtTest(unittest.TestCase):
         data, _ = self.listener.recvfrom(4096)
         return json.loads(data)
 
-    def test_the_panel_appears_under_the_pill_with_the_field_open(self):
+    def test_the_field_appears_under_the_island_with_the_keyboard(self):
         self.send_pill({"kind": "ask", "state": "open"})
         self.assertEqual(len(self.ask_keys()), 1)
         window = self.ask_window()
         self.assertIsNotNone(window)
         self.assertTrue(window.property("editing"))
-        self.assertEqual(window.property("marginTop"), PILL_TOP + PILL_SHADOW + PILL_CONTENT[1])
+        # No island yet: the field sits just under the screen's top edge.
+        self.assertEqual(window.property("marginTop"), round(ISLAND_GAP))
+
+    def test_the_field_is_under_the_island_when_the_island_shows(self):
+        self.send_pill({"kind": "status", "state": "thinking"})
+        self.send_pill({"kind": "step", "text": "Open Dolphin"})
+        # The offscreen pointer may rest over the island: the hover handler then reports it. Not this test's concern.
+        self.overlay.island_hover(False)
+        self.send_pill({"kind": "ask", "state": "open"})
+        island = self.overlay.surfaces.live[("island", self.overlay.app.screens()[0].name())]
+        self.assertEqual(island.property("headline"), "Open Dolphin")
+        for _ in range(100):  # the island shrinks back from the hover: wait until its shape settles
+            self.overlay.render()
+            pump(self.app, 0.02)
+            if not self.overlay.island.busy(self.overlay.clock()):
+                break
+        self.assertEqual(
+            self.ask_window().property("marginTop"),
+            round(self.overlay.island.frame(self.overlay.clock()).shape_h + ISLAND_GAP),
+        )
 
     def test_enter_sends_the_question_and_releases_the_field(self):
         self.send_pill({"kind": "ask", "state": "open"})
@@ -99,11 +121,9 @@ class AskPanelQtTest(unittest.TestCase):
         pump(self.app, 0.05)
         self.overlay.render()
         self.assertEqual(self.received_event(), {"event": "ask", "text": "2+2"})
-        window = self.ask_window()
-        self.assertIsNotNone(window, "the answer stays visible after Enter")
-        self.assertFalse(window.property("editing"))
+        self.assertEqual(self.ask_keys(), [], "the field closes; the island shows the answer")
 
-    def test_typing_in_the_field_reaches_the_panel_state(self):
+    def test_typing_in_the_field_restarts_the_idle_timer(self):
         self.send_pill({"kind": "ask", "state": "open"})
         before = self.overlay.ask.touched
         time.sleep(0.01)
@@ -111,7 +131,7 @@ class AskPanelQtTest(unittest.TestCase):
         self.assertGreater(self.overlay.ask.touched, before)
         self.assertTrue(self.overlay.ask.editing)
 
-    def test_esc_hides_the_panel_and_tells_the_agent(self):
+    def test_esc_hides_the_field_and_tells_the_agent(self):
         self.send_pill({"kind": "ask", "state": "open"})
         self.overlay.bridge.qobject.askHide()
         pump(self.app, 0.05)
@@ -119,23 +139,31 @@ class AskPanelQtTest(unittest.TestCase):
         self.assertEqual(self.received_event(), {"event": "ask_hide"})
         self.assertEqual(self.ask_keys(), [])
 
-    def test_the_answer_and_the_question_reach_the_window(self):
+    def test_the_field_takes_no_answer_text(self):
         self.send_pill({"kind": "ask", "state": "answer", "text": "What is 2+2?"})
+        self.assertEqual(self.ask_keys(), [], "an answer closes the field, it is never shown here")
         self.send_pill({"kind": "text", "text": "Four."})
-        window = self.ask_window()
-        self.assertIsNotNone(window)
-        self.assertEqual(window.property("question"), "What is 2+2?")
-        self.assertEqual(window.property("answer"), "Four.")
-        self.assertFalse(window.property("editing"))
+        self.assertEqual(self.ask_keys(), [])
 
     def test_the_answer_state_takes_no_keyboard(self):
+        self.send_pill({"kind": "ask", "state": "open"})
         self.send_pill({"kind": "ask", "state": "answer", "text": "q"})
-        self.assertFalse(self.ask_window().property("editing"))
+        self.assertEqual(self.ask_keys(), [])
 
     def test_the_panel_closes_when_the_daemon_says_so(self):
-        self.send_pill({"kind": "ask", "state": "answer", "text": "q"})
+        self.send_pill({"kind": "ask", "state": "open"})
         self.send_pill({"kind": "ask", "state": "close"})
         self.assertEqual(self.ask_keys(), [])
+
+    def test_the_field_has_the_panel_size_and_its_outline_is_the_region(self):
+        self.send_pill({"kind": "ask", "state": "open"})
+        window = self.ask_window()
+        self.assertEqual(window.property("width"), ov.ASK_PANEL_W)
+        self.assertEqual(window.property("height"), ov.ASK_PANEL_H)
+        key = ("ask", self.overlay.app.screens()[0].name())
+        self.assertIn(key, self.overlay._masks)
+        xs = [x for x, _y in self.overlay._masks[key]]
+        self.assertEqual((min(xs), max(xs)), (0, ov.ASK_PANEL_W))
 
 
 if __name__ == "__main__":

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""game-control overlay: a drop-in for computer-use-linux-indicator, plus the Pi status pill.
+"""game-control overlay: a drop-in for computer-use-linux-indicator, plus the Dynamic Island.
 
 Indicator (the upstream protocol, see protocol.py and capture.py): the same socket, the same
 capture lock and acknowledgement, the same cursor, click ripple, keycaps and typing line, with
 no upstream "is using your computer" pill. Click-through everywhere.
 
-Pill (the shared contract, PLAN-desktop-agent.md): top centre, from $GAME_CONTROL_PILL_DIR/pill.sock.
-Stop and Pause/Resume are the only clickable parts. Their events go to pill-events.sock.
+The island (DESIGN-dynamic-island.md, the shared contract in PLAN-desktop-agent.md): top centre, from
+$GAME_CONTROL_PILL_DIR/pill.sock. Its shape follows what it shows (scene.Island). Only its rectangle
+takes the pointer (the window mask), the play/pause, stop and close buttons send their events to
+pill-events.sock, and KWin blurs it behind (blur.py).
 
 Both are hidden while a server captures the screen, when idle, and the process exits after
 ten idle minutes. One instance runs per session (lock file).
@@ -74,16 +76,19 @@ from scene import (  # noqa: E402
     CURSOR_SIZE,
     EDGE,
     EXIT_AFTER_IDLE,
-    PILL_BUBBLE_GAP,
-    PILL_CONTENT,
-    PILL_SHADOW,
-    PILL_TOP,
+    ISLAND_CAP_FRACTION,
+    ISLAND_GAP,
+    ISLAND_RADIUS,
+    ISLAND_SHADOW,
+    ISLAND_WINDOW_W,
     Indicator,
-    Pill,
+    Island,
     Rect,
     bounding_box,
     output_index,
+    rounded_outline,
 )
+from blur import BlurBehind, kde_session_env  # noqa: E402
 from scene_guide import (  # noqa: E402
     CARD_GAP,
     CARD_HEIGHT,
@@ -93,6 +98,11 @@ from scene_guide import (  # noqa: E402
     Pip,
 )
 from sprite import SPRITE_SCALE, cursor_sprite  # noqa: E402
+
+# The ask field: one line of text, 640 px wide like the island's line, with the panel's corners.
+ASK_PANEL_W = 640
+ASK_PANEL_H = 66
+ISLAND_TEXT_PX = 18
 
 OFFSCREEN_ENV = "GAME_CONTROL_OVERLAY_OFFSCREEN"
 LAYER_SHELL_MISSING = "Failed to initialize layer-shell integration"
@@ -120,7 +130,6 @@ class Spec:
     screen: object
     initial: dict = field(default_factory=dict)
     props: dict = field(default_factory=dict)
-    mask: Optional[tuple[int, int, int, int]] = None
 
 
 class Surfaces:
@@ -169,12 +178,6 @@ class Surfaces:
         if window is None:
             self.log(f"could not create {spec.kind}: {component.errorString()}")
             return None
-        if spec.mask is not None:
-            from PySide6.QtCore import QRect
-            from PySide6.QtGui import QRegion
-
-            x, y, w, h = spec.mask
-            window.setMask(QRegion(QRect(x, y, w, h)))
         window.setVisible(True)
         self.live[key] = window
         self.cache[key] = {}
@@ -284,7 +287,7 @@ def make_sprite_provider():
 
 
 class Bridge:
-    """The QObject that QML calls: the pill's buttons send their events through here."""
+    """The QObject that QML calls: the island's hover and buttons, and the ask field, go through here."""
 
     def __init__(
         self,
@@ -292,6 +295,10 @@ class Bridge:
         ask_submit: Optional[Callable[[str], None]] = None,
         ask_hide: Optional[Callable[[], None]] = None,
         ask_touch: Optional[Callable[[], None]] = None,
+        island_hover: Optional[Callable[[bool], None]] = None,
+        island_close: Optional[Callable[[], None]] = None,
+        island_toggle: Optional[Callable[[], None]] = None,
+        island_stop: Optional[Callable[[], None]] = None,
     ) -> None:
         from PySide6.QtCore import QObject, Slot
 
@@ -299,6 +306,26 @@ class Bridge:
             @Slot(str)
             def pillEvent(self, name: str) -> None:  # noqa: N802 (QML name)
                 send(name)
+
+            @Slot(bool)
+            def islandHover(self, hovered: bool) -> None:  # noqa: N802 (QML name)
+                if island_hover is not None:
+                    island_hover(hovered)
+
+            @Slot()
+            def islandClose(self) -> None:  # noqa: N802 (QML name)
+                if island_close is not None:
+                    island_close()
+
+            @Slot()
+            def islandToggle(self) -> None:  # noqa: N802 (QML name)
+                if island_toggle is not None:
+                    island_toggle()
+
+            @Slot()
+            def islandStop(self) -> None:  # noqa: N802 (QML name)
+                if island_stop is not None:
+                    island_stop()
 
             @Slot(str)
             def askSubmit(self, text: str) -> None:  # noqa: N802 (QML name)
@@ -328,8 +355,14 @@ class Overlay:
         self.app = app
         self.clock = time.monotonic
         self.indicator = Indicator(self.clock)
-        self.pill = Pill(self.clock)
+        self.island = Island(measure=make_measure())
         self.ask = AskPanel(self.clock)
+        self.blur = BlurBehind(self.log, session_ok=self.blur_session_ok)
+        self.blur.check()
+        # The windows' input and blur regions (rounded outlines in window coordinates), set per frame.
+        self._masks: dict[tuple, list[tuple[float, float]]] = {}
+        self._regions: dict[tuple, tuple[object, tuple]] = {}
+        self._island_bottom = 0.0
         self.cards = Cards(self.clock)
         self.pip = Pip()
         # The picture-in-picture window lives outside Surfaces: a capture hides it, it does not restart it.
@@ -351,13 +384,22 @@ class Overlay:
         self.events_sock.setblocking(False)
 
         self.engine = QQmlEngine()
-        self.bridge = Bridge(self.send_pill_event, self.ask_submit, self.ask_dismiss, self.ask_touch)
+        self.bridge = Bridge(
+            self.send_pill_event,
+            self.ask_submit,
+            self.ask_dismiss,
+            self.ask_touch,
+            self.island_hover,
+            self.island_close,
+            self.island_toggle,
+            self.island_stop,
+        )
         self.engine.rootContext().setContextProperty("overlay", self.bridge.qobject)
         self.sprites = make_sprite_provider()
         self.engine.addImageProvider("sprite", self.sprites)
         here = os.path.join(HERE, "qml")
         self.components = {}
-        for name in ("Edge", "Cursor", "Bubble", "Pill", "AskPanel", "Cards", "Pip"):
+        for name in ("Edge", "Cursor", "Bubble", "Island", "AskPanel", "Cards", "Pip"):
             component = QQmlComponent(self.engine, QUrl.fromLocalFile(os.path.join(here, f"{name}.qml")))
             if component.isError():
                 raise RuntimeError(f"{name}.qml: " + "; ".join(e.toString() for e in component.errors()))
@@ -402,7 +444,7 @@ class Overlay:
 
     def ask_submit(self, text: str) -> None:
         """Enter in the ask field: the keyboard goes back at once, the question goes to the agent."""
-        self.ask.submitted(text, self.clock())
+        self.ask.submitted(self.clock())
         self._send_event(encode_ask(text))
         self.kick()
 
@@ -415,6 +457,29 @@ class Overlay:
         self.ask.dismissed()
         self._send_event(encode_ask_hide())
         self.kick()
+
+    def island_hover(self, hovered: bool) -> None:
+        """The pointer entered or left the island (its rectangle only)."""
+        self.island.set_hover(hovered, self.clock())
+        self.kick()
+
+    def island_close(self) -> None:
+        """The close mark: the answer closes into the idle line."""
+        self.island.close_answer()
+        self.kick()
+
+    def island_toggle(self) -> None:
+        """Play/pause: the event the island's state asks for, shown at once."""
+        self._send_event(encode_event(self.island.toggle_pause()))
+        self.kick()
+
+    def island_stop(self) -> None:
+        self._send_event(encode_event("stop"))
+        self.kick()
+
+    def blur_session_ok(self) -> bool:
+        """KWin blurs a KDE session on Wayland or X11. The offscreen platform is never one."""
+        return self.app.platformName() in ("wayland", "xcb") and kde_session_env(os.environ)
 
     def on_indicator_readable(self) -> None:
         while True:
@@ -454,7 +519,7 @@ class Overlay:
             if message is None:
                 continue
             self.touch()
-            self.pill.apply(message, self.clock())
+            self.island.apply(message, self.clock())
             self.ask.apply(message, self.clock())
             self.cards.apply(message, self.clock())
             self.pip.apply(message)
@@ -493,8 +558,8 @@ class Overlay:
         """One frame: advance the animations, then make the windows match the state."""
         now = self.clock()
         self.indicator.tick(now)
-        self.pill.tick(now, now - self.last_render)
-        if self.ask.tick(now, self.pill_busy()) == "edit-expired":
+        self.island.tick(now, now - self.last_render)
+        if self.ask.tick(now) == "edit-expired":
             self._send_event(encode_ask_hide())
         self.cards.tick(now)
         self.last_render = now
@@ -509,13 +574,14 @@ class Overlay:
         if self.surfaces.sync(specs):
             self.gate.note_removed(now)
         self.surfaces.collect()
+        self.apply_regions()
         self.sync_pip(outs, hidden=False)
         if _FATAL["reason"]:
             self.log(_FATAL["reason"])
             self.surfaces.clear()
             self.app.exit(1)
             return
-        busy = self.indicator.busy(now) or self.pill.busy(now) or self.ask.visible
+        busy = self.indicator.busy(now) or self.island.busy(now) or self.ask.visible
         self.kick(FRAME_BUSY_MS if busy else FRAME_REST_MS)
 
     def pip_output(self, outs: list[tuple[object, Rect]]) -> Optional[int]:
@@ -546,14 +612,56 @@ class Overlay:
                 self.pip_window.setProperty(name, value)
                 self.pip_props[name] = value
 
-    def pill_busy(self) -> bool:
-        """The agent works (the pill shows thinking, acting or paused): the answer panel stays up."""
-        return self.pill.effective_state(self.clock()) in ("thinking", "acting", "paused")
+    def island_output(self, outs: list[tuple[object, Rect]], cursor: Optional[tuple[float, float]]) -> int:
+        """The output of the island, the field and the cards: the one under the cursor, else the first."""
+        if cursor is None or not outs:
+            return 0
+        return output_index(cursor, [rect for _screen, rect in outs]) or 0
+
+    def cards_top(self) -> int:
+        """The top edge of the cards strip: under the island's bottom edge, with a gap."""
+        return round(self._island_bottom + CARDS_GAP)
+
+    def apply_regions(self) -> None:
+        """Each shaped window's input region and blur region: its current rounded outline."""
+        for key, points in self._masks.items():
+            window = self.surfaces.live.get(key)
+            if window is not None:
+                self.set_region(key, window, points)
+
+    def set_region(self, key: tuple, window, points: list[tuple[float, float]]) -> None:
+        """Only this outline takes the pointer; KWin blurs behind it. Set again only when it changes."""
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QPolygon, QRegion
+
+        ints = tuple((round(x), round(y)) for x, y in points)
+        cached = self._regions.get(key)
+        if cached is not None and cached[0] is window and cached[1] == ints:
+            return
+        region = QRegion(QPolygon([QPoint(x, y) for x, y in ints]))
+        window.setMask(region)
+        if self.blur.available:
+            import shiboken6
+
+            self.blur.apply(shiboken6.getCppPointer(window)[0], shiboken6.getCppPointer(region)[0])
+        self._regions[key] = (window, ints)
 
     def build_specs(self, now: float, outs: list[tuple[object, Rect]]) -> dict[tuple, Spec]:
         specs: dict[tuple, Spec] = {}
         rects = [rect for _screen, rect in outs]
         frame = self.indicator.frame(now)
+        self._masks = {}
+        island_index = self.island_output(outs, frame.cursor)
+        island = None
+        cap = 0
+        if outs:
+            _screen, output = outs[island_index]
+            cap = round(output.h * ISLAND_CAP_FRACTION)
+            self.island.set_cap(cap)
+            island = self.island.frame(now)
+        shown = island is not None and island.presence > 0.001
+        # Under the island (flush with the screen's top edge): what sits below it follows its bottom.
+        self._island_bottom = island.shape_h if shown else 0.0
         if frame.active and outs:
             for screen, rect in outs:
                 for side in SIDES:
@@ -614,7 +722,7 @@ class Overlay:
                 screen_rect = rects[index]
                 anchor = (
                     screen_rect.x + (screen_rect.w - BUBBLE_SIZE[0]) / 2,
-                    screen_rect.y + PILL_TOP + PILL_SHADOW + PILL_CONTENT[1] + PILL_BUBBLE_GAP,
+                    screen_rect.y + self._island_bottom + ISLAND_GAP,
                 )
             screen, rect = outs[index]
             left = round(_clamp(anchor[0] - rect.x, 0, rect.w - BUBBLE_SIZE[0]))
@@ -635,9 +743,8 @@ class Overlay:
                 },
             )
         if self.cards.visible and outs:
-            # The cards strip sits under the pill, centred on the pill's output. Never in the middle.
-            index = output_index(frame.cursor, rects) if frame.cursor is not None else 0
-            screen, rect = outs[index]
+            # The cards strip sits under the island, centred on the island's output. Never in the middle.
+            screen, rect = outs[island_index]
             card_width, strip = self.cards.layout(rect.w)
             left = round(max(0.0, (rect.w - strip) / 2))
             top = self.cards_top()
@@ -656,16 +763,14 @@ class Overlay:
                 },
             )
         if self.ask.visible and outs:
-            # The ask panel sits under the pill, on the same output, with the pill's margins. With
-            # the cards strip up, the panel goes under the strip.
-            index = output_index(frame.cursor, rects) if frame.cursor is not None else 0
-            screen, rect = outs[index]
-            panel_width = PILL_CONTENT[0] + 2 * PILL_SHADOW
-            left = round((rect.w - panel_width) / 2)
-            top = PILL_TOP + PILL_SHADOW + PILL_CONTENT[1]
+            # The field sits under the island (or under the cards strip when that shows), centred.
+            screen, rect = outs[island_index]
+            left = round((rect.w - ASK_PANEL_W) / 2)
             if self.cards.visible:
                 top = self.cards_top() + CARD_HEIGHT + CARDS_GAP
-            ask = self.ask.frame(self.pill_busy())
+            else:
+                top = round(self._island_bottom + ISLAND_GAP)
+            ask = self.ask.frame()
             specs[("ask", screen.name())] = Spec(
                 "AskPanel.qml",
                 screen,
@@ -674,41 +779,50 @@ class Overlay:
                     "marginTop": top,
                     "marginLeft": left,
                     "editing": ask.editing,
-                    "question": ask.question,
-                    "answer": ask.answer,
-                    "busy": ask.busy,
+                    "blurred": self.blur.available,
                     "tint": _hex(PILL_PINK),
                 },
             )
-        pill = self.pill.frame(now)
-        if pill.presence > 0.001 and outs:
-            # The pill sits on the output the agent works on, else the first output.
-            index = output_index(frame.cursor, rects) if frame.cursor is not None else 0
-            screen, rect = outs[index]
-            left = round((rect.w - (PILL_CONTENT[0] + 2 * PILL_SHADOW)) / 2)
-            specs[("pill", screen.name())] = Spec(
-                "Pill.qml",
+            self._masks[("ask", screen.name())] = rounded_outline(0, 0, ASK_PANEL_W, ASK_PANEL_H, ISLAND_RADIUS, ISLAND_RADIUS)
+        if shown:
+            # The island: a window as wide as its widest shape, centred on the output, flush with the top.
+            screen, rect = outs[island_index]
+            window_w = round(ISLAND_WINDOW_W)
+            window_h = round(cap + ISLAND_SHADOW)
+            left = round((rect.w - window_w) / 2)
+            specs[("island", screen.name())] = Spec(
+                "Island.qml",
                 screen,
-                initial={"marginTop": PILL_TOP, "marginLeft": left},
+                initial={"marginTop": 0, "marginLeft": left, "winWidth": window_w, "winHeight": window_h},
                 props={
-                    "marginTop": PILL_TOP,
+                    "marginTop": 0,
                     "marginLeft": left,
-                    "presence": pill.presence,
-                    "pillState": pill.state,
-                    "paused": pill.paused,
-                    "stream": pill.stream,
-                    "step": pill.step,
-                    "note": pill.note,
-                    "takeover": pill.takeover,
+                    "winWidth": window_w,
+                    "winHeight": window_h,
+                    "presence": island.presence,
+                    "shapeW": island.shape_w,
+                    "shapeH": island.shape_h,
+                    "targetW": island.target_w,
+                    "mode": island.mode,
+                    "expanded": island.expanded,
+                    "headline": island.headline,
+                    "dot": island.dot,
+                    "bold": island.bold,
+                    "rows": list(island.rows),
+                    "stepSerial": island.step_serial,
+                    "answer": island.answer,
+                    "closable": island.close,
+                    "paused": island.paused,
+                    "running": island.active,
+                    "blurred": self.blur.available,
                     "tint": _hex(PILL_PINK),
                 },
-                mask=(int(PILL_SHADOW), int(PILL_SHADOW), int(PILL_CONTENT[0]), int(PILL_CONTENT[1])),
+            )
+            x0 = (window_w - island.shape_w) / 2
+            self._masks[("island", screen.name())] = rounded_outline(
+                x0, 0, island.shape_w, island.shape_h, 0, ISLAND_RADIUS
             )
         return specs
-
-    def cards_top(self) -> int:
-        """The top edge of the cards strip: under the pill's body, with a gap."""
-        return PILL_TOP + PILL_SHADOW + PILL_CONTENT[1] + CARDS_GAP
 
     def check_exit(self) -> None:
         """Exit after ten idle minutes, when nothing is on screen and no pill is active."""
@@ -719,7 +833,7 @@ class Overlay:
         if (
             self.surfaces.count() == 0
             and not self.indicator.active
-            and self.pill.presence <= 0.001
+            and self.island.presence <= 0.001
             and not self.ask.visible
             and not self.pip.active
             and not self.gate.suspended
@@ -740,6 +854,24 @@ class Overlay:
             except OSError:
                 pass
         self.gate.close()
+
+
+def make_measure():
+    """The island's text measure: the wrapped size of a text, with the font the QML text uses."""
+    from PySide6.QtCore import QRect, Qt
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    font = QFont()
+    font.setPixelSize(ISLAND_TEXT_PX)
+    metrics = QFontMetrics(font)
+
+    def measure(text: str, width: float) -> tuple[float, float]:
+        if not text:
+            return 0.0, 0.0
+        rect = metrics.boundingRect(QRect(0, 0, int(width), 1_000_000), int(Qt.TextFlag.TextWordWrap), text)
+        return float(rect.width()), float(rect.height())
+
+    return measure
 
 
 def _take_instance_lock(runtime: str) -> Optional[int]:

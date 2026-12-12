@@ -12,7 +12,7 @@ takeover countdown, and how present it is (fade in and out).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional, Sequence
 
 from protocol import IndicatorEvent, PillMessage, agent_color
@@ -35,18 +35,8 @@ BUBBLE_SIZE = (460, 48)
 TEXT_LIMIT = 64
 TYPED_TAIL = 40
 
-# Pill timings and geometry (ours).
-PILL_IDLE_HIDE = 8.0
-PILL_TERMINAL_HIDE = 15.0
+# The island's stale time: a run that sends nothing for this long is no longer shown as working.
 PILL_STALE = 600.0
-PILL_STREAM_LIMIT = 1_200
-PILL_STEP_LIMIT = 200
-PILL_CONTENT = (760.0, 160.0)
-PILL_SHADOW = 14.0
-PILL_TOP = 28.0
-PILL_BUBBLE_GAP = 8.0
-PILL_ACTIVE = ("thinking", "acting", "paused")
-PILL_TERMINAL = ("done", "error", "stopped")
 
 
 @dataclass(frozen=True)
@@ -298,100 +288,433 @@ def _typed_tail(text: str) -> str:
         return text
     return "…" + text[-TYPED_TAIL:]
 
+# ---------------------------------------------------------------------------------------------
+# The Dynamic Island (DESIGN-dynamic-island.md). One surface at the top centre. Its shape follows
+# what it shows: the current action (Line), the last steps (Line, on hover), the answer (after the
+# agent is done: up to a cap, then it scrolls), and the idle line with the last result's title
+# (after the answer closes; hover shows the answer again). Thinking is never shown, and text is
+# collected silently: it appears when the agent is done.
+
+HIDDEN = "hidden"
+LINE = "line"
+ANSWER = "answer"
+IDLE = "idle"
+ERROR = "error"
+
+ISLAND_LINE_W = 640.0
+ISLAND_LINE_H = 36.0
+ISLAND_ANSWER_W = 900.0
+ISLAND_SIDE = 16.0  # transparent window margin on each side of the widest shape
+ISLAND_SHADOW = 16.0  # transparent window margin under the island (its shadow)
+ISLAND_WINDOW_W = ISLAND_ANSWER_W + 2 * ISLAND_SIDE
+ISLAND_GAP = 8.0  # between the island and what sits under it (cards, the field, the keycap line)
+ISLAND_CAP_FRACTION = 0.35
+ISLAND_CAP_DEFAULT = 504.0
+ISLAND_TEXT_PAD = 20.0
+ISLAND_BODY_TOP = 8.0
+ISLAND_BODY_BOTTOM = 12.0
+ISLAND_RADIUS = 16.0
+ISLAND_LIST_ROWS = 4
+ISLAND_ROW_H = 24.0
+ISLAND_LIST_PAD = 10.0
+ISLAND_STEP_KEEP = 5
+ISLAND_STEP_CHARS = 200
+ISLAND_TEXT_CHARS = 20_000
+ISLAND_TITLE_CHARS = 120
+ISLAND_ERROR_CHARS = 160
+ISLAND_SHAPE_S = 0.2
+ISLAND_ERROR_HOLD = 15.0
+ISLAND_HOLD_BASE = 8.0
+ISLAND_HOLD_PER_LINE = 1.0
+ISLAND_HOLD_MAX = 30.0
+ISLAND_LINE_PX = 22.0
+ISLAND_CHAR_PX = 9.0
+ISLAND_ACTIVE = ("thinking", "acting", "paused")
+ISLAND_LIST_OPACITY = (0.15, 0.35, 0.60, 1.00)
+
+Measure = Callable[[str, float], tuple[float, float]]
+
+
+def estimate_measure(text: str, width: float) -> tuple[float, float]:
+    """A text size without Qt (tests and the default): about 9 px a character, 22 px a line."""
+    per_line = max(1.0, width / ISLAND_CHAR_PX)
+    lines = sum(max(1, math.ceil(len(part) / per_line)) for part in text.split("\n"))
+    return min(width, len(text) * ISLAND_CHAR_PX), lines * ISLAND_LINE_PX
+
+
+def rounded_outline(
+    x: float, y: float, w: float, h: float, top: float, bottom: float, arc: int = 6
+) -> list[tuple[float, float]]:
+    """Points around a rectangle with rounded corners (radius `top` above, `bottom` below; 0 = square).
+
+    Clockwise from the top-left corner. Used for the input region and the blur region of a surface.
+    """
+    tl = min(top, w / 2, h / 2)
+    tr = tl
+    bl = min(bottom, w / 2, h / 2)
+    br = bl
+
+    def fan(cx: float, cy: float, r: float, a0: float, a1: float) -> list[tuple[float, float]]:
+        return [
+            (cx + r * math.cos(a0 + (a1 - a0) * i / arc), cy + r * math.sin(a0 + (a1 - a0) * i / arc))
+            for i in range(arc + 1)
+        ]
+
+    points: list[tuple[float, float]] = []
+    if tl > 0:
+        points += fan(x + tl, y + tl, tl, math.pi, 1.5 * math.pi)
+    else:
+        points.append((x, y))
+    if tr > 0:
+        points += fan(x + w - tr, y + tr, tr, 1.5 * math.pi, 2 * math.pi)
+    else:
+        points.append((x + w, y))
+    if br > 0:
+        points += fan(x + w - br, y + h - br, br, 0.0, 0.5 * math.pi)
+    else:
+        points.append((x + w, y + h))
+    if bl > 0:
+        points += fan(x + bl, y + h - bl, bl, 0.5 * math.pi, math.pi)
+    else:
+        points.append((x, y + h))
+    return points
+
+
+class Shape:
+    """A width and height that move to a target over ISLAND_SHAPE_S with an ease-out (cubic)."""
+
+    def __init__(self, width: float, height: float) -> None:
+        self.from_w, self.from_h = width, height
+        self.to_w, self.to_h = width, height
+        self.start: Optional[float] = None
+
+    def value(self, now: float) -> tuple[float, float]:
+        if self.start is None or now - self.start >= ISLAND_SHAPE_S - 1e-6:
+            return self.to_w, self.to_h
+        t = _clamp((now - self.start) / ISLAND_SHAPE_S, 0.0, 1.0)
+        eased = 1.0 - (1.0 - t) ** 3
+        return (
+            self.from_w + (self.to_w - self.from_w) * eased,
+            self.from_h + (self.to_h - self.from_h) * eased,
+        )
+
+    def aim(self, width: float, height: float, now: float) -> None:
+        if (width, height) == (self.to_w, self.to_h):
+            return
+        self.from_w, self.from_h = self.value(now)
+        self.to_w, self.to_h = width, height
+        self.start = now
+
+    def settled(self, now: float) -> bool:
+        return self.start is None or now - self.start >= ISLAND_SHAPE_S - 1e-6
+
 
 @dataclass
-class PillFrame:
-    presence: float
-    state: str
-    paused: bool
-    stream: str
-    step: str
-    note: str
-    takeover: int
-    busy: bool
+class IslandFrame:
+    """What the island shows at one instant. The shape is the animated size; target_* is where it goes."""
+
+    presence: float = 0.0
+    mode: str = LINE
+    expanded: bool = False
+    headline: str = ""
+    dot: str = "accent"
+    bold: bool = True
+    rows: list[str] = field(default_factory=list)
+    answer: str = ""
+    close: bool = False
+    paused: bool = False
+    active: bool = False
+    step_serial: int = 0
+    target_w: float = ISLAND_LINE_W
+    target_h: float = ISLAND_LINE_H
+    shape_w: float = ISLAND_LINE_W
+    shape_h: float = ISLAND_LINE_H
+    busy: bool = False
 
 
-class Pill:
-    """The status pill: what Pi reports, and when the pill is on screen."""
+class Island:
+    """What the island shows, how big it is and whether it is on screen. Pure: no Qt.
 
-    def __init__(self, clock: Clock) -> None:
-        self.clock = clock
-        self.state = ""
-        self.state_at: Optional[float] = None
-        self.stream = ""
-        self.step = ""
-        self.note = ""
+    `measure(text, width)` gives a text's (width, height) when wrapped at `width`. The overlay passes
+    the real font's metrics; the default estimates them.
+    """
+
+    def __init__(self, measure: Optional[Measure] = None) -> None:
+        self.measure = measure or estimate_measure
+        self.phase = HIDDEN
+        self.status = ""
         self.takeover = 0
+        self.error = ""
+        self.error_until: Optional[float] = None
+        self.steps: list[str] = []
+        self.step_serial = 0
+        self.question = ""
+        self.answer = ""
+        self.title = ""
+        self.hovered = False
+        self.closes_at: Optional[float] = None
+        self.cap_h = ISLAND_CAP_DEFAULT
         self.last_message_at: Optional[float] = None
         self.presence = 0.0
-        self.source = ""
+        self.shape = Shape(ISLAND_LINE_W, ISLAND_LINE_H)
+        self._shown: Optional[IslandFrame] = None
+        self._sizes: dict[tuple[str, int], tuple[float, float]] = {}
+
+    # -- inputs -------------------------------------------------------------
 
     def apply(self, message: PillMessage, now: float) -> None:
+        """One pill message. Kinds the island does not show (thinking, cards, pip) are ignored."""
         self.last_message_at = now
-        self.source = message.source
-        if message.kind == "status":
-            if message.state != self.state:
-                self.state = message.state
-                self.state_at = now
-            self.note = message.text[:PILL_STEP_LIMIT]
-            # A new state ends a takeover countdown (the watcher sends "acting" on resume).
-            if message.state != "paused":
-                self.takeover = 0
-        elif message.kind in ("thinking", "text"):
-            self.stream = (self.stream + message.text)[-PILL_STREAM_LIMIT:]
+        if message.kind == "clear":
+            self.reset()
+        elif message.kind == "status":
+            self._status(message.state, message.text, now)
         elif message.kind == "step":
-            self.step = message.text.strip()[:PILL_STEP_LIMIT]
+            self._step(message.text)
+        elif message.kind == "text":
+            self.answer = (self.answer + message.text)[-ISLAND_TEXT_CHARS:]
         elif message.kind == "takeover":
-            self.takeover = message.seconds
-        elif message.kind == "clear":
-            self.stream = ""
-            self.step = ""
-            self.note = ""
+            self._takeover(message.seconds)
+        elif message.kind == "ask" and message.state == "answer" and message.text.strip():
+            self.question = message.text.strip()[:ISLAND_TITLE_CHARS]
+
+    def reset(self) -> None:
+        """A new session (kde-agent new) or a new turn: nothing is left to show."""
+        self.phase = HIDDEN
+        self.status = ""
+        self.takeover = 0
+        self.error = ""
+        self.error_until = None
+        self.steps = []
+        self.question = ""
+        self.answer = ""
+        self.title = ""
+        self.closes_at = None
+
+    def set_hover(self, hovered: bool, now: float) -> None:
+        if hovered == self.hovered:
+            return
+        self.hovered = hovered
+        if not hovered and self.phase == ANSWER:
+            self.closes_at = now + self._hold()
+
+    def close_answer(self) -> None:
+        """The close mark: the answer closes into the idle line."""
+        if self.phase == ANSWER:
+            self.phase = IDLE
+            self.closes_at = None
+        self.hovered = False
+
+    def toggle_pause(self) -> str:
+        """The play/pause button: returns the event to send ("pause" or "resume") and shows it at once."""
+        if self._paused_view():
+            self.status = "thinking"
             self.takeover = 0
+            return "resume"
+        self.status = "paused"
+        return "pause"
 
-    def effective_state(self, now: float) -> str:
-        """The state, or idle when nothing came for a long time (a Pi that died mid-turn)."""
-        if self.last_message_at is not None and now - self.last_message_at > PILL_STALE:
-            return "idle"
-        if self.takeover > 0:
-            return "paused"  # the operator has the input; the countdown runs
-        return self.state
+    def set_cap(self, height: float) -> None:
+        """The answer cap: 35 % of the screen height of the output the island is on."""
+        self.cap_h = max(ISLAND_LINE_H * 3, float(height))
 
-    def wants_visible(self, now: float) -> bool:
-        if self.takeover > 0:
-            return True
-        if self.state_at is None:
-            return False
-        state = self.effective_state(now)
-        since = now - self.state_at
-        if state in PILL_ACTIVE:
-            return True
-        if state in PILL_TERMINAL:
-            return since < PILL_TERMINAL_HIDE
-        if state == "idle":
-            return since < PILL_IDLE_HIDE
-        return False
+    def _status(self, state: str, text: str, now: float) -> None:
+        if state in ISLAND_ACTIVE:
+            if state != "paused":
+                self.takeover = 0  # a new state ends a takeover countdown
+            self.status = state
+            self.error_until = None
+            if self.phase != LINE:
+                # A new run: its steps and text start empty.
+                self.phase = LINE
+                self.closes_at = None
+                self.steps = []
+                self.answer = ""
+        elif state in ("done", "stopped"):
+            self.status = state
+            self.takeover = 0
+            self.closes_at = None
+            self.title = self._result_title("Stopped" if state == "stopped" else "Done")
+            if self.answer.strip():
+                self.phase = ANSWER
+                self.closes_at = now + self._hold()
+            else:
+                self.phase = IDLE
+        elif state == "error":
+            self.status = state
+            self.takeover = 0
+            self.error = (text or "Failed").strip()[:ISLAND_ERROR_CHARS] or "Failed"
+            self.title = f"Failed: {self.error}"[:ISLAND_TITLE_CHARS]
+            self.phase = ERROR
+            self.error_until = now + ISLAND_ERROR_HOLD
+        elif state == "idle":
+            self.status = "idle"
+            self.takeover = 0
+            if self.phase in (LINE, ERROR):
+                self.phase = IDLE if self.title else HIDDEN
+
+    def _step(self, text: str) -> None:
+        label = text.strip()[:ISLAND_STEP_CHARS]
+        if not label:
+            return
+        self.steps = (self.steps + [label])[-ISLAND_STEP_KEEP:]
+        self.step_serial += 1
+
+    def _takeover(self, seconds: int) -> None:
+        self.takeover = max(0, int(seconds))
+        if self.takeover > 0 and self.phase in (HIDDEN, IDLE, ERROR):
+            self.phase = LINE
+
+    def _result_title(self, fallback: str) -> str:
+        """The last result's title: the question, else the first line of the answer."""
+        if self.question:
+            return self.question
+        first = next((line.strip() for line in self.answer.splitlines() if line.strip()), "")
+        return (first or fallback)[:ISLAND_TITLE_CHARS]
+
+    # -- time ---------------------------------------------------------------
 
     def tick(self, now: float, dt: float) -> None:
-        """Fade towards the wanted presence. Once there, presence stays put: a steady pill is steady."""
-        if self.wants_visible(now):
+        """Timers (stale runs, the answer's hold, the error's hold) and the fade in and out."""
+        if self.status in ISLAND_ACTIVE and self.last_message_at is not None and now - self.last_message_at > PILL_STALE:
+            # A Pi that died mid-turn: the line stops claiming work.
+            self.status = "idle"
+            self.takeover = 0
+            if self.phase == LINE:
+                self.phase = IDLE if self.title else HIDDEN
+        if self.phase == ANSWER and not self.hovered and self.closes_at is not None and now >= self.closes_at:
+            self.phase = IDLE
+            self.closes_at = None
+        if self.phase == ERROR and self.error_until is not None and now >= self.error_until:
+            self.phase = IDLE if self.title else HIDDEN
+            self.error_until = None
+        if self._mode() != HIDDEN:
             self.presence = min(1.0, self.presence + dt / FADE_IN)
         else:
             self.presence = max(0.0, self.presence - dt / FADE_OUT)
 
     def busy(self, now: float) -> bool:
-        """Only a fade needs fast frames. Content changes arrive as datagrams and kick the loop."""
-        return self.presence not in (0.0, 1.0)
+        """Only a fade or a shape change needs fast frames."""
+        target = 1.0 if self._mode() != HIDDEN else 0.0
+        return self.presence != target or not self.shape.settled(now)
 
-    def frame(self, now: float) -> PillFrame:
-        state = self.effective_state(now)
-        return PillFrame(
+    def frame(self, now: float) -> IslandFrame:
+        """The island for this frame. Aims the shape at its target (the animation runs in here)."""
+        mode = self._mode()
+        if mode != HIDDEN or self._shown is None:
+            self._shown = self._content(mode)
+        content = self._shown
+        self.shape.aim(content.target_w, content.target_h, now)
+        width, height = self.shape.value(now)
+        return replace(
+            content,
             presence=self.presence,
-            state=state or "idle",
-            paused=self.state == "paused",  # the Pause button state, not the takeover
-            stream=self.stream,
-            step=self.step,
-            note=self.note,
-            takeover=self.takeover,
+            shape_w=width,
+            shape_h=height,
             busy=self.busy(now),
         )
+
+    # -- what is shown ------------------------------------------------------
+
+    def _mode(self) -> str:
+        if self.phase == IDLE:
+            # Hover on the idle line shows the last answer again.
+            return ANSWER if self.hovered and self.answer.strip() else IDLE
+        return self.phase
+
+    def _paused_view(self) -> bool:
+        return self.takeover > 0 or self.status == "paused"
+
+    def _content(self, mode: str) -> IslandFrame:
+        if mode == LINE:
+            return self._line_content()
+        if mode == ANSWER:
+            width, _text_h, height = self._answer_size()
+            return IslandFrame(
+                mode=ANSWER,
+                headline=self.title,
+                dot="accent",
+                bold=True,
+                answer=self.answer,
+                close=True,
+                target_w=width,
+                target_h=height,
+                shape_w=width,
+                shape_h=height,
+            )
+        if mode == ERROR:
+            return self._plain(ERROR, self.error, dot="red", bold=True)
+        if mode == IDLE:
+            return self._plain(IDLE, self.title, dot="idle", bold=False)
+        return IslandFrame(presence=0.0, mode=HIDDEN, target_w=ISLAND_LINE_W, target_h=ISLAND_LINE_H)
+
+    def _plain(self, mode: str, headline: str, dot: str, bold: bool) -> IslandFrame:
+        return IslandFrame(
+            mode=mode,
+            headline=headline,
+            dot=dot,
+            bold=bold,
+            target_w=ISLAND_LINE_W,
+            target_h=ISLAND_LINE_H,
+            shape_w=ISLAND_LINE_W,
+            shape_h=ISLAND_LINE_H,
+        )
+
+    def _line_content(self) -> IslandFrame:
+        paused = self._paused_view()
+        expanded = self.hovered
+        if self.takeover > 0:
+            state_word = f"Paused \u2014 resuming in {self.takeover} s"
+        elif paused:
+            state_word = "Paused"
+        elif self.status == "acting":
+            state_word = "Working\u2026"
+        else:
+            state_word = "Thinking\u2026"
+        if expanded:
+            headline, bold = state_word, False
+        elif paused or not self.steps:
+            headline, bold = state_word, True
+        else:
+            headline, bold = self.steps[-1], True
+        height = ISLAND_LINE_H + (ISLAND_LIST_ROWS * ISLAND_ROW_H + ISLAND_LIST_PAD if expanded else 0.0)
+        return IslandFrame(
+            mode=LINE,
+            expanded=expanded,
+            headline=headline,
+            dot="amber" if paused else "accent",
+            bold=bold,
+            rows=self.steps[-ISLAND_LIST_ROWS:] if expanded else [],
+            paused=paused,
+            active=self.status in ISLAND_ACTIVE,
+            step_serial=self.step_serial,
+            target_w=ISLAND_LINE_W,
+            target_h=height,
+            shape_w=ISLAND_LINE_W,
+            shape_h=height,
+        )
+
+    def _answer_size(self) -> tuple[float, float, float]:
+        """(width, text height, island height) of the answer: the width fits the text up to the answer width."""
+        wrap = ISLAND_ANSWER_W - 2 * ISLAND_TEXT_PAD
+        natural, _ = self._size(self.answer, wrap)
+        width = min(ISLAND_ANSWER_W, max(ISLAND_LINE_W, math.ceil(natural) + 2 * ISLAND_TEXT_PAD + 4))
+        _, text_h = self._size(self.answer, width - 2 * ISLAND_TEXT_PAD)
+        height = min(self.cap_h, ISLAND_LINE_H + ISLAND_BODY_TOP + text_h + ISLAND_BODY_BOTTOM)
+        return width, text_h, height
+
+    def _size(self, text: str, width: float) -> tuple[float, float]:
+        key = (text, int(round(width)))
+        size = self._sizes.get(key)
+        if size is None:
+            if len(self._sizes) > 32:
+                self._sizes.clear()
+            size = self.measure(text, width)
+            self._sizes[key] = size
+        return size
+
+    def _hold(self) -> float:
+        """How long an answer stays open: 8 s plus 1 s per line, at most 30 s."""
+        _, text_h, _ = self._answer_size()
+        lines = max(1, math.ceil(text_h / ISLAND_LINE_PX))
+        return min(ISLAND_HOLD_MAX, ISLAND_HOLD_BASE + ISLAND_HOLD_PER_LINE * lines)

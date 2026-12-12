@@ -28,7 +28,6 @@ os.environ["GAME_CONTROL_PILL_DIR"] = _PILLS
 os.environ.pop("WAYLAND_DISPLAY", None)
 
 import overlay as ov  # noqa: E402
-from scene import PILL_CONTENT, PILL_SHADOW, PILL_TOP  # noqa: E402
 from scene_guide import CARD_HEIGHT, CARDS_GAP  # noqa: E402
 
 
@@ -74,6 +73,7 @@ class GuideWindowsQtTest(unittest.TestCase):
         self.overlay.cards = ov.Cards(self.overlay.clock)
         self.overlay.pip = ov.Pip()
         self.overlay.ask = ov.AskPanel(self.overlay.clock)
+        self.overlay.island = ov.Island(measure=ov.make_measure())
         self.overlay.surfaces.clear()
         if self.overlay.pip_window is not None:  # each test starts with no player window
             self.overlay.pip_window.setVisible(False)
@@ -100,12 +100,14 @@ class GuideWindowsQtTest(unittest.TestCase):
     def items(self, n):
         return [{"n": i, "title": f"Video {i}", "channel": "chan", "duration": "1:00", "thumb": ""} for i in range(1, n + 1)]
 
-    def test_the_cards_strip_appears_under_the_pill_and_takes_no_input(self):
+    def test_the_cards_strip_appears_under_the_island_and_takes_no_input(self):
         self.send({"kind": "status", "state": "thinking"})
         self.send({"kind": "cards", "state": "show", "items": self.items(5)})
         window = self.cards_window()
         self.assertIsNotNone(window)
-        self.assertEqual(window.property("marginTop"), PILL_TOP + PILL_SHADOW + PILL_CONTENT[1] + CARDS_GAP)
+        # Under the island's bottom edge (the line is 36 px high) with the cards' gap.
+        self.assertGreaterEqual(self.overlay._island_bottom, 36 - 1)
+        self.assertEqual(window.property("marginTop"), round(self.overlay._island_bottom + CARDS_GAP))
         self.assertEqual(len(window.property("items")), 5)
         self.assertEqual(window.property("cardHeight"), CARD_HEIGHT)
         from PySide6.QtCore import Qt
@@ -127,11 +129,12 @@ class GuideWindowsQtTest(unittest.TestCase):
         self.assertIsNone(self.cards_window())
 
     def test_the_ask_panel_moves_under_the_strip_when_both_are_up(self):
-        self.send({"kind": "ask", "state": "answer", "text": "find a guide"})
+        self.send({"kind": "ask", "state": "open"})
         plain = self.ask_window().property("marginTop")
         self.send({"kind": "cards", "state": "show", "items": self.items(2)})
         under = self.ask_window().property("marginTop")
-        self.assertEqual(under, plain + CARDS_GAP + CARD_HEIGHT + CARDS_GAP, "the panel goes under the strip and its gap")
+        self.assertEqual(under, round(self.overlay._island_bottom + CARDS_GAP) + CARD_HEIGHT + CARDS_GAP, "the field goes under the strip and its gap")
+        self.assertGreater(under, plain)
 
     def test_the_picture_in_picture_window_is_made_on_play_and_takes_no_input(self):
         self.assertIsNone(self.overlay.pip_window)

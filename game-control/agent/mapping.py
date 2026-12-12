@@ -1,8 +1,9 @@
 """Pi's RPC events as pill messages, and the agent's own state. Pure: no sockets, no processes.
 
-The pill messages follow the shared contract (PLAN-desktop-agent.md). The rules copy pill.ts (the
-terminal Pi's pill) so both show the same things: thinking, acting, step lines, the last log line of
-a desktop_script run, done, stopped and error.
+The pill messages follow the shared contract (PLAN-desktop-agent.md). The step lines are the action
+labels of DESIGN-dynamic-island.md section 2 (tool_label): what the island shows while a tool runs.
+The rules copy pill.ts (the terminal Pi's pill), so both show the same labels. Thinking is sent as
+its own kind and the island does not show it. Done, stopped and error end the run.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -75,18 +77,106 @@ def kde_agent_step(command: str) -> Optional[str]:
     return None
 
 
-def tool_summary(name: str, args: Any) -> str:
-    """One line for the pill's step: the tool and its main argument (as pill.ts toolSummary)."""
+# Friendly names of the programs `host-run` starts (the step reads "Open Dolphin").
+OPEN_NAMES = {
+    "dolphin": "Dolphin",
+    "kate": "Kate",
+    "kcalc": "KCalc",
+    "systemsettings": "System Settings",
+    "zen-browser": "Zen Browser",
+}
+LABEL_CHARS = 60
+BLADEBRO_PREFIX = "mcp__bladebro__"
+_SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||\n")
+
+
+def label_text(text: str) -> str:
+    """A label: the first LABEL_CHARS characters, without control characters (its head is what reads)."""
+    return _CONTROL.sub("", text.replace("\r", "")).strip()[:LABEL_CHARS]
+
+
+def _words(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def _base(path: str) -> str:
+    return os.path.basename(path.rstrip("/")) or path
+
+
+def host_run_label(program: str) -> str:
+    """`host-run X` is "Open X", with the friendly name of a known program."""
+    name = _base(program)
+    return label_text(f"Open {OPEN_NAMES.get(name, name)}")
+
+
+def bash_label(command: str) -> str:
+    """The label of a bash command: the first segment (of `&&`, `;`, `|`) that a known command starts."""
+    for segment in _SEGMENT_SPLIT.split(command):
+        words = _words(segment)
+        if not words:
+            continue
+        head = os.path.basename(words[0])
+        if head == "host-run" and len(words) > 1:
+            return host_run_label(words[1])
+        if head == "yt-dlp" and any(word.startswith("ytsearch") for word in words[1:]):
+            return "Searching videos"
+        if head == "mv":
+            return "Rename file"
+        if head == "mkdir":
+            return "Create folder"
+        if head in ("find", "ls", "grep"):
+            return "Looking at files"
+    return "Running a command"
+
+
+def site_host(url: Any) -> str:
+    """The host of a web address without "www.", or "" when it has none."""
+    if not isinstance(url, str) or not url:
+        return ""
+    try:
+        host = urllib.parse.urlparse(url).hostname or ""
+    except ValueError:
+        return ""
+    return label_text(host[4:] if host.startswith("www.") else host)
+
+
+def browser_label(sub: str, args: dict) -> str:
+    """Bladebro's tools: "Opening <site>", "Reading the page", "Clicking <name>"."""
+    host = site_host(args.get("url"))
+    if host:
+        return f"Opening {host}"
+    if sub == "see":
+        return "Reading the page"
+    if sub == "act" and str(args.get("action") or "click").lower() in ("click", "press", "tap"):
+        target = next((str(args[k]) for k in ("label", "text", "name", "role", "selector", "ref") if args.get(k)), "")
+        if target:
+            return label_text(f"Clicking {target.strip()}")
+    return "Using the browser"
+
+
+def tool_label(name: str, args: Any) -> str:
+    """The short action label of one tool call (design §2): what the step line says while it runs."""
     a = args if isinstance(args, dict) else {}
-    text = name
-    windows = a.get("windows")
-    if name == "desktop_script" and isinstance(windows, list):
-        text = "desktop_script: " + ", ".join(str(w) for w in windows)
-    elif name == "bash" and isinstance(a.get("command"), str):
-        text = kde_agent_step(a["command"]) or ("bash: " + a["command"].split("\n")[0])
-    elif isinstance(a.get("path"), str):
-        text = f"{name}: {a['path']}"
-    return clip_text(text, STEP_CHARS)
+    if name == "bash" and isinstance(a.get("command"), str):
+        return kde_agent_step(a["command"]) or bash_label(a["command"])
+    if name in ("read", "edit", "write") and isinstance(a.get("path"), str) and a["path"]:
+        verb = {"read": "Reading", "edit": "Editing", "write": "Writing"}[name]
+        return label_text(f"{verb} {_base(a['path'])}")
+    if name in ("read", "edit", "write"):
+        return {"read": "Reading a file", "edit": "Editing a file", "write": "Writing a file"}[name]
+    if name in ("grep", "find"):
+        return "Searching files"
+    if name == "desktop_script":
+        label = a.get("label")
+        if isinstance(label, str) and label.strip():
+            return label_text(label)
+        return "Using the desktop"
+    if name.startswith(BLADEBRO_PREFIX):
+        return browser_label(name[len(BLADEBRO_PREFIX):], a)
+    return clip_text(name, STEP_CHARS)
 
 
 def result_text(result: Any) -> str:
@@ -100,29 +190,14 @@ def result_text(result: Any) -> str:
     return "\n".join(parts)
 
 
-def desktop_step(text: str, is_error: bool) -> str:
-    """The step line of a desktop_script run: its error, or its last log line (as pill.ts stepText)."""
-    if is_error:
-        first = next((line for line in text.splitlines() if line.strip()), "error")
-        return clip_text(f"desktop_script failed: {first}", RESULT_LINE_CHARS)
-    lines = text.splitlines()
-    if "logs:" in lines:
-        logs = [line for line in lines[lines.index("logs:") + 1 :] if line.strip()]
-        if logs:
-            return clip_text(logs[-1], RESULT_LINE_CHARS)
-    return "desktop_script done"
-
-
 def tool_end_step(name: str, args: Any, result: Any, is_error: bool) -> str:
-    """The step line when a tool call ends. "" when a successful kde-agent call says nothing more."""
-    if name == "desktop_script":
-        return desktop_step(result_text(result), is_error)
-    if name == "bash" and isinstance(args, dict) and isinstance(args.get("command"), str) and kde_agent_step(args["command"]):
-        if not is_error:
-            return ""
-        first = next((line for line in result_text(result).splitlines() if line.strip()), "failed")
-        return clip_text(f"Failed: {first}", RESULT_LINE_CHARS)
-    return f"{name} {'failed' if is_error else 'done'}"
+    """The step line when a tool call ends. Only a failure shows one ("" otherwise: the label stays)."""
+    if not is_error:
+        return ""
+    first = next((line for line in result_text(result).splitlines() if line.strip()), "")
+    if name == "desktop_script" or (name == "bash" and isinstance(args, dict) and isinstance(args.get("command"), str) and kde_agent_step(args["command"])):
+        return clip_text(f"Failed: {first or 'failed'}", RESULT_LINE_CHARS)
+    return clip_text(f"{tool_label(name, args)} failed", STEP_CHARS)
 
 
 def assistant_error(messages: Any) -> Optional[str]:
@@ -187,7 +262,7 @@ def pill_for_event(event: dict, run: Optional[Run], paused: bool) -> tuple[list[
             run.tool_args[call_id] = args
         if not paused:
             messages.append({"kind": "status", "state": "acting"})
-        messages.append({"kind": "step", "text": tool_summary(name, args)})
+        messages.append({"kind": "step", "text": tool_label(name, args)})
     elif kind == "tool_execution_end":
         name = str(event.get("toolName", ""))
         is_error = event.get("isError") is True

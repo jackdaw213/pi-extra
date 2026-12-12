@@ -71,18 +71,117 @@ export function parsePillEvent(line: string): PillEvent | null {
 	return null;
 }
 
-/** A short description of a tool call for the pill's step line. */
-export function toolSummary(toolName: string, args: unknown): string {
-	const a = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
-	let text = toolName;
-	if (toolName === "desktop_script" && Array.isArray(a.windows)) {
-		text = `desktop_script: ${a.windows.map((w) => String(w)).join(", ")}`;
-	} else if (toolName === "bash" && typeof a.command === "string") {
-		text = `bash: ${a.command.split("\n")[0]}`;
-	} else if (typeof a.path === "string") {
-		text = `${toolName}: ${a.path}`;
+/** Labels are at most this many characters: the head of the text is what reads. */
+export const LABEL_CHARS = 60;
+const RESULT_LINE_CHARS = 160;
+const BLADEBRO = "mcp__bladebro__";
+// Friendly names of the programs `host-run` starts (DESIGN-dynamic-island.md, section 2). The same table as agent/mapping.py.
+const OPEN_NAMES: Record<string, string> = {
+	dolphin: "Dolphin",
+	kate: "Kate",
+	kcalc: "KCalc",
+	systemsettings: "System Settings",
+	"zen-browser": "Zen Browser",
+};
+
+function label(text: string): string {
+	return text.replace(/\r/g, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trim().slice(0, LABEL_CHARS);
+}
+
+function baseName(path: string): string {
+	const trimmed = path.replace(/\/+$/, "");
+	const at = trimmed.lastIndexOf("/");
+	return (at >= 0 ? trimmed.slice(at + 1) : trimmed) || path;
+}
+
+/** Words of one shell segment: quoted words stay whole, the quotes go. */
+function shellWords(segment: string): string[] {
+	return (segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((w) => w.replace(/^["']|["']$/g, ""));
+}
+
+/** The label of a bash command: the first segment (of &&, ||, ;, | and lines) that a known command starts. */
+export function bashLabel(command: string): string {
+	for (const segment of command.split(/&&|\|\||;|\||\n/)) {
+		const words = shellWords(segment);
+		if (words.length === 0) continue;
+		const head = baseName(words[0]);
+		if (head === "host-run" && words.length > 1) {
+			const program = baseName(words[1]);
+			return label(`Open ${OPEN_NAMES[program] ?? program}`);
+		}
+		if (head === "yt-dlp" && words.slice(1).some((w) => w.startsWith("ytsearch"))) return "Searching videos";
+		if (head === "mv") return "Rename file";
+		if (head === "mkdir") return "Create folder";
+		if (head === "find" || head === "ls" || head === "grep") return "Looking at files";
 	}
-	return clipText(text, PILL_STEP_CHARS);
+	return "Running a command";
+}
+
+function siteHost(url: unknown): string {
+	if (typeof url !== "string" || url === "") return "";
+	try {
+		const host = new URL(url).hostname;
+		return label(host.startsWith("www.") ? host.slice(4) : host);
+	} catch {
+		return "";
+	}
+}
+
+/** Bladebro's tools: "Opening <site>", "Reading the page", "Clicking <name>". */
+function browserLabel(sub: string, a: Record<string, unknown>): string {
+	const host = siteHost(a.url);
+	if (host) return `Opening ${host}`;
+	if (sub === "see") return "Reading the page";
+	const action = typeof a.action === "string" && a.action ? a.action.toLowerCase() : "click";
+	if (sub === "act" && ["click", "press", "tap"].includes(action)) {
+		const key = ["label", "text", "name", "role", "selector", "ref"].find((k) => a[k]);
+		if (key !== undefined) return label(`Clicking ${String(a[key]).trim()}`);
+	}
+	return "Using the browser";
+}
+
+/**
+ * The short action label of one tool call (DESIGN-dynamic-island.md, section 2): what the status
+ * pill's step line says while the tool runs. The same rules as agent/mapping.py (tool_label), without
+ * its kde-agent labels (the terminal Pi has no kde-agent).
+ */
+export function toolLabel(toolName: string, args: unknown): string {
+	const a = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+	if (toolName === "bash" && typeof a.command === "string") return bashLabel(a.command);
+	if (toolName === "read" || toolName === "edit" || toolName === "write") {
+		const verb = { read: "Reading", edit: "Editing", write: "Writing" }[toolName];
+		if (typeof a.path === "string" && a.path) return label(`${verb} ${baseName(a.path)}`);
+		return `${verb} a file`;
+	}
+	if (toolName === "grep" || toolName === "find") return "Searching files";
+	if (toolName === "desktop_script") {
+		if (typeof a.label === "string" && a.label.trim()) return label(a.label);
+		return "Using the desktop";
+	}
+	if (toolName.startsWith(BLADEBRO)) return browserLabel(toolName.slice(BLADEBRO.length), a);
+	return clipText(toolName, PILL_STEP_CHARS);
+}
+
+/** The text blocks of a tool result, joined: "" when there are none (as agent/mapping.py result_text). */
+function resultText(result: unknown): string {
+	const blocks = result && typeof result === "object" ? (result as { content?: unknown }).content : undefined;
+	if (!Array.isArray(blocks)) return "";
+	return blocks
+		.filter((b): b is { type: string; text?: unknown } => !!b && typeof b === "object" && (b as { type?: unknown }).type === "text")
+		.map((b) => String(b.text ?? ""))
+		.join("\n");
+}
+
+/**
+ * The step line of a failed tool call. A success adds none: the label stays. A failed desktop_script
+ * says its first error line; any other tool says "<label> failed".
+ */
+export function failureStep(toolName: string, label_: string, result: unknown): string {
+	if (toolName === "desktop_script") {
+		const first = resultText(result).split("\n").find((line) => line.trim() !== "") ?? "";
+		return clipText(`Failed: ${first || "failed"}`, RESULT_LINE_CHARS);
+	}
+	return clipText(`${label_} failed`, PILL_STEP_CHARS);
 }
 
 type SpawnFn = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
@@ -198,8 +297,8 @@ export interface PillController {
 	thinking(delta: string): void;
 	text(delta: string): void;
 	step(text: string): void;
-	toolStarted(toolName: string, args: unknown): void;
-	toolEnded(toolName: string, ok: boolean): void;
+	toolStarted(toolName: string, args: unknown, callId?: string): void;
+	toolEnded(toolName: string, ok: boolean, callId?: string, result?: unknown): void;
 	/** A takeover countdown (seconds > 0), or its end (0). */
 	takeover(seconds: number): void;
 	turnSettled(aborted: boolean): void;
@@ -217,6 +316,8 @@ interface AbortableContext {
 export function registerPill(pi: ExtensionAPI, options: PillOptions): PillController {
 	let lastCtx: AbortableContext | null = null;
 	let paused = false;
+	// The label of each running tool call, by call id: a failed end says which step failed.
+	const labels = new Map<string, string>();
 	const active = options.enabled && options.bridge !== null;
 	const client = active
 		? new PillClient({
@@ -267,12 +368,16 @@ export function registerPill(pi: ExtensionAPI, options: PillOptions): PillContro
 		step(text) {
 			send({ kind: "step", text });
 		},
-		toolStarted(toolName, args) {
+		toolStarted(toolName, args, callId) {
+			const text = toolLabel(toolName, args);
+			if (callId !== undefined) labels.set(callId, text);
 			if (!paused) status("acting");
-			send({ kind: "step", text: toolSummary(toolName, args) });
+			send({ kind: "step", text });
 		},
-		toolEnded(toolName, ok) {
-			send({ kind: "step", text: `${toolName} ${ok ? "done" : "failed"}` });
+		toolEnded(toolName, ok, callId, result) {
+			const text = (callId !== undefined ? labels.get(callId) : undefined) ?? toolLabel(toolName, undefined);
+			if (callId !== undefined) labels.delete(callId);
+			if (!ok) send({ kind: "step", text: failureStep(toolName, text, result) });
 			if (!paused) status("thinking");
 		},
 		takeover(seconds) {
@@ -297,12 +402,12 @@ export function registerPill(pi: ExtensionAPI, options: PillOptions): PillContro
 		else if (update?.type === "text_delta") controller.text(update.delta ?? "");
 	});
 	pi.on("tool_execution_start", async (event) => {
-		const e = event as { toolName: string; args?: unknown };
-		controller.toolStarted(e.toolName, e.args);
+		const e = event as { toolName: string; args?: unknown; toolCallId?: string };
+		controller.toolStarted(e.toolName, e.args, e.toolCallId);
 	});
 	pi.on("tool_execution_end", async (event) => {
-		const e = event as { toolName: string; isError?: boolean };
-		controller.toolEnded(e.toolName, e.isError !== true);
+		const e = event as { toolName: string; isError?: boolean; toolCallId?: string; result?: unknown };
+		controller.toolEnded(e.toolName, e.isError !== true, e.toolCallId, e.result);
 	});
 	pi.on("agent_settled", async (event, ctx) => {
 		lastCtx = ctx as AbortableContext;

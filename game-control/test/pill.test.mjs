@@ -17,7 +17,7 @@ register("./hooks.mjs", import.meta.url);
 const PAUSE_DIR = mkdtempSync(join(tmpdir(), "gc-pill-pause-"));
 process.env.GAME_CONTROL_STATE_DIR = PAUSE_DIR;
 const pill = await import("../pill.ts");
-const { PillClient, clipText, parsePillEvent, registerPill, shapeMessage, toolSummary, PILL_STEP_CHARS, PILL_TEXT_CHARS } = pill;
+const { PillClient, clipText, parsePillEvent, registerPill, shapeMessage, toolLabel, bashLabel, failureStep, PILL_STEP_CHARS, PILL_TEXT_CHARS, LABEL_CHARS } = pill;
 const desktop = await import("../desktop-script.ts");
 const { Type } = await import("./typebox-stub.mjs");
 
@@ -119,12 +119,42 @@ describe("message shaping", () => {
 		assert.equal(parsePillEvent('{"event":5}'), null);
 	});
 
-	test("a tool step names the tool and its window, file or first command line", () => {
-		assert.equal(toolSummary("desktop_script", { windows: ["KCalc", "Zen"], code: "..." }), "desktop_script: KCalc, Zen");
-		assert.equal(toolSummary("bash", { command: "ls -la\nrm -rf x" }), "bash: ls -la");
-		assert.equal(toolSummary("read", { path: "/tmp/a.txt" }), "read: /tmp/a.txt");
-		assert.equal(toolSummary("grep", undefined), "grep");
-		assert.ok(toolSummary("bash", { command: "x".repeat(900) }).length <= PILL_STEP_CHARS);
+	test("a tool step is its action label (design section 2): the same table as agent/mapping.py", () => {
+		assert.equal(toolLabel("bash", { command: "host-run dolphin /tmp" }), "Open Dolphin");
+		assert.equal(toolLabel("bash", { command: "host-run kcalc" }), "Open KCalc");
+		assert.equal(toolLabel("bash", { command: "host-run systemsettings" }), "Open System Settings");
+		assert.equal(toolLabel("bash", { command: "/home/x/bin/host-run zen-browser" }), "Open Zen Browser");
+		assert.equal(toolLabel("bash", { command: "host-run gimp" }), "Open gimp");
+		assert.equal(toolLabel("bash", { command: 'yt-dlp "ytsearch5:nether portal" --dump-json' }), "Searching videos");
+		assert.equal(toolLabel("bash", { command: "mv a.txt b.txt" }), "Rename file");
+		assert.equal(toolLabel("bash", { command: "mkdir -p folder4" }), "Create folder");
+		assert.equal(toolLabel("bash", { command: "ls -la\nrm -rf x" }), "Looking at files");
+		assert.equal(toolLabel("bash", { command: "find ~ -name x" }), "Looking at files");
+		assert.equal(toolLabel("bash", { command: "grep -r foo ." }), "Looking at files");
+		assert.equal(toolLabel("bash", { command: "make build" }), "Running a command");
+		assert.equal(toolLabel("bash", { command: "cd /tmp && mkdir folder4" }), "Create folder", "the first known segment of a chain");
+		assert.equal(toolLabel("read", { path: "/home/a/notes.txt" }), "Reading notes.txt");
+		assert.equal(toolLabel("edit", { path: "/home/a/config.json" }), "Editing config.json");
+		assert.equal(toolLabel("write", { path: "/tmp/out.md" }), "Writing out.md");
+		assert.equal(toolLabel("read", {}), "Reading a file");
+		assert.equal(toolLabel("grep", { pattern: "x" }), "Searching files");
+		assert.equal(toolLabel("find", { path: "/tmp" }), "Searching files");
+		assert.equal(toolLabel("mcp__bladebro__act", { url: "https://www.youtube.com/results?q=x" }), "Opening youtube.com");
+		assert.equal(toolLabel("mcp__bladebro__see", { url: "https://wiki.example.org/a" }), "Opening wiki.example.org");
+		assert.equal(toolLabel("mcp__bladebro__see", {}), "Reading the page");
+		assert.equal(toolLabel("mcp__bladebro__act", { action: "click", label: "Accept all" }), "Clicking Accept all");
+		assert.equal(toolLabel("mcp__bladebro__act", { action: "type", label: "Search" }), "Using the browser");
+		assert.equal(toolLabel("desktop_script", { label: "Create folder folder4", code: "..." }), "Create folder folder4");
+		assert.equal(toolLabel("desktop_script", { windows: ["KCalc"], code: "..." }), "Using the desktop");
+		assert.equal(toolLabel("web_fetch", undefined), "web_fetch");
+		assert.ok(toolLabel("bash", { command: "host-run " + "x".repeat(900) }).length <= LABEL_CHARS);
+		assert.equal(bashLabel("host-run dolphin"), "Open Dolphin");
+	});
+
+	test("a failed tool says which step failed; a successful one adds none", () => {
+		assert.equal(failureStep("read", "Reading notes.txt", undefined), "Reading notes.txt failed");
+		const err = { content: [{ type: "text", text: "ERROR: window not in allow-list: Zen\nhint: x" }] };
+		assert.equal(failureStep("desktop_script", "Using the desktop", err), "Failed: ERROR: window not in allow-list: Zen");
 	});
 });
 
@@ -146,14 +176,12 @@ describe("the controller: Pi's events become pill messages", () => {
 			"text",
 			"status:acting",
 			"step",
-			"step",
 			"status:thinking",
 			"status:done",
 		]);
 		assert.equal(lines[2].text, "Looking");
 		assert.equal(lines[3].text, "Done.");
-		assert.equal(lines[5].text, "desktop_script: KCalc");
-		assert.equal(lines[6].text, "desktop_script done");
+		assert.equal(lines[5].text, "Using the desktop", "the step is the action label; a successful end adds no line");
 		assert.ok(lines.every((l) => l.source === "extension"));
 		assert.equal(children.length, 1, "one bridge child for the whole turn");
 		assert.equal(children[0].command, "python3");
@@ -169,6 +197,18 @@ describe("the controller: Pi's events become pill messages", () => {
 		const lines = sentLines(children);
 		assert.ok(lines.some((l) => l.kind === "step" && l.text === "bash failed"), "the failed tool is a step");
 		assert.equal(lines.at(-1).state, "stopped");
+		controller.dispose();
+	});
+
+	test("a failed tool names the step it started with (matched by its call id)", async () => {
+		const { pi, children, ctx, controller } = controllerFixture();
+		await pi.emit("agent_start", {}, ctx);
+		await pi.emit("tool_execution_start", { toolName: "read", args: { path: "/a/notes.txt" }, toolCallId: "c1" });
+		await pi.emit("tool_execution_start", { toolName: "bash", args: { command: "mkdir x" }, toolCallId: "c2" });
+		await pi.emit("tool_execution_end", { toolName: "read", isError: true, toolCallId: "c1", result: { content: [] } });
+		await pi.emit("tool_execution_end", { toolName: "bash", isError: false, toolCallId: "c2" });
+		const steps = sentLines(children).filter((l) => l.kind === "step").map((l) => l.text);
+		assert.deepEqual(steps, ["Reading notes.txt", "Create folder", "Reading notes.txt failed"]);
 		controller.dispose();
 	});
 
