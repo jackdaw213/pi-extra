@@ -36,6 +36,9 @@
  * GAME_CONTROL_SCREENSHOT=portal (keep the portal route). A
  * COMPUTER_USE_LINUX_BIN or COMPUTER_USE_LINUX_SCREENSHOT_BACKEND that is
  * already set wins.
+ *
+ * Part 2: the desktop_script tool. The model writes one JavaScript plan; it
+ * runs in the computer-use-linux REPL (desktop-script.ts). See README.
  */
 
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -43,6 +46,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { registerDesktopScript } from "./desktop-script.ts";
 
 const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "game-control");
 const BIN_DIR = join(CACHE_DIR, "bin");
@@ -163,8 +168,9 @@ function setupLauncher(): void {
 	process.env.COMPUTER_USE_LINUX_BIN = launcher;
 }
 
-export default function (_pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI) {
 	// computer-use-linux reads COMPUTER_USE_LINUX_BIN when its first tool call
 	// starts the desktop process, so setting it at load time is early enough.
 	setupLauncher();
+	registerDesktopScript(pi, Type);
 }

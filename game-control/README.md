@@ -30,6 +30,57 @@ Opt-outs: `GAME_CONTROL_LAUNCHER=off`, `GAME_CONTROL_SCREENSHOT=portal`. A
 `COMPUTER_USE_LINUX_BIN` or `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND` that is
 already set wins.
 
+## desktop_script: one plan per call
+
+`desktop_script` runs one JavaScript plan on the desktop. The model writes
+the whole task as one script. The script runs in the computer-use-linux REPL.
+Each step runs at native speed. One model turn does many steps.
+
+Parameters:
+
+- `code` (string): the script. Top-level `await` and `return` work.
+- `timeout_s` (number): stops the run after this many seconds. Default 90,
+  maximum 600. The REPL stops every run at 120 s.
+
+The result shows `ok` or `ERROR:` first. Then it shows `value`, `logs` and
+the number of screenshots. Up to two screenshots come back as images.
+
+How the process works:
+
+- One REPL process runs per pi session. It starts on the first call.
+- Calls run one at a time. Desktop input is stateful.
+- If the process exits or stops answering, the next call starts a new one.
+- The pi session shutdown stops the process.
+
+Prelude helpers. Each script gets these before its own code:
+
+- `check(cond, msg)`: throws `msg` when `cond` is false.
+- `waitUntil(fn, {timeout = 10000, interval = 250})`: calls `fn` until it
+  returns a truthy value. It throws on timeout. An error from `fn` stops the wait.
+
+Terminal guard. Terminal windows are off limits. The guard covers Konsole,
+kitty, alacritty, foot, WezTerm, gnome-terminal and xterm. It matches the app
+id, the window class, or a title that contains "Konsole". The match is case-insensitive.
+
+- `desktop.window()`, `desktop.app()` and `desktop.getWindow()` throw for a terminal window.
+- Handles from `desktop.windows()` and `desktop.focused()` throw on any action
+  for a terminal window. Their properties stay readable.
+- `desktop.click()`, `doubleClick()`, `rightClick()`, `drag()` and `hotkey()`
+  throw while a terminal has focus.
+- The guard checks names, not content. A browser tab titled "Konsole" is refused too.
+- Known gap: `desktop.click(x, y)` checks the focused window only. It does not
+  check the window under the pointer.
+
+Environment:
+
+- `COMPUTER_USE_LINUX_BIN`: the program run as `<program> mcp`. Default: the launcher above.
+- `GAME_CONTROL_ALLOW_TERMINAL=1` (read at extension load): turns the terminal guard off.
+- The extension sets `COMPUTER_USE_LINUX_REPL_ONLY=1` for the REPL process only.
+
+Tests (from this folder): `npm test`. It runs `node --test test/desktop-script.test.mjs`.
+Node 22 does not accept a folder as the `--test` argument. The real-REPL tests
+run only when the launcher exists. The other tests use a fake MCP server.
+
 ## host-run: start apps in the normal session
 
     bin/host-run <program> [args...]

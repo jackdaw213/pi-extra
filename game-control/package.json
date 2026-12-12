@@ -2,5 +2,6 @@
   "name": "game-control",
   "private": true,
   "type": "module",
+  "scripts": { "test": "node --test test/desktop-script.test.mjs" },
   "pi": { "extensions": ["./index.ts"] }
 }

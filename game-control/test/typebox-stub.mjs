@@ -1,0 +1,14 @@
+// Test stand-in for pi's typebox builder: enough for index.ts to build the tool schema.
+// Object marks every property required unless it is wrapped in Optional, as typebox does.
+const schema = (type) => (options = {}) => ({ type, ...options });
+export const Type = {
+	Object: (properties, options = {}) => ({
+		type: "object",
+		properties,
+		required: Object.keys(properties).filter((key) => !properties[key].optional),
+		...options,
+	}),
+	String: schema("string"),
+	Number: schema("number"),
+	Optional: (inner) => ({ ...inner, optional: true }),
+};
