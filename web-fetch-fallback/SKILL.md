@@ -1,6 +1,6 @@
 ---
 name: web-fetch-fallback
-description: "Fetch web pages that block the normal fetch path: 403s, CAPTCHA / Cloudflare challenge pages, login redirects, and error-page or near-empty extractions. Climb the ladder — normal fetch, then FlareSolverr on the homelab, then site mirrors — using this skill's script. Trust the VERDICT line, not byte size."
+description: "Fetch web pages that block the normal fetch path: 403s, CAPTCHA / Cloudflare challenge pages, login redirects, and error-page or near-empty extractions. Climb the ladder — normal fetch, then FlareSolverr on the homelab, then site mirrors, then the Arctic Shift Reddit archive API — using this skill's script. Trust the VERDICT line, not byte size."
 ---
 
 # Web fetch fallback
@@ -38,7 +38,28 @@ Instances churn — when the list rots, search the web for `<site> alternative f
 
 Done when: a mirror returns `VERDICT: OK`.
 
-## Rung 4 — report and stop
+## Rung 4 — Arctic Shift Reddit archive API
+
+When the mirrors fail for a Reddit thread, pull the archived thread from Arctic Shift, a Pushshift-style JSON archive of public Reddit data (`arctic-shift.photon-reddit.com/api`, docs: github.com/ArthurHeitmann/arctic_shift). It lags live Reddit and holds no deleted content.
+
+Whole thread (post + comment tree) in one call:
+
+```
+python3 ~/.pi/agent/skills/web-fetch-fallback/scripts/flare_fetch.py --raw --max-chars 50000 \
+  "https://arctic-shift.photon-reddit.com/api/comments/tree?link_id=<post_id>&limit=9999"
+```
+
+Arctic Shift serves no bot wall — `--direct` skips the FlareSolverr browser and returns clean JSON (through FlareSolverr, the JSON arrives inside an HTML `<pre>` shell). Other shapes:
+
+- Post metadata only: `/api/posts/ids?ids=<id1>,<id2>` — comma-separated, up to 500 IDs; both `ei30r4` and `t3_ei30r4` forms work.
+- Flat comment list: `/api/comments/search?link_id=<post_id>&limit=100`.
+- Smaller payload: add `&fields=id,title,author,body,created_utc`.
+
+Rate limit: back-to-back fast calls return HTTP 422 `"Timeout. Maybe slow down a bit"`. Space calls about a minute apart, batch IDs into one call, and on a 422 wait, then retry once — never hammer.
+
+Done when: the JSON carries real post/comment fields (`title`, `body`, `author`).
+
+## Rung 5 — report and stop
 
 Every rung failed: report which sites blocked which rung, then stop. Repeat attempts harden anti-bot blocks.
 
