@@ -6,7 +6,18 @@ import shutil
 import tempfile
 import unittest
 
-from panel import APPLETS_FILE, REFRESH_S, VIEWS_FILE, TopOffset, config_home, island_top, top_panel_thickness
+from panel import (
+    APPLETS_FILE,
+    MOVE_S,
+    REFRESH_S,
+    VIEWS_FILE,
+    TopOffset,
+    config_files,
+    config_home,
+    fixed_top,
+    island_top,
+    top_panel_thickness,
+)
 
 APPLETS = """[Containments][1]
 plugin=org.kde.image
@@ -39,6 +50,10 @@ panelVisibility=2
 [PlasmaViews][Panel 69][Defaults]
 thickness=32
 """
+
+
+# Well past the move: float rounding of the elapsed time must not leave it a hair short.
+AFTER_MOVE = MOVE_S + 0.01
 
 
 class ConfigFixture(unittest.TestCase):
@@ -132,8 +147,11 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(offset.refresh(100.0), 32)
         self.assertEqual(offset.refresh(100.0 + REFRESH_S - 1), 32, "not yet due")
         self.assertEqual(len(calls), 1)
-        self.assertEqual(offset.refresh(100.0 + REFRESH_S), 40, "due after 30 s")
+        self.assertEqual(offset.refresh(100.0 + REFRESH_S), 32, "due after 30 s: the new panel starts to ease in")
+        self.assertTrue(offset.moving)
         self.assertEqual(len(calls), 2)
+        self.assertEqual(offset.refresh(100.0 + REFRESH_S + AFTER_MOVE), 40, "and has arrived after MOVE_S")
+        self.assertFalse(offset.moving)
 
     def test_a_failing_read_is_zero(self) -> None:
         def broken() -> int:
@@ -144,6 +162,66 @@ class RefreshTests(unittest.TestCase):
 
     def test_a_negative_value_is_zero(self) -> None:
         self.assertEqual(TopOffset(lambda: -5).refresh(0.0), 0)
+
+
+class FixedAndWatchedTests(ConfigFixture):
+    def test_the_fixed_offset_is_the_env_value_or_none(self) -> None:
+        self.assertEqual(fixed_top({"GAME_CONTROL_ISLAND_TOP": "0"}), 0)
+        self.assertEqual(fixed_top({"GAME_CONTROL_ISLAND_TOP": " 48 "}), 48)
+        self.assertIsNone(fixed_top({}))
+        for raw in ("", "-4", "tall", "1.5"):
+            self.assertIsNone(fixed_top({"GAME_CONTROL_ISLAND_TOP": raw}), raw)
+
+    def test_the_watched_files_are_the_two_plasma_files(self) -> None:
+        self.assertEqual(config_files("/cfg"), ("/cfg/" + APPLETS_FILE, "/cfg/" + VIEWS_FILE))
+
+    def test_a_changed_panel_is_read_at_once_after_invalidate(self) -> None:
+        values = [32]
+        offset = TopOffset(lambda: values[0])
+        self.assertEqual(offset.refresh(0.0), 32)
+        values[0] = 40
+        self.assertEqual(offset.refresh(1.0), 32, "not due: the panel is not read again")
+        offset.invalidate()
+        self.assertEqual(offset.refresh(1.0), 32, "read now: the move starts")
+        self.assertTrue(offset.moving)
+        self.assertEqual(offset.refresh(1.0 + AFTER_MOVE), 40)
+
+
+class MoveTests(unittest.TestCase):
+    """The offset moves to the top edge while a full-screen window is active, and back when it is not."""
+
+    def test_a_full_screen_window_moves_the_island_to_the_top_edge_and_back(self) -> None:
+        offset = TopOffset(lambda: 32)
+        self.assertEqual(offset.refresh(0.0), 32)
+        self.assertEqual(offset.refresh(1.0, fullscreen=True), 32, "the move starts at this frame")
+        self.assertTrue(offset.moving)
+        self.assertEqual(offset.refresh(1.0 + AFTER_MOVE, fullscreen=True), 0)
+        self.assertFalse(offset.moving)
+        self.assertEqual(offset.refresh(5.0, fullscreen=False), 0, "back below the panel: the move starts")
+        self.assertEqual(offset.refresh(5.0 + AFTER_MOVE, fullscreen=False), 32)
+        self.assertFalse(offset.moving)
+
+    def test_the_move_eases_out_and_only_goes_one_way(self) -> None:
+        offset = TopOffset(lambda: 32)
+        offset.refresh(0.0)
+        samples = [offset.refresh(10.0 + MOVE_S * step / 10, fullscreen=True) for step in range(10)]
+        samples.append(offset.refresh(10.0 + AFTER_MOVE, fullscreen=True))
+        self.assertEqual(samples[0], 32)
+        self.assertEqual(samples[-1], 0)
+        self.assertEqual(samples, sorted(samples, reverse=True), "it only moves up the screen")
+        self.assertLess(samples[5], 16, "ease-out: more than half of the way at the half time")
+        self.assertTrue(0 < samples[1] < 32, "the first step is part of the way")
+
+    def test_a_fixed_offset_never_moves_for_a_full_screen_window(self) -> None:
+        offset = TopOffset(lambda: 48, moves=False)
+        self.assertEqual(offset.refresh(0.0), 48)
+        self.assertEqual(offset.refresh(1.0, fullscreen=True), 48)
+        self.assertFalse(offset.moving)
+
+    def test_the_first_value_is_not_eased_from_zero(self) -> None:
+        offset = TopOffset(lambda: 32)
+        self.assertEqual(offset.refresh(0.0, fullscreen=False), 32, "at start-up the island is where it belongs")
+        self.assertFalse(offset.moving)
 
 
 if __name__ == "__main__":

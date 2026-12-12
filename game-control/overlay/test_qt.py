@@ -31,6 +31,7 @@ os.environ["GAME_CONTROL_ISLAND_TOP"] = "0"
 os.environ.pop("WAYLAND_DISPLAY", None)
 
 import overlay as ov  # noqa: E402
+from panel import APPLETS_FILE, MOVE_S, VIEWS_FILE, ConfigWatch, TopOffset, top_panel_thickness  # noqa: E402
 from protocol import CAPTURE_REPLY_EMPTY, CAPTURE_REPLY_SHOWN  # noqa: E402
 
 
@@ -69,7 +70,7 @@ class OverlayQtTest(unittest.TestCase):
         cls.pill_path = os.path.join(_PILLS, "pill.sock")
         cls.events_path = os.path.join(_PILLS, "pill-events.sock")
         cls.client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        cls.client.bind("\0gc-overlay-test-client")
+        cls.client.bind(f"\0gc-overlay-test-client-{os.getpid()}")  # per process: concurrent runs must not clash
         cls.client.settimeout(3.0)
         cls.pill_client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 
@@ -282,6 +283,49 @@ class OverlayQtTest(unittest.TestCase):
         self.assertTrue(wait_for(self.app, lambda: self.island_window() is not None and self.top_edge() is not None))
         self.assertEqual(self.top_edge().property("gapStart"), -1.0, "the island is under the strip (32 px > 26 px)")
         self.assertFalse(self.top_edge().property("gapped"))
+
+    def test_a_full_screen_report_moves_the_island_to_the_top_edge_and_back(self) -> None:
+        self.addCleanup(self.overlay.fullscreen.report, "", False)
+        self.use_top(32)
+        window = self.start_island({"kind": "status", "state": "thinking"}, {"kind": "step", "text": "Open Dolphin"})
+        self.assertEqual(window.property("marginTop"), 32)
+        self.indicator({"agent": "Claude", "tool": "click", "x": 400, "y": 300, "space": [800, 600]})  # the halo, so the strip exists
+        self.assertTrue(wait_for(self.app, lambda: self.top_edge() is not None))
+        self.settle_hover()
+        window = self.island_window()  # made again after the strip (the island stays on top of it)
+        name = self.app.screens()[0].name()
+        self.overlay.fullscreen.report(name, True)
+        self.assertTrue(wait_for(self.app, lambda: window.property("marginTop") == 0), "the island did not move to the top edge")
+        self.assertFalse(window.property("flushTop"), "no panel above: the body bleeds over the top edge again")
+        self.assertTrue(self.top_edge().property("gapped"), "the glow strip has a gap under the island at the top edge")
+        self.overlay.fullscreen.report(name, False)
+        self.assertTrue(wait_for(self.app, lambda: window.property("marginTop") == 32), "the island did not move back under the panel")
+        self.assertTrue(window.property("flushTop"))
+        self.assertFalse(self.top_edge().property("gapped"), "the strip is whole again under the panel")
+
+    def test_the_move_to_the_top_edge_is_eased(self) -> None:
+        self.addCleanup(self.overlay.fullscreen.report, "", False)
+        self.use_top(32)
+        window = self.start_island({"kind": "status", "state": "thinking"}, {"kind": "step", "text": "Open Dolphin"})
+        self.overlay.fullscreen.report(self.app.screens()[0].name(), True)
+        seen = []
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end and window.property("marginTop") != 0:
+            pump(self.app, 0.01)
+            seen.append(window.property("marginTop"))
+        self.assertEqual(seen[-1], 0)
+        self.assertTrue(any(0 < value < 32 for value in seen), f"the island jumped: {seen}")
+
+    def test_a_fixed_offset_stays_put_for_a_full_screen_window(self) -> None:
+        self.addCleanup(self.overlay.fullscreen.report, "", False)
+        previous = self.overlay.top
+        self.overlay.top = ov.TopOffset(lambda: 48, moves=False)
+        self.addCleanup(setattr, self.overlay, "top", previous)
+        window = self.start_island({"kind": "status", "state": "thinking"}, {"kind": "step", "text": "Open Dolphin"})
+        self.overlay.fullscreen.report(self.app.screens()[0].name(), True)
+        pump(self.app, 0.3)
+        self.overlay.render()
+        self.assertEqual(window.property("marginTop"), 48, "GAME_CONTROL_ISLAND_TOP is fixed: it wins")
 
     def test_a_new_edge_strip_is_made_before_the_island_so_the_island_stays_on_top(self) -> None:
         self.use_top(0)
@@ -510,6 +554,57 @@ class OverlayQtTest(unittest.TestCase):
             self.assertEqual(self.overlay.surfaces.count(), 0)
         finally:
             ov._FATAL["reason"] = None
+
+
+class ConfigWatchTests(unittest.TestCase):
+    """The Plasma files are watched. KConfig writes a file by replacing it, so the watch must be taken again."""
+
+    APPLETS = "[Containments][69]\nlocation=3\nplugin=org.kde.panel\n"
+    VIEWS = "[PlasmaViews][Panel 69][Defaults]\nthickness={}\n"
+
+    def setUp(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        self.app = QGuiApplication.instance() or QGuiApplication([ov.BIN])
+        self.config = tempfile.mkdtemp(prefix="gc-config-")
+        self.addCleanup(shutil.rmtree, self.config, True)
+
+    def replace(self, name: str, text: str) -> None:
+        """Write the way KConfig does: a new file, renamed over the old one."""
+        path = os.path.join(self.config, name)
+        with open(path + ".tmp", "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(path + ".tmp", path)
+
+    def test_a_replaced_thickness_file_is_seen_at_once_and_the_watch_is_taken_again(self) -> None:
+        self.replace(APPLETS_FILE, self.APPLETS)
+        self.replace(VIEWS_FILE, self.VIEWS.format(32))
+        top = TopOffset(lambda: top_panel_thickness(self.config))
+        self.assertEqual(top.refresh(0.0), 32)
+        changes = []
+
+        def changed() -> None:
+            changes.append(1)
+            top.invalidate()
+
+        watch = ConfigWatch(self.config, changed)
+        self.addCleanup(setattr, watch, "watcher", None)
+        self.replace(VIEWS_FILE, self.VIEWS.format(40))
+        self.assertTrue(wait_for(self.app, lambda: changes, 3.0), "the replaced file was not seen")
+        self.assertEqual(top.refresh(1.0), 32, "read at once: the move starts")
+        self.assertEqual(top.refresh(1.0 + MOVE_S + 0.01), 40)
+
+        self.replace(VIEWS_FILE, self.VIEWS.format(48))
+        self.assertTrue(wait_for(self.app, lambda: len(changes) == 2, 3.0), "the second replacement was not seen")
+        self.assertEqual(top.refresh(10.0), 40)
+        self.assertEqual(top.refresh(10.0 + MOVE_S + 0.01), 48)
+
+    def test_a_missing_folder_of_config_is_not_an_error(self) -> None:
+        empty = tempfile.mkdtemp(prefix="gc-config-empty-")
+        self.addCleanup(shutil.rmtree, empty, True)
+        watch = ConfigWatch(empty, lambda: None)
+        self.addCleanup(setattr, watch, "watcher", None)
+        self.assertEqual(watch.watcher.files(), [])
 
 
 if __name__ == "__main__":

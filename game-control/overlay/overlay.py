@@ -9,7 +9,8 @@ The island (DESIGN-dynamic-island.md, the shared contract in PLAN-desktop-agent.
 $GAME_CONTROL_PILL_DIR/pill.sock. Its shape follows what it shows (scene.Island). Only its rectangle
 takes the pointer (the window mask), the play/pause, stop and close buttons send their events to
 pill-events.sock, and KWin blurs it behind (blur.py). It sits below the top panel (panel.py): the
-panel's thickness, or GAME_CONTROL_ISLAND_TOP, is its top margin.
+panel's thickness, or GAME_CONTROL_ISLAND_TOP, is its top margin. While a full-screen window is
+active on its output, it moves up to the top edge (fullscreen.py), and moves back when that ends.
 
 Both are hidden while a server captures the screen, when idle, and the process exits after
 ten idle minutes. One instance runs per session (lock file).
@@ -29,7 +30,8 @@ always "generic" and the XDG dirs are writable (paths.qt_environment), so no KDE
 Environment:
   GAME_CONTROL_PILL_DIR          default /tmp/game-control (pill.sock, pill-events.sock)
   GAME_CONTROL_KDE_DIR           where the writable XDG copies go (default /tmp/game-control/kde-xdg)
-  GAME_CONTROL_ISLAND_TOP        the island's top offset in px (0 = flush with the top edge); default: the top panel's thickness
+  GAME_CONTROL_ISLAND_TOP        the island's top offset in px (0 = flush with the top edge); default: the top panel's
+                                 thickness. When set, the offset is fixed: it never moves for a full-screen window
   GAME_CONTROL_OVERLAY_OFFSCREEN=1  tests only: run on the offscreen Qt platform, no Wayland
 """
 
@@ -51,7 +53,8 @@ if HERE not in sys.path:
 
 from ask import FIELD, ISLAND, AskPanel  # noqa: E402
 from capture import CaptureGate  # noqa: E402
-from panel import TopOffset, config_home, island_top  # noqa: E402
+from fullscreen import FullscreenDetector, KWinLink  # noqa: E402
+from panel import ConfigWatch, TopOffset, config_home, fixed_top, island_top  # noqa: E402
 from paths import (  # noqa: E402
     capture_lock,
     ensure_private_dir,
@@ -388,6 +391,7 @@ class Overlay:
         pills: str,
         bound: Optional[BoundSockets] = None,
         config: Optional[str] = None,
+        detect_fullscreen: bool = False,
     ) -> None:
         from PySide6.QtCore import QSocketNotifier, QTimer, QUrl
         from PySide6.QtQml import QQmlComponent, QQmlEngine
@@ -398,8 +402,12 @@ class Overlay:
         self.island = Island(measure=make_measure())
         # The Plasma config folder the panel's thickness is read from (the real one: run() passes it before Qt's XDG copies).
         self.config = config if config is not None else config_home(os.environ, os.path.expanduser("~"))
-        self.top = TopOffset(lambda: island_top(os.environ, self.config))
+        # GAME_CONTROL_ISLAND_TOP set: the offset is fixed. It never moves, and the config is not watched.
+        fixed = fixed_top(os.environ)
+        self.top = TopOffset(lambda: island_top(os.environ, self.config), moves=fixed is None)
         self.top.refresh(self.clock())
+        self.config_watch: Optional[ConfigWatch] = None
+        self.fullscreen = FullscreenDetector(runtime, self.log, self.kick)
         self.ask = AskPanel(self.clock)
         # Whether the pointer is on the island (QML reports it). The island's open state follows it: see _hold_island.
         self._island_pointer = False
@@ -472,6 +480,10 @@ class Overlay:
         self.notifiers[0].activated.connect(lambda _fd: self.on_indicator_readable())
         self.notifiers[1].activated.connect(lambda _fd: self.on_pill_readable())
         self.exit_timer.start()
+        if fixed is None:
+            self.config_watch = ConfigWatch(self.config, self.config_changed)
+        if detect_fullscreen and fixed is None:
+            self.fullscreen.start(KWinLink())
         self.kick()
 
     # -- sockets -----------------------------------------------------------
@@ -623,6 +635,11 @@ class Overlay:
 
     # -- frame loop --------------------------------------------------------
 
+    def config_changed(self) -> None:
+        """A Plasma config file changed: the panel is read again now, not at the next 30 s check."""
+        self.top.invalidate()
+        self.kick()
+
     def kick(self, delay_ms: int = 0) -> None:
         """Run the frame loop within `delay_ms` (sooner if it is already due sooner)."""
         if self.timer.isActive():
@@ -644,7 +661,6 @@ class Overlay:
     def render(self) -> None:
         """One frame: advance the animations, then make the windows match the state."""
         now = self.clock()
-        self.top.refresh(now)
         self.indicator.tick(now)
         if self._island_pointer and not any(key[0] == "island" for key in self.surfaces.live):
             self._forget_island_pointer(now)
@@ -673,7 +689,7 @@ class Overlay:
             self.surfaces.clear()
             self.app.exit(1)
             return
-        busy = self.indicator.busy(now) or self.island.busy(now) or self.ask.visible
+        busy = self.indicator.busy(now) or self.island.busy(now) or self.ask.visible or self.top.moving
         self.kick(FRAME_BUSY_MS if busy else FRAME_REST_MS)
 
     def pip_output(self, outs: list[tuple[object, Rect]]) -> Optional[int]:
@@ -744,6 +760,10 @@ class Overlay:
         frame = self.indicator.frame(now)
         self._masks = {}
         island_index = self.island_output(outs, frame.cursor)
+        # The island's top offset: under the top panel, or at the top edge while a full-screen window is active on
+        # the island's output. It eases between the two (panel.py). Read here, so the panel is read on a frame that runs.
+        full_screen = bool(outs) and self.fullscreen.on_output(outs[island_index][0].name())
+        offset = self.top.refresh(now, full_screen)
         island = None
         cap = 0
         if outs:
@@ -752,8 +772,6 @@ class Overlay:
             self.island.set_cap(cap)
             island = self.island.frame(now)
         shown = island is not None and island.presence > 0.001
-        # The island's top offset (below the top panel). `top` is reused below for the cursor, so it has its own name.
-        offset = self.top.value
         # Below the island: what sits under the island follows its bottom. With no island, the line
         # under the panel is the reference (the island would sit there).
         self._island_bottom = offset + island.shape_h if shown else float(offset)
@@ -888,7 +906,7 @@ class Overlay:
             )
             self._masks[("ask", screen.name())] = rounded_outline(0, 0, ASK_PANEL_W, ASK_PANEL_H, ISLAND_RADIUS, ISLAND_RADIUS)
         if shown:
-            # The island: a window as wide as its widest shape, centred on the output, under the top panel.
+            # The island: a window as wide as its widest shape, centred on the output, under the top panel (or at the top edge).
             # Below a panel (top > 0) there is no screen edge to clip its top, so its top corners are rounded.
             screen, rect = outs[island_index]
             window_w = round(ISLAND_WINDOW_W)
@@ -949,6 +967,8 @@ class Overlay:
 
     def close(self) -> None:
         """Remove the sockets and close the files. Runs when the event loop ends, however it ends."""
+        self.fullscreen.stop()
+        self.config_watch = None
         self.bound.unlink()
         if self.pip_window is not None:
             self.pip_window.setVisible(False)
@@ -1077,7 +1097,7 @@ def run() -> int:
     app.setQuitOnLastWindowClosed(False)
     _STOP["app"] = app
     try:
-        overlay = Overlay(app, runtime, lock_fd, pills, bound, config=config)
+        overlay = Overlay(app, runtime, lock_fd, pills, bound, config=config, detect_fullscreen=True)
     except (OSError, RuntimeError) as err:
         bound.unlink()
         sys.stderr.write(f"[{BIN}] {err}\n")

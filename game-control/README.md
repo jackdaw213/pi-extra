@@ -714,8 +714,8 @@ already set wins.
 ### Dynamic Island
 
 The status pill is now the Dynamic Island (`DESIGN-dynamic-island.md`): one surface at the top
-centre, under the top panel, whose shape follows what it shows. `scene.py` (`Island`) decides
-the state and the size; `qml/Island.qml` draws it.
+centre, under the top panel (or at the top edge while a full-screen window is active), whose shape
+follows what it shows. `scene.py` (`Island`) decides the state and the size; `qml/Island.qml` draws it.
 
 - **Hidden**: nothing before the first question, and after `kde-agent new` (a `clear`).
 - **Line** (640 x 36 px): the current action in bold, with an accent dot. Before the first step it
@@ -796,19 +796,33 @@ question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go 
 The voice input sends `{"kind": "status", "state": "listening" | "hearing" | "transcribing"}`. The KDE agent's
 field sends `ask` and `ask_hide` to the daemon (see "KDE agent").
 
-#### Position: under the top panel
+#### Position: under the top panel, or at the top edge
 
 - The island sits below a panel on the top edge. Plasma's panel reserves no space when windows can
   cover it, so the compositor does not move the island. The overlay moves it instead.
 - `panel.py` reads the panel's thickness from `~/.config/plasma-org.kde.plasma.desktop-appletsrc` (the
   panels at location 3) and `~/.config/plasmashellrc` (their thickness). Both files are only read.
   The largest top panel counts for every screen. No panel gives 0.
-- The overlay reads the offset at start, then again every 30 s.
-- `GAME_CONTROL_ISLAND_TOP=<px>` sets the offset. `0` puts the island flush with the top edge.
+- The overlay watches those two files. A new thickness takes effect at once. The overlay also reads
+  them every 30 s, in case it missed a change.
+- **Full screen.** While a full-screen window is active on the island's output, the island moves up
+  to the top edge (0 px). When that window leaves full screen, or stops being the active window, the
+  island moves back below the panel. The move takes 200 ms and eases out. Only the output with the
+  full-screen window moves its island.
+- The overlay learns which window is active from a small KWin script (`fullscreen.py`). At start, it
+  loads the script through KWin's scripting D-Bus interface, and it runs. The script calls the overlay
+  at `org.gamecontrol.Island` when the active window changes, goes full screen or leaves it, or closes.
+  Nothing polls. At exit, the overlay unloads the script. The script file goes in the overlay's
+  runtime folder. Nothing is written under `~/.config`.
+- If the session bus is missing, the name is taken, or KWin does not load the script, the overlay logs
+  one line (`fullscreen detection is off`). The island then stays under the panel.
+- `GAME_CONTROL_ISLAND_TOP=<px>` sets a fixed offset. `0` puts the island flush with the top edge. A
+  fixed offset never moves: the full-screen move and the config watch are off.
 - Below a panel, the island has no bleed. Its top corners are rounded, and its input and blur
-  outline follows the same shape. Without a panel, the island still bleeds 16 px above the screen.
+  outline follows the same shape. At the top edge, the island still bleeds 16 px above the screen.
 - The top glow strip (`Edge.qml`, 26 px) leaves a gap under the island. The gap is the island's width
-  plus 12 px on each side. It is only made when the island reaches the strip (an offset under 26 px).
+  plus 12 px on each side. It is only made when the island reaches the strip: an offset under 26 px,
+  which is the top edge or the move up.
 - Windows of one layer stack in the order they are made. When a new glow strip is made, the island is
   made again after it, so the island stays on top of the strips.
 
