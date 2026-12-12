@@ -15,8 +15,13 @@ Run it with no arguments. It needs a Wayland session with wlr-layer-shell (KDE P
 wlroots). The launcher sets COMPUTER_USE_LINUX_INDICATOR_BIN to bin/computer-use-linux-indicator
 (this folder), and the Pi extension starts it for the pill (pill_bridge.py).
 
+The sockets are bound first, before Qt loads, so a sender never waits for the windows. SIGTERM,
+SIGINT and SIGHUP end the loop cleanly and remove the socket files. The Qt platform theme is
+always "generic" and the XDG dirs are writable (paths.qt_environment), so no KDE config dialog.
+
 Environment:
   GAME_CONTROL_PILL_DIR          default /tmp/game-control (pill.sock, pill-events.sock)
+  GAME_CONTROL_KDE_DIR           where the writable XDG copies go (default /tmp/game-control/kde-xdg)
   GAME_CONTROL_OVERLAY_OFFSCREEN=1  tests only: run on the offscreen Qt platform, no Wayland
 """
 
@@ -25,6 +30,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+import signal
 import socket
 import sys
 import time
@@ -45,6 +51,7 @@ from paths import (  # noqa: E402
     pill_dir,
     pill_events_socket,
     pill_socket,
+    qt_environment,
 )
 from protocol import (  # noqa: E402
     BIN,
@@ -74,6 +81,7 @@ from scene import (  # noqa: E402
     bounding_box,
     output_index,
 )
+from sprite import SPRITE_SCALE, cursor_sprite  # noqa: E402
 
 OFFSCREEN_ENV = "GAME_CONTROL_OVERLAY_OFFSCREEN"
 LAYER_SHELL_MISSING = "Failed to initialize layer-shell integration"
@@ -181,6 +189,89 @@ class Surfaces:
         self.graveyard.clear()
 
 
+@dataclass
+class BoundSockets:
+    """The indicator and pill sockets, bound before Qt starts. Datagrams wait in the kernel until
+    the event loop reads them, so nothing sent during startup is lost."""
+
+    indicator: socket.socket
+    pill: socket.socket
+    indicator_path: str
+    pill_path: str
+    events_path: str
+
+    def unlink(self) -> None:
+        """Remove the socket files, so a sender gets no ECONNREFUSED from a dead overlay."""
+        for path in (self.indicator_path, self.pill_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def bind_sockets(runtime: str, pills: str) -> BoundSockets:
+    """Bind the two sockets. The caller holds the instance lock, so a leftover file is stale."""
+    indicator_path = indicator_socket(runtime)
+    pill_path = pill_socket(pills)
+    events_path = pill_events_socket(pills)
+    bound: list[socket.socket] = []
+    try:
+        for path in (indicator_path, pill_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            bound.append(sock)
+            sock.bind(path)
+            sock.setblocking(False)
+    except OSError:
+        for sock in bound:
+            sock.close()
+        raise
+    return BoundSockets(bound[0], bound[1], indicator_path, pill_path, events_path)
+
+
+def sprite_url(rgb: tuple[int, int, int]) -> str:
+    """The image provider URL of the cursor sprite for an agent colour."""
+    return "image://sprite/%02x%02x%02x" % rgb
+
+
+DEFAULT_SPRITE_RGB = bytes((0x9B, 0x8C, 0xFF))
+
+
+def make_sprite_provider():
+    """The QML image provider that serves the cursor sprites (sprite.py), one per agent colour."""
+    from PySide6.QtGui import QImage
+    from PySide6.QtQuick import QQuickImageProvider
+
+    class _Sprites(QQuickImageProvider):
+        def __init__(self) -> None:
+            super().__init__(QQuickImageProvider.ImageType.Image)
+            self.images: dict[str, QImage] = {}
+
+        def requestImage(self, image_id, size, requested_size):  # noqa: N802 (Qt name)
+            image = self.images.get(image_id)
+            if image is None:
+                try:
+                    rgb = bytes.fromhex(image_id)
+                except ValueError:
+                    rgb = DEFAULT_SPRITE_RGB
+                if len(rgb) != 3:
+                    rgb = DEFAULT_SPRITE_RGB
+                tint = tuple(channel / 255.0 for channel in rgb)
+                side, data = cursor_sprite(tint, SPRITE_SCALE)
+                image = QImage(data, side, side, side * 4, QImage.Format.Format_ARGB32_Premultiplied).copy()
+                if len(self.images) > 32:
+                    self.images.clear()
+                self.images[image_id] = image
+            size.setWidth(image.width())
+            size.setHeight(image.height())
+            return image
+
+    return _Sprites()
+
+
 class Bridge:
     """The QObject that QML calls: the pill's buttons send their events through here."""
 
@@ -198,8 +289,8 @@ class Bridge:
 class Overlay:
     """The running overlay: the sockets, the frame loop, the capture gate and the windows."""
 
-    def __init__(self, app, runtime: str, lock_fd: int, pills: str) -> None:
-        from PySide6.QtCore import QObject, QSocketNotifier, QTimer, QUrl
+    def __init__(self, app, runtime: str, lock_fd: int, pills: str, bound: Optional[BoundSockets] = None) -> None:
+        from PySide6.QtCore import QSocketNotifier, QTimer, QUrl
         from PySide6.QtQml import QQmlComponent, QQmlEngine
 
         self.app = app
@@ -211,17 +302,21 @@ class Overlay:
         self.last_activity = self.clock()
         self.last_render = self.clock()
 
-        self.indicator_path = indicator_socket(runtime)
-        self.pill_path = pill_socket(pills)
-        self.events_path = pill_events_socket(pills)
-        self.indicator_sock = self._bind(self.indicator_path)
-        self.pill_sock = self._bind(self.pill_path)
+        # The sockets are bound by run() before Qt starts; a test or other caller may bind here.
+        self.bound = bound if bound is not None else bind_sockets(runtime, pills)
+        self.indicator_path = self.bound.indicator_path
+        self.pill_path = self.bound.pill_path
+        self.events_path = self.bound.events_path
+        self.indicator_sock = self.bound.indicator
+        self.pill_sock = self.bound.pill
         self.events_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.events_sock.setblocking(False)
 
         self.engine = QQmlEngine()
         self.bridge = Bridge(self.send_pill_event)
         self.engine.rootContext().setContextProperty("overlay", self.bridge.qobject)
+        self.sprites = make_sprite_provider()
+        self.engine.addImageProvider("sprite", self.sprites)
         here = os.path.join(HERE, "qml")
         self.components = {}
         for name in ("Edge", "Cursor", "Bubble", "Pill"):
@@ -250,16 +345,6 @@ class Overlay:
         self.kick()
 
     # -- sockets -----------------------------------------------------------
-
-    def _bind(self, path: str) -> socket.socket:
-        try:
-            os.unlink(path)  # we hold the lock: a leftover socket is stale
-        except FileNotFoundError:
-            pass
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        sock.bind(path)
-        sock.setblocking(False)
-        return sock
 
     def log(self, message: str) -> None:
         sys.stderr.write(f"[{BIN}] {message}\n")
@@ -400,6 +485,7 @@ class Overlay:
                 "marginLeft": left,
                 "tipX": tip_x,
                 "tipY": tip_y,
+                "sprite": sprite_url(frame.color),
                 "tint": _hex(frame.color),
                 "alpha": frame.alpha,
                 "angle": frame.angle,
@@ -471,7 +557,6 @@ class Overlay:
                     "step": pill.step,
                     "note": pill.note,
                     "takeover": pill.takeover,
-                    "breath": pill.breath,
                     "tint": _hex(PILL_PINK),
                 },
                 mask=(int(PILL_SHADOW), int(PILL_SHADOW), int(PILL_CONTENT[0]), int(PILL_CONTENT[1])),
@@ -494,9 +579,11 @@ class Overlay:
             self.app.quit()
 
     def close(self) -> None:
-        for path in (self.indicator_path, self.pill_path):
+        """Remove the sockets and close the files. Runs when the event loop ends, however it ends."""
+        self.bound.unlink()
+        for sock in (self.indicator_sock, self.pill_sock, self.events_sock):
             try:
-                os.unlink(path)
+                sock.close()
             except OSError:
                 pass
         self.gate.close()
@@ -530,8 +617,24 @@ def _message_handler(_kind, _context, message: str) -> None:
     sys.stderr.write(message + "\n")
 
 
+# Set by the stop signals. Read by run(), which exits cleanly (and removes the socket files) at once.
+_STOP: dict[str, object] = {"requested": False, "app": None}
+
+
+def _request_stop(_signum, _frame) -> None:
+    _STOP["requested"] = True
+    app = _STOP["app"]
+    if app is not None:
+        app.quit()
+
+
 def run() -> int:
-    runtime = fix_environment(os.environ, os.path.expanduser("~"))
+    # Installed first: a signal at any later point ends the overlay cleanly, sockets removed.
+    _STOP["requested"] = False
+    for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        signal.signal(getattr(signal, name), _request_stop)
+    home = os.path.expanduser("~")
+    runtime = fix_environment(os.environ, home)
     try:
         lock_fd = _take_instance_lock(runtime)
     except OSError as err:
@@ -547,26 +650,50 @@ def run() -> int:
         os.environ.setdefault("QT_QPA_PLATFORM", "wayland")
         os.environ.setdefault("QT_WAYLAND_SHELL_INTEGRATION", "layer-shell")
         os.environ.setdefault("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1")
-
-    from PySide6.QtCore import qInstallMessageHandler
-    from PySide6.QtGui import QGuiApplication
-
-    qInstallMessageHandler(_message_handler)
-    app = QGuiApplication([BIN])
-    app.setQuitOnLastWindowClosed(False)
+    # The forced theme and the writable XDG dirs: before Qt reads its environment.
+    qt_environment(os.environ, home)
     pills = pill_dir(os.environ)
     try:
         ensure_private_dir(pills)
     except OSError as err:
         sys.stderr.write(f"[{BIN}] {pills}: {err}\n")
         return 1
+    if _STOP["requested"]:
+        return 0
+    # The sockets answer before the heavy part (Qt, QML) loads: a sender never sees ECONNREFUSED
+    # during startup, and its datagrams wait in the kernel until the event loop reads them.
     try:
-        overlay = Overlay(app, runtime, lock_fd, pills)
+        bound = bind_sockets(runtime, pills)
+    except OSError as err:
+        sys.stderr.write(f"[{BIN}] could not bind the sockets in {runtime}: {err}\n")
+        return 1
+    if _STOP["requested"]:
+        bound.unlink()
+        return 0
+
+    from PySide6.QtCore import qInstallMessageHandler
+    from PySide6.QtGui import QGuiApplication, QSurfaceFormat
+
+    # Four samples per pixel for every window: the shapes and rounded rectangles are anti-aliased.
+    surface = QSurfaceFormat()
+    surface.setSamples(4)
+    surface.setAlphaBufferSize(8)
+    QSurfaceFormat.setDefaultFormat(surface)
+    qInstallMessageHandler(_message_handler)
+    app = QGuiApplication([BIN])
+    app.setQuitOnLastWindowClosed(False)
+    _STOP["app"] = app
+    try:
+        overlay = Overlay(app, runtime, lock_fd, pills, bound)
     except (OSError, RuntimeError) as err:
+        bound.unlink()
         sys.stderr.write(f"[{BIN}] {err}\n")
         return 1
     # Removes the sockets when the event loop ends, however it ends.
     app.aboutToQuit.connect(overlay.close)
+    if _STOP["requested"]:
+        overlay.close()
+        return 0
     return app.exec()
 
 

@@ -453,13 +453,17 @@ already set wins.
 - The look is upstream's, from agent-sh/computer-use-linux v0.7.68
   (`src/bin/computer-use-linux-indicator/main.rs` and `draw.rs`, `src/indicator.rs`): the edge
   glow (26 px strips, 0.55 / 0.18 / 0 alpha), the cursor sprite (112 px, white rim, body and fog
-  tinted with the agent colour, soft shadow), the sway, the press scale (0.88), the glide along a
+  tinted with the agent colour, soft shadow; `sprite.py` computes upstream's anti-aliased formula
+  once per colour and QML draws it as a bitmap), the sway, the press scale (0.88), the glide along a
   bent arc with the same spring, the click ripple, keycaps (at the cursor + 18, 22), the typing
   line (last 40 characters, blinking caret), the fades (0.2 s in, 0.35 s out after 8 s idle) and
   the agent colours.
 - Not copied: upstream's "... is using your computer" pill.
 - Every window is click-through (an empty input region). Nothing takes focus.
 - The overlay hides when idle and exits after ten idle minutes. One instance runs per session.
+- Every window is anti-aliased: the sprite is a bitmap with analytic edges, rounded rectangles are
+  anti-aliased and the surfaces use 4x multisampling. Nothing pulses except the press and the ring.
+- Fades happen once: in when content arrives, out when idle. A steady overlay does not redraw.
 
 ### Status pill
 
@@ -468,8 +472,11 @@ already set wins.
 - It shows the state (thinking, acting, paused, done, error, stopped), the last three lines of
   thinking and text, the current step, and the takeover countdown ("No input detected —
   resuming in N s", in amber).
-- Two buttons: Pause or Resume, and Stop. Only the pill rectangle takes clicks (the window's
-  input mask). Everything else in the window is click-through.
+- The pill does not pulse. Its opacity moves only while it fades in or out, so a steady pill is
+  steady for as long as it shows.
+- Two buttons: Pause or Resume, and Stop. Dark translucent capsules with a hairline border, the
+  pill's font size and family, a lighter fill on hover and on press. Only the pill rectangle takes
+  clicks (the window's input mask). Everything else in the window is click-through.
 - The pill hides after 8 s idle, after 15 s in done, error or stopped, after 10 minutes without a
   message, and during captures.
 - Messages: JSON datagrams to `$GAME_CONTROL_PILL_DIR/pill.sock` (default `/tmp/game-control`,
@@ -498,13 +505,28 @@ already set wins.
 - `GAME_CONTROL_PILL_DIR`: the directory of the pill sockets (default `/tmp/game-control`).
 - `GAME_CONTROL_PILL_AUTOSTART=1`: the pill bridge starts the overlay when a message finds none.
 - `GAME_CONTROL_OVERLAY_OFFSCREEN=1`: tests only. The offscreen Qt platform, no Wayland.
+- `GAME_CONTROL_KDE_DIR`: where the writable XDG copies go (default `/tmp/game-control/kde-xdg`).
+- The Qt platform theme is always `generic`, whatever the session sets. The KDE theme blocks on
+  D-Bus at startup and writes a KConfig file, which showed "Configuration file ... not writable"
+  when `~/.config` was read-only. `overlay-indicator` and `overlay.py` both set this. When the
+  XDG config, data or state dir is read-only, they point it at a writable copy (the rules of
+  `bin/kde-run`).
+
+### Startup and shutdown
+
+- The two sockets are bound before Qt and QML load, so a sender gets no `ECONNREFUSED` during
+  startup. Datagrams wait in the kernel until the event loop reads them.
+- SIGTERM, SIGINT and SIGHUP end the overlay cleanly, and the socket files are removed. A dead
+  overlay (SIGKILL) leaves them behind; the next overlay replaces them.
 
 ### Limits
 
 - Needs wlr-layer-shell. On GNOME the launcher keeps the upstream indicator, and the pill does
   not show. Without layer-shell the overlay exits with "the compositor has no wlr-layer-shell".
 - The look and the input region are verified offscreen (the QML renders, and the windows are
-  created). A live desktop test is still open.
+  created). A live desktop test is still open. `python3 overlay/shots.py OUTDIR` renders the
+  review scenes to PNG offscreen (cursor, glide, ripple, keycaps, typing line, edge halo, the pill
+  states, the button states).
 - Pause holds a running script before its next input. Only Stop ends it.
 - `~/.cache/game-control/bin/computer-use-linux` is shared by all checkouts. The extension that
   loads last writes it.
@@ -514,9 +536,11 @@ already set wins.
 
 From this folder, `npm test` runs `test/pill.test.mjs`, the launcher tests, and
 `python3 -m unittest discover -s overlay`. The Python tests cover the protocol, the capture
-handshake, the animation state, the overlay in-process on the offscreen Qt platform, and the
-processes (the command line, one instance, the capture reply over a real socket, the bridge). They
-run in temporary directories and never touch a live overlay.
+handshake, the animation state, the sprite (`test_sprite.py`), the environment rules and the socket
+files (`test_environment.py`), the overlay in-process on the offscreen Qt platform (steady opacity
+for five seconds, the sprite loaded by QML, the button hover), and the processes (the command line,
+one instance, the capture reply over a real socket, startup datagrams, SIGTERM cleanup, the wrapper's
+environment, the bridge). They run in temporary directories and never touch a live overlay.
 
 ## Install
 

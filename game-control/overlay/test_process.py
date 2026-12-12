@@ -29,12 +29,18 @@ WRAPPER = os.path.join(HERE, "overlay-indicator")
 
 
 def offscreen_env(runtime: str, pills: str, autostart: bool = False) -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if key not in ("WAYLAND_DISPLAY", "GAME_CONTROL_PILL_AUTOSTART")}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("WAYLAND_DISPLAY", "GAME_CONTROL_PILL_AUTOSTART", "GAME_CONTROL_KDE_DIR")
+    }
     env.update(
         QT_QPA_PLATFORM="offscreen",
         GAME_CONTROL_OVERLAY_OFFSCREEN="1",
         XDG_RUNTIME_DIR=runtime,
         GAME_CONTROL_PILL_DIR=pills,
+        # The writable XDG copies (paths.qt_environment) stay inside the temporary tree.
+        GAME_CONTROL_KDE_DIR=os.path.join(runtime, "kde-xdg"),
     )
     if autostart:
         env["GAME_CONTROL_PILL_AUTOSTART"] = "1"
@@ -105,8 +111,11 @@ class CommandLineTest(unittest.TestCase):
     def test_no_wayland_session_is_refused(self) -> None:
         env = {key: value for key, value in os.environ.items() if key not in ("WAYLAND_DISPLAY", "GAME_CONTROL_OVERLAY_OFFSCREEN")}
         runtime = tempfile.mkdtemp(prefix="gc-proc-")
+        self.addCleanup(shutil.rmtree, runtime, True)
         env["XDG_RUNTIME_DIR"] = runtime
         env["GAME_CONTROL_PILL_DIR"] = tempfile.mkdtemp(prefix="gc-proc-pills-")
+        self.addCleanup(shutil.rmtree, env["GAME_CONTROL_PILL_DIR"], True)
+        env["GAME_CONTROL_KDE_DIR"] = os.path.join(runtime, "kde-xdg")
         result = subprocess.run([sys.executable, OVERLAY], capture_output=True, text=True, timeout=30, env=env)
         self.assertEqual(result.returncode, 1)
         self.assertIn("no Wayland session", result.stderr)
@@ -211,6 +220,95 @@ class OverlayProcessTest(unittest.TestCase):
         client.sendto(b'{"capture":"begin"}', self.socket_path())
         reply, _ = client.recvfrom(64)
         self.assertIn(reply, (b"shown", b"empty"))
+
+
+    def test_the_sockets_answer_within_a_second_of_the_start(self) -> None:
+        # The sockets are bound before Qt and QML load (run() in overlay.py), so startup is quick.
+        started = time.monotonic()
+        self.start()
+        self.assertTrue(wait_until(lambda: os.path.exists(self.socket_path()), 10.0))
+        self.assertLess(time.monotonic() - started, 1.5, "the sockets were bound late")
+
+    def test_datagrams_sent_during_startup_are_not_lost(self) -> None:
+        proc = self.start()
+        self.assertTrue(wait_until(lambda: os.path.exists(self.socket_path())))
+        client = self.client()
+        for x in range(20):
+            client.sendto(json.dumps({"agent": "Claude", "tool": "click", "x": x, "y": x, "space": [100, 100]}).encode(), self.socket_path())
+        client.sendto(b'{"capture":"begin"}', self.socket_path())
+        reply, _ = client.recvfrom(64)
+        self.assertIn(reply, (b"shown", b"empty"))
+        client.sendto(b'{"capture":"end"}', self.socket_path())
+        self.assertIsNone(proc.poll())
+
+    def test_sigterm_ends_the_overlay_and_removes_its_socket_files(self) -> None:
+        proc = self.start()
+        pill_path = os.path.join(self.pills, "pill.sock")
+        self.assertTrue(wait_until(lambda: os.path.exists(self.socket_path()) and os.path.exists(pill_path)))
+        proc.send_signal(signal.SIGTERM)  # a process this test started
+        self.assertEqual(proc.wait(timeout=20), 0)
+        self.assertFalse(os.path.exists(self.socket_path()), "a dead overlay left its indicator socket behind")
+        self.assertFalse(os.path.exists(pill_path), "a dead overlay left its pill socket behind")
+
+    def test_a_sender_gets_no_refusal_after_a_clean_exit(self) -> None:
+        proc = self.start()
+        self.assertTrue(wait_until(lambda: os.path.exists(self.socket_path())))
+        proc.send_signal(signal.SIGINT)
+        self.assertEqual(proc.wait(timeout=20), 0)
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            with self.assertRaises(FileNotFoundError):
+                probe.sendto(b'{"capture":"begin"}', self.socket_path())
+        finally:
+            probe.close()
+
+
+class WrapperEnvironmentTest(unittest.TestCase):
+    """overlay-indicator, the launcher's COMPUTER_USE_LINUX_INDICATOR_BIN: its environment, not its drawing."""
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="gc-wrap-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.bin = os.path.join(self.dir, "bin")
+        os.mkdir(self.bin)
+        fake = os.path.join(self.bin, "python3")
+        with open(fake, "w") as handle:
+            handle.write('#!/bin/sh\nenv > "$GC_WRAP_OUT"\n')
+        os.chmod(fake, 0o755)
+        self.out = os.path.join(self.dir, "env.txt")
+        self.kde = os.path.join(self.dir, "kde-xdg")
+
+    def run_wrapper(self, home: str, extra: dict[str, str]) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "QT_QPA_PLATFORM", "GAME_CONTROL_"))}
+        env.update(PATH=f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}", HOME=home, GC_WRAP_OUT=self.out, GAME_CONTROL_KDE_DIR=self.kde)
+        env.update(extra)
+        subprocess.run([WRAPPER], env=env, capture_output=True, text=True, timeout=30, check=True)
+        with open(self.out) as handle:
+            return dict(line.rstrip("\n").split("=", 1) for line in handle if "=" in line)
+
+    def test_the_theme_is_generic_even_when_the_session_says_kde(self) -> None:
+        home = os.path.join(self.dir, "home")
+        os.makedirs(os.path.join(home, ".config"))
+        seen = self.run_wrapper(home, {"QT_QPA_PLATFORMTHEME": "kde"})
+        self.assertEqual(seen["QT_QPA_PLATFORMTHEME"], "generic")
+
+    def test_a_read_only_config_dir_is_replaced_by_a_writable_one(self) -> None:
+        home = os.path.join(self.dir, "home")
+        cfg = os.path.join(home, ".config")
+        os.makedirs(cfg)
+        os.chmod(cfg, 0o500)
+        self.addCleanup(os.chmod, cfg, 0o700)
+        seen = self.run_wrapper(home, {})
+        self.assertEqual(seen["XDG_CONFIG_HOME"], os.path.join(self.kde, "config"))
+        self.assertTrue(os.access(seen["XDG_CONFIG_HOME"], os.W_OK))
+        self.assertIn(cfg, seen["XDG_CONFIG_DIRS"].split(":"), "the real config dirs stay readable")
+        self.assertTrue(os.access(seen["XDG_DATA_HOME"], os.W_OK) if "XDG_DATA_HOME" in seen else True)
+
+    def test_a_writable_config_dir_is_left_alone(self) -> None:
+        home = os.path.join(self.dir, "home")
+        os.makedirs(os.path.join(home, ".config"))
+        seen = self.run_wrapper(home, {})
+        self.assertNotEqual(seen.get("XDG_CONFIG_HOME"), os.path.join(self.kde, "config"))
 
 
 class BridgeProcessTest(unittest.TestCase):

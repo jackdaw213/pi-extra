@@ -54,6 +54,7 @@ Window {
         Repeater {
             model: 4
             Rectangle {
+                antialiasing: true
                 required property int index
                 readonly property int grow: (index + 1) * 2
                 x: frame.x - grow
@@ -66,6 +67,7 @@ Window {
         }
 
         Rectangle {
+            antialiasing: true
             id: frame
             x: 8
             y: 6
@@ -111,6 +113,7 @@ Window {
                         width: capLabel.implicitWidth + 18
                         height: 20
                         Rectangle {
+                            antialiasing: true
                             x: 0
                             y: 2
                             width: cap.width
@@ -119,6 +122,7 @@ Window {
                             color: Qt.rgba(0, 0, 0, 0.5)
                         }
                         Rectangle {
+                            antialiasing: true
                             x: 0
                             y: 0
                             width: cap.width
@@ -152,6 +156,7 @@ Window {
             font.pixelSize: 13
         }
         Rectangle {
+            antialiasing: true
             visible: win.mode === "text" && win.blink
             x: typedText.x + typedText.implicitWidth + 3
             y: frame.y + win.pad

@@ -193,6 +193,86 @@ class OverlayQtTest(unittest.TestCase):
         pump(self.app, 0.05)
         self.assertLessEqual(len(self.overlay.pill.stream), PILL_STREAM_LIMIT)
 
+    def pill_window(self):
+        for key, window in self.overlay.surfaces.live.items():
+            if key[0] == "pill":
+                return window
+        return None
+
+    def qml_item(self, window, name: str):
+        from PySide6.QtCore import QObject
+
+        return window.findChild(QObject, name)
+
+    def start_pill(self, state: str) -> object:
+        """A steady pill in `state`, faded in. Returns its body item."""
+        self.settle()
+        self.pill({"kind": "status", "state": state, "source": "extension"})
+        self.pill({"kind": "thinking", "text": "Looking at the dialog."})
+        self.pill({"kind": "step", "text": "desktop_script: click Save"})
+        self.assertTrue(wait_for(self.app, lambda: self.pill_window() is not None))
+        body = self.qml_item(self.pill_window(), "pillBody")
+        self.assertIsNotNone(body)
+        self.assertTrue(wait_for(self.app, lambda: body.property("opacity") == 1.0, 3.0), "the pill did not fade in")
+        return body
+
+    def sample_opacity(self, body, seconds: float) -> list[tuple[float, float]]:
+        window = self.pill_window()
+        samples = []
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            pump(self.app, 0.05)
+            samples.append((body.property("opacity"), window.property("presence")))
+        return samples
+
+    def test_a_steady_pill_keeps_its_opacity_for_five_seconds(self) -> None:
+        # Regression: the pill's opacity used to oscillate (1 -> 0.5 -> 1 ...) while it was shown.
+        body = self.start_pill("thinking")
+        samples = self.sample_opacity(body, 5.0)
+        self.assertGreater(len(samples), 60)
+        self.assertEqual({round(opacity, 9) for opacity, _ in samples}, {1.0})
+        self.assertEqual({presence for _, presence in samples}, {1.0})
+
+    def test_an_idle_pill_stays_steady_until_it_hides(self) -> None:
+        body = self.start_pill("idle")
+        samples = self.sample_opacity(body, 5.0)
+        self.assertEqual({round(opacity, 9) for opacity, _ in samples}, {1.0})
+
+    def test_the_cursor_arrow_is_loaded_from_the_sprite_provider(self) -> None:
+        self.settle()
+        self.indicator({"agent": "Claude", "tool": "click", "x": 300, "y": 200, "space": [800, 600]})
+        self.assertTrue(wait_for(self.app, lambda: any(key[0] == "cursor" for key in self.overlay.surfaces.live)))
+        window = next(w for key, w in self.overlay.surfaces.live.items() if key[0] == "cursor")
+        arrow = self.qml_item(window, "arrow")
+        self.assertIsNotNone(arrow)
+        self.assertTrue(wait_for(self.app, lambda: arrow.property("progress") == 1.0, 3.0), "the sprite did not load")
+        self.assertEqual(arrow.property("source").toString(), "image://sprite/e08a67")
+        self.assertEqual(int(arrow.property("width")), 112)
+
+    def test_a_pill_button_lights_up_under_the_pointer(self) -> None:
+        from PySide6.QtCore import QPoint, QPointF
+        from PySide6.QtTest import QTest
+
+        self.start_pill("thinking")
+        window = self.pill_window()
+
+        def buttons(item, found):
+            for child in item.childItems():
+                if child.property("label") in ("Pause", "Stop"):
+                    found[child.property("label")] = child
+                buttons(child, found)
+            return found
+
+        found = buttons(window.contentItem(), {})
+        self.assertEqual(set(found), {"Pause", "Stop"})
+        stop = found["Stop"]
+        rest = stop.property("color").alphaF()
+        centre = stop.mapToScene(QPointF(stop.width() / 2, stop.height() / 2))
+        QTest.mouseMove(window, QPoint(int(centre.x()), int(centre.y())))
+        self.assertTrue(wait_for(self.app, lambda: stop.property("color").alphaF() > rest + 0.02, 2.0), "no hover state")
+        QTest.mouseMove(window, QPoint(0, 0))
+        self.assertTrue(wait_for(self.app, lambda: abs(stop.property("color").alphaF() - rest) < 0.01, 2.0), "the hover state did not clear")
+
     def test_z_a_compositor_without_layer_shell_ends_the_overlay(self) -> None:
         try:
             ov._message_handler(None, None, "Failed to initialize layer-shell integration, possibly because compositor does not support the layer-shell protocol")

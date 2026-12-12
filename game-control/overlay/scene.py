@@ -308,7 +308,6 @@ class PillFrame:
     step: str
     note: str
     takeover: int
-    breath: float
     busy: bool
 
 
@@ -335,6 +334,9 @@ class Pill:
                 self.state = message.state
                 self.state_at = now
             self.note = message.text[:PILL_STEP_LIMIT]
+            # A new state ends a takeover countdown (the watcher sends "acting" on resume).
+            if message.state != "paused":
+                self.takeover = 0
         elif message.kind in ("thinking", "text"):
             self.stream = (self.stream + message.text)[-PILL_STREAM_LIMIT:]
         elif message.kind == "step":
@@ -351,6 +353,8 @@ class Pill:
         """The state, or idle when nothing came for a long time (a Pi that died mid-turn)."""
         if self.last_message_at is not None and now - self.last_message_at > PILL_STALE:
             return "idle"
+        if self.takeover > 0:
+            return "paused"  # the operator has the input; the countdown runs
         return self.state
 
     def wants_visible(self, now: float) -> bool:
@@ -369,26 +373,25 @@ class Pill:
         return False
 
     def tick(self, now: float, dt: float) -> None:
-        target = 1.0 if self.wants_visible(now) else 0.0
-        if target > self.presence:
+        """Fade towards the wanted presence. Once there, presence stays put: a steady pill is steady."""
+        if self.wants_visible(now):
             self.presence = min(1.0, self.presence + dt / FADE_IN)
         else:
             self.presence = max(0.0, self.presence - dt / FADE_OUT)
 
     def busy(self, now: float) -> bool:
-        return self.presence not in (0.0, 1.0) or self.effective_state(now) in ("thinking", "acting")
+        """Only a fade needs fast frames. Content changes arrive as datagrams and kick the loop."""
+        return self.presence not in (0.0, 1.0)
 
     def frame(self, now: float) -> PillFrame:
         state = self.effective_state(now)
-        breath = 0.65 + 0.35 * abs(math.sin(now * math.pi)) if state in ("thinking", "acting") else 1.0
         return PillFrame(
             presence=self.presence,
             state=state or "idle",
-            paused=state == "paused",
+            paused=self.state == "paused",  # the Pause button state, not the takeover
             stream=self.stream,
             step=self.step,
             note=self.note,
             takeover=self.takeover,
-            breath=breath,
             busy=self.busy(now),
         )
