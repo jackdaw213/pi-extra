@@ -10,4 +10,7 @@ argv = pc.pi_argv(paths)
 i = argv.index("--mode"); argv[i:i+2] = ["-p", "--mode", "json"]
 think = sys.argv[2] if len(sys.argv) > 2 else None
 if think: argv[argv.index("--thinking") + 1] = think
+# Benchmark runs are not kept: they must not show up in `kde-agent sessions`.
+if "--session-dir" in argv:
+    i = argv.index("--session-dir"); argv[i:i+2] = ["--no-session"]
 print(json.dumps({"home": home, "argv": argv}))
