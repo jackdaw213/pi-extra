@@ -1,0 +1,6 @@
+{
+  "name": "game-control",
+  "private": true,
+  "type": "module",
+  "pi": { "extensions": ["./index.ts"] }
+}
