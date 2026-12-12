@@ -41,7 +41,9 @@ That looked like a hung command.
 
 It sends config, data and state writes to `/tmp/game-control/kde-xdg/`
 (`GAME_CONTROL_KDE_DIR`) and keeps the real dirs readable as lower-priority
-`XDG_CONFIG_DIRS` / `XDG_DATA_DIRS`, so theme and settings still apply. Only
+`XDG_CONFIG_DIRS` / `XDG_DATA_DIRS`, so theme and settings still apply. Theme engines that read only the primary
+config dir (Kvantum, GTK, qt5ct/qt6ct, fontconfig) get symlinks to the real
+dirs in the temp config. Only
 dirs that are not writable get redirected. Start GUI apps with
 `setsid -f bin/kde-run <app>`.
 

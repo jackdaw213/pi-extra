@@ -13,6 +13,11 @@ if [ ! -w "$cfg" ]; then
   mkdir -p -m 700 "$base/config"
   export XDG_CONFIG_DIRS="$cfg:${XDG_CONFIG_DIRS:-/etc/xdg}"
   export XDG_CONFIG_HOME="$base/config"
+  # Theme engines that read only $XDG_CONFIG_HOME (not XDG_CONFIG_DIRS):
+  # link their read-only dirs in, so apps keep the user's look.
+  for n in Kvantum gtk-3.0 gtk-4.0 gtkrc gtkrc-2.0 qt5ct qt6ct fontconfig; do
+    [ -e "$cfg/$n" ] && [ ! -e "$base/config/$n" ] && ln -s "$cfg/$n" "$base/config/$n"
+  done
 fi
 if [ ! -w "$data" ]; then
   mkdir -p -m 700 "$base/data"
