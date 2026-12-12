@@ -7,7 +7,7 @@ import { register } from "node:module";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, existsSync, chmodSync } from "node:fs";
+import { mkdtempSync, existsSync, chmodSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,7 +17,7 @@ register("./hooks.mjs", import.meta.url);
 const PAUSE_DIR = mkdtempSync(join(tmpdir(), "gc-pill-pause-"));
 process.env.GAME_CONTROL_STATE_DIR = PAUSE_DIR;
 const pill = await import("../pill.ts");
-const { PillClient, clipText, parsePillEvent, registerPill, shapeMessage, toolLabel, bashLabel, failureStep, PILL_STEP_CHARS, PILL_TEXT_CHARS, LABEL_CHARS } = pill;
+const { PillClient, clipText, parsePillEvent, registerPill, shapeMessage, toolLabel, bashLabel, failureStep, isChildSession, PILL_OWNER_KEY, PILL_STEP_CHARS, PILL_TEXT_CHARS, LABEL_CHARS } = pill;
 const desktop = await import("../desktop-script.ts");
 const { Type } = await import("./typebox-stub.mjs");
 
@@ -72,7 +72,18 @@ function sentLines(children) {
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+/** No session owns the pill in this process: a test starts from a free slot. */
+function freePillSlot() {
+	delete globalThis[PILL_OWNER_KEY];
+}
+
+/** A session context: its header names the session and, for a subagent, its parent. */
+function sessionCtx(id, parentSession) {
+	return { abort: () => undefined, sessionManager: { getHeader: () => ({ session: id, parentSession }) } };
+}
+
 function controllerFixture({ enabled = true, bridge = "/opt/gc/overlay/pill_bridge.py" } = {}) {
+	freePillSlot();
 	const pi = fakePi();
 	const { children, spawnFn } = recordingSpawn();
 	const calls = { abort: 0, reset: [], pause: [] };
@@ -119,36 +130,158 @@ describe("message shaping", () => {
 		assert.equal(parsePillEvent('{"event":5}'), null);
 	});
 
-	test("a tool step is its action label (design section 2): the same table as agent/mapping.py", () => {
+	test("a bash step says what the command does and on what (the same rules as agent/mapping.py)", () => {
 		assert.equal(toolLabel("bash", { command: "host-run dolphin /tmp" }), "Open Dolphin");
 		assert.equal(toolLabel("bash", { command: "host-run kcalc" }), "Open KCalc");
 		assert.equal(toolLabel("bash", { command: "host-run systemsettings" }), "Open System Settings");
 		assert.equal(toolLabel("bash", { command: "/home/x/bin/host-run zen-browser" }), "Open Zen Browser");
 		assert.equal(toolLabel("bash", { command: "host-run gimp" }), "Open gimp");
 		assert.equal(toolLabel("bash", { command: 'yt-dlp "ytsearch5:nether portal" --dump-json' }), "Searching videos");
-		assert.equal(toolLabel("bash", { command: "mv a.txt b.txt" }), "Rename file");
-		assert.equal(toolLabel("bash", { command: "mkdir -p folder4" }), "Create folder");
-		assert.equal(toolLabel("bash", { command: "ls -la\nrm -rf x" }), "Looking at files");
-		assert.equal(toolLabel("bash", { command: "find ~ -name x" }), "Looking at files");
-		assert.equal(toolLabel("bash", { command: "grep -r foo ." }), "Looking at files");
-		assert.equal(toolLabel("bash", { command: "make build" }), "Running a command");
-		assert.equal(toolLabel("bash", { command: "cd /tmp && mkdir folder4" }), "Create folder", "the first known segment of a chain");
-		assert.equal(toolLabel("read", { path: "/home/a/notes.txt" }), "Reading notes.txt");
-		assert.equal(toolLabel("edit", { path: "/home/a/config.json" }), "Editing config.json");
-		assert.equal(toolLabel("write", { path: "/tmp/out.md" }), "Writing out.md");
+		assert.equal(toolLabel("bash", { command: "mv a.txt b.txt" }), "Renaming a.txt to b.txt");
+		assert.equal(toolLabel("bash", { command: "mkdir -p folder4" }), "Creating folder folder4");
+		assert.equal(toolLabel("bash", { command: "ls -la\nrm -rf x" }), "Listing files in this folder");
+		assert.equal(toolLabel("bash", { command: "find ~ -name x" }), "Finding files in ~");
+		assert.equal(toolLabel("bash", { command: "grep -r foo ." }), 'Searching for "foo" in files');
+		assert.equal(toolLabel("bash", { command: "make build" }), "Running make build");
+		assert.equal(toolLabel("bash", { command: "cd /tmp && mkdir folder4" }), "Creating folder folder4", "the first meaningful segment of a chain");
+		assert.equal(toolLabel("bash", { command: "cd /x" }), "Running a command", "nothing meaningful is left");
+		assert.equal(toolLabel("bash", {}), "Running a command", "no command: the generic bash step");
+		assert.equal(bashLabel("host-run dolphin"), "Open Dolphin");
+		assert.ok(toolLabel("bash", { command: "host-run " + "x".repeat(900) }).length <= LABEL_CHARS);
+	});
+
+	test("bash skips cd, echo, environment assignments, sudo, timeout and redirections", () => {
+		assert.equal(bashLabel("echo start; cat notes.txt"), "Reading notes.txt");
+		assert.equal(bashLabel("FOO=1 BAR=2 make test"), "Running make test");
+		assert.equal(bashLabel("sudo -u root systemctl restart x"), "Checking services");
+		assert.equal(bashLabel("timeout -s KILL 10s make build"), "Running make build");
+		assert.equal(bashLabel("timeout 5 sleep 5"), "Waiting");
+		assert.equal(bashLabel("ls 2>&1 | grep x"), "Listing files in this folder");
+		assert.equal(bashLabel("ls > out.txt"), "Listing files in this folder");
+		assert.equal(bashLabel("git -C /x/y log --oneline"), "Reading git history");
+	});
+
+	test("bash labels read the table: files, folders, search, git, tests, packages, network, processes", () => {
+		assert.equal(bashLabel("cat -n /x/y/z.md | head -20"), "Reading z.md (y/)");
+		assert.equal(bashLabel("head -n 5 notes/a.md"), "Reading a.md (notes/)");
+		assert.equal(bashLabel("grep -rn 'needle here' src/"), 'Searching for "needle here" in src/');
+		assert.equal(bashLabel("rg needle"), 'Searching for "needle" in files');
+		assert.equal(bashLabel("fd -e py . src/"), "Finding files in src/");
+		assert.equal(bashLabel("mv /x/a.txt /y/b.txt"), "Renaming a.txt (x/) to b.txt (y/)");
+		assert.equal(bashLabel("mv a b c dir/"), "Moving files to dir/");
+		assert.equal(bashLabel("cp -r src/ backup/"), "Copying src/ to backup/");
+		assert.equal(bashLabel("rm x"), "Deleting x");
+		assert.equal(bashLabel("rm -rf a b c"), "Deleting 3 items");
+		assert.equal(bashLabel("touch notes/new.md"), "Creating file new.md (notes/)");
+		assert.equal(bashLabel("git status"), "Checking git status");
+		assert.equal(bashLabel("git diff HEAD~1"), "Comparing changes");
+		assert.equal(bashLabel("git add -A"), "Staging changes");
+		assert.equal(bashLabel("git commit -m msg"), "Committing changes");
+		assert.equal(bashLabel("git worktree add ../x"), "Managing git worktrees");
+		assert.equal(bashLabel("git merge gc-island2"), "Merging branches");
+		assert.equal(bashLabel("git checkout main"), "Running git checkout");
+		assert.equal(bashLabel("npm test"), "Running the tests");
+		assert.equal(bashLabel("pytest -q"), "Running the tests");
+		assert.equal(bashLabel("node --test test/pill.test.mjs"), "Running the tests");
+		assert.equal(bashLabel("python3 -m unittest discover -s overlay"), "Running the tests");
+		assert.equal(bashLabel("npm install"), "Installing packages");
+		assert.equal(bashLabel("python3 agent/fake_pi.py --x"), "Running fake_pi.py");
+		assert.equal(bashLabel("node -e 'console.log(1)'"), "Running a script");
+		assert.equal(bashLabel("curl -s https://www.example.com/a?b=c"), "Fetching example.com");
+		assert.equal(bashLabel("wget http://files.example.org:8080/x.zip"), "Fetching files.example.org");
+		assert.equal(bashLabel("ssh -p 2222 pi@box.local"), "Connecting to box.local");
+		assert.equal(bashLabel("journalctl -b -p err"), "Reading system logs");
+		assert.equal(bashLabel("pgrep -af overlay"), "Checking processes");
+		assert.equal(bashLabel("du -sh ~/Pictures"), "Checking disk space");
+		assert.equal(bashLabel("sleep 5"), "Waiting");
+	});
+
+	test("file tools name the file, its folder in brackets, and images as images", () => {
+		assert.equal(toolLabel("read", { path: "/home/a/notes.txt" }), "Reading notes.txt (a/)");
+		assert.equal(toolLabel("read", { path: "shots/photo.png" }), "Looking at image photo.png (shots/)");
+		assert.equal(toolLabel("edit", { path: "shots/photo.JPEG" }), "Looking at image photo.JPEG (shots/)");
+		assert.equal(toolLabel("write", { path: "/tmp/out.md" }), "Writing out.md (tmp/)");
+		assert.equal(toolLabel("edit", { path: "pill.ts" }), "Editing pill.ts", "no parent for a bare name");
+		assert.equal(toolLabel("read", { path: "/" }), "Reading /");
 		assert.equal(toolLabel("read", {}), "Reading a file");
-		assert.equal(toolLabel("grep", { pattern: "x" }), "Searching files");
-		assert.equal(toolLabel("find", { path: "/tmp" }), "Searching files");
+		assert.equal(toolLabel("edit", { path: "." }), "Editing a file", "a path that names nothing");
+		assert.equal(toolLabel("write", {}), "Writing a file");
+	});
+
+	test("the search and list tools: pattern clipped, path base, files as the default", () => {
+		assert.equal(toolLabel("grep", { pattern: "a very long pattern that goes past the limit", path: "src/" }), 'Searching for "a very long pattern that" in src/');
+		assert.equal(toolLabel("grep", { pattern: "x" }), 'Searching for "x" in files');
+		assert.equal(toolLabel("grep", { pattern: "x", path: "/home/a/game-control/overlay/scene.py" }), 'Searching for "x" in scene.py (overlay/)');
+		assert.equal(toolLabel("grep", { path: "src/" }), "Searching files", "no pattern");
+		assert.equal(toolLabel("find", { pattern: "*.ts", path: "dir/" }), 'Finding files "*.ts" in dir/');
+		assert.equal(toolLabel("find", { pattern: "*.ts" }), 'Finding files "*.ts" in this folder');
+		assert.equal(toolLabel("find", { path: "/tmp/x" }), "Finding files in x (tmp/)");
+		assert.equal(toolLabel("ls", { path: "dir/" }), "Listing dir/");
+		assert.equal(toolLabel("ls", {}), "Listing files");
+	});
+
+	test("the other tools: helpers, workflows, the browser, web reads, desktop_script", () => {
+		assert.equal(toolLabel("desktop_script", { label: "Create folder folder4", code: "..." }), "Create folder folder4");
+		assert.equal(toolLabel("desktop_script", { windows: ["KCalc"], code: "..." }), "Working in KCalc");
+		assert.equal(toolLabel("desktop_script", { label: "   ", windows: ["Zen"] }), "Working in Zen", "a blank label is no label");
+		assert.equal(toolLabel("desktop_script", {}), "Using the desktop");
+		assert.equal(toolLabel("Agent", { description: "Check the logs", prompt: "x" }), "Starting helper: Check the logs");
+		assert.equal(toolLabel("get_subagent_result", { agent_id: "explore-2" }), "Waiting for helper explore-2");
+		assert.equal(toolLabel("steer_subagent", { agent_id: "x", message: "y" }), "Steering a helper");
+		assert.equal(toolLabel("list_subagents", {}), "Checking helpers");
+		assert.equal(toolLabel("SubagentWorkflow", {}), "Running a workflow");
+		assert.equal(toolLabel("mcp__pi__codemode", {}), "Running a tool script", "the MCP server prefix goes");
+		assert.equal(toolLabel("mcp__pi__todo", {}), "Updating the task list");
+		assert.equal(toolLabel("ask_user_question", {}), "Asking you a question");
+		assert.equal(toolLabel("web_search", { query: "nether portal guide" }), "Searching the web: nether portal guide");
+		assert.equal(toolLabel("web_search", { queries: ["one", "two"] }), "Searching the web: one");
+		assert.equal(toolLabel("fetch_content", { url: "https://www.reddit.com/r/minecraft" }), "Reading reddit.com");
+		assert.equal(toolLabel("fetch_content", { urls: ["https://example.com/a"] }), "Reading example.com");
+		assert.equal(toolLabel("web_extract", {}), "Reading a page");
 		assert.equal(toolLabel("mcp__bladebro__act", { url: "https://www.youtube.com/results?q=x" }), "Opening youtube.com");
 		assert.equal(toolLabel("mcp__bladebro__see", { url: "https://wiki.example.org/a" }), "Opening wiki.example.org");
 		assert.equal(toolLabel("mcp__bladebro__see", {}), "Reading the page");
 		assert.equal(toolLabel("mcp__bladebro__act", { action: "click", label: "Accept all" }), "Clicking Accept all");
 		assert.equal(toolLabel("mcp__bladebro__act", { action: "type", label: "Search" }), "Using the browser");
-		assert.equal(toolLabel("desktop_script", { label: "Create folder folder4", code: "..." }), "Create folder folder4");
-		assert.equal(toolLabel("desktop_script", { windows: ["KCalc"], code: "..." }), "Using the desktop");
-		assert.equal(toolLabel("web_fetch", undefined), "web_fetch");
-		assert.ok(toolLabel("bash", { command: "host-run " + "x".repeat(900) }).length <= LABEL_CHARS);
-		assert.equal(bashLabel("host-run dolphin"), "Open Dolphin");
+	});
+
+	test("an unknown tool name reads as words: the first letter up, the rest as they are", () => {
+		assert.equal(toolLabel("get_subagent_result", undefined), "Waiting for a helper");
+		assert.equal(toolLabel("web_fetch", undefined), "Web fetch");
+		assert.equal(toolLabel("mcp__other__do_thing", {}), "Do thing");
+		assert.equal(toolLabel("SomeCamelTool", {}), "Some camel tool");
+		assert.equal(toolLabel("", {}), "Using a tool");
+	});
+
+	test("a label is at most LABEL_CHARS characters, whatever the input", () => {
+		const long = "x".repeat(500);
+		for (const [name, args] of [
+			["bash", { command: `make ${long}` }],
+			["bash", { command: `mv ${long}.txt ${long}.txt` }],
+			["bash", { command: `grep "${long}" ${long}/${long}.txt` }],
+			["read", { path: `${long}/${long}.png` }],
+			["web_search", { query: long }],
+			["desktop_script", { label: long }],
+			["Agent", { description: long }],
+		]) {
+			assert.ok(toolLabel(name, args).length <= LABEL_CHARS, `${name}: ${toolLabel(name, args).length}`);
+		}
+	});
+
+	test("the kde-agent calls in bash read as the terminal pill's steps", () => {
+		assert.equal(bashLabel('kde-agent search "building a nether portal" -n 5 --show'), "Searching videos: building a nether portal");
+		assert.equal(bashLabel("kde-agent pip corner tl"), "Moving picture-in-picture");
+		assert.equal(bashLabel("kde-agent cards --clear"), "Showing cards");
+		assert.equal(bashLabel("ls -la; kde-agent cards --clear"), "Showing cards", "a kde-agent line decides, as in agent/mapping.py");
+		assert.equal(bashLabel("kde-agent constructor"), "Running kde-agent constructor", "an unknown kde-agent word is no step: the generic rule");
+	});
+
+	test("the shared cases (test/tool-labels.json) give the same labels as agent/mapping.py", () => {
+		const rows = JSON.parse(readFileSync(join(HERE, "tool-labels.json"), "utf8"));
+		assert.ok(rows.length > 100);
+		for (const row of rows) {
+			assert.equal(toolLabel(row.tool, row.args), row.label, `${row.tool} ${JSON.stringify(row.args)}`);
+		}
 	});
 
 	test("a failed tool says which step failed; a successful one adds none", () => {
@@ -181,7 +314,7 @@ describe("the controller: Pi's events become pill messages", () => {
 		]);
 		assert.equal(lines[2].text, "Looking");
 		assert.equal(lines[3].text, "Done.");
-		assert.equal(lines[5].text, "Using the desktop", "the step is the action label; a successful end adds no line");
+		assert.equal(lines[5].text, "Working in KCalc", "the step is the action label; a successful end adds no line");
 		assert.ok(lines.every((l) => l.source === "extension"));
 		assert.equal(children.length, 1, "one bridge child for the whole turn");
 		assert.equal(children[0].command, "python3");
@@ -195,7 +328,7 @@ describe("the controller: Pi's events become pill messages", () => {
 		await pi.emit("tool_execution_end", { toolName: "bash", isError: true });
 		await pi.emit("agent_settled", { aborted: true }, ctx);
 		const lines = sentLines(children);
-		assert.ok(lines.some((l) => l.kind === "step" && l.text === "bash failed"), "the failed tool is a step");
+		assert.ok(lines.some((l) => l.kind === "step" && l.text === "Running a command failed"), "the failed tool is a step");
 		assert.equal(lines.at(-1).state, "stopped");
 		controller.dispose();
 	});
@@ -208,7 +341,7 @@ describe("the controller: Pi's events become pill messages", () => {
 		await pi.emit("tool_execution_end", { toolName: "read", isError: true, toolCallId: "c1", result: { content: [] } });
 		await pi.emit("tool_execution_end", { toolName: "bash", isError: false, toolCallId: "c2" });
 		const steps = sentLines(children).filter((l) => l.kind === "step").map((l) => l.text);
-		assert.deepEqual(steps, ["Reading notes.txt", "Create folder", "Reading notes.txt failed"]);
+		assert.deepEqual(steps, ["Reading notes.txt (a/)", "Creating folder x", "Reading notes.txt (a/) failed"]);
 		controller.dispose();
 	});
 
@@ -348,6 +481,114 @@ describe("PillClient", () => {
 		const exited = new Promise((resolve) => child.on("exit", (code) => resolve(code)));
 		child.stdin.end();
 		assert.equal(await exited, 0);
+	});
+});
+
+describe("one pill per process: a subagent's session never owns it", () => {
+	const opts = (spawnFn, host) => ({
+		bridge: "/opt/gc/overlay/pill_bridge.py",
+		enabled: true,
+		python: "python3",
+		spawnFn,
+		host,
+	});
+	const host = () => ({ resetDesktop: () => undefined, setPause: () => undefined });
+
+	test("isChildSession reads the header's parent session and never throws", () => {
+		assert.equal(isChildSession(sessionCtx("a")), false);
+		assert.equal(isChildSession(sessionCtx("b", "a")), true);
+		assert.equal(isChildSession({}), false);
+		assert.equal(isChildSession(undefined), false);
+		assert.equal(isChildSession({ sessionManager: { getHeader: () => { throw new Error("x"); } } }), false);
+	});
+
+	test("the first session owns the pill; a child session in the same process sends nothing and starts no bridge", async () => {
+		freePillSlot();
+		const { children, spawnFn } = recordingSpawn();
+		const owner = fakePi();
+		const child = fakePi();
+		const ownerPill = registerPill(owner, opts(spawnFn, host()));
+		const childPill = registerPill(child, opts(spawnFn, host()));
+		// The child starts first in this test, to show the header decides, not the order.
+		await child.emit("session_start", {}, sessionCtx("child", "owner"));
+		await child.emit("agent_start", {}, sessionCtx("child", "owner"));
+		await child.emit("tool_execution_start", { toolName: "read", args: { path: "/a/x.txt" } }, sessionCtx("child", "owner"));
+		childPill.step("desktop_script: KCalc");
+		assert.equal(children.length, 0, "a child session starts no bridge");
+		await owner.emit("session_start", {}, sessionCtx("owner"));
+		await owner.emit("agent_start", {}, sessionCtx("owner"));
+		await owner.emit("tool_execution_start", { toolName: "bash", args: { command: "ls" } }, sessionCtx("owner"));
+		assert.equal(children.length, 1, "only the owner starts the bridge");
+		const texts = sentLines(children).filter((l) => l.kind === "step").map((l) => l.text);
+		assert.deepEqual(texts, ["Listing files in this folder"], "the child's steps never reach the pill");
+		ownerPill.dispose();
+		childPill.dispose();
+	});
+
+	test("a child session that comes alone (no owner yet) does not take the slot", async () => {
+		freePillSlot();
+		const { children, spawnFn } = recordingSpawn();
+		const child = fakePi();
+		const childPill = registerPill(child, opts(spawnFn, host()));
+		await child.emit("agent_start", {}, sessionCtx("child", "parent"));
+		childPill.turnStarted();
+		assert.equal(children.length, 0);
+		assert.equal(globalThis[PILL_OWNER_KEY], undefined, "the slot stays free for the parent");
+		childPill.dispose();
+	});
+
+	test("a child's shutdown does not release the owner's slot", async () => {
+		freePillSlot();
+		const { children, spawnFn } = recordingSpawn();
+		const owner = fakePi();
+		const child = fakePi();
+		const ownerPill = registerPill(owner, opts(spawnFn, host()));
+		const childPill = registerPill(child, opts(spawnFn, host()));
+		await owner.emit("agent_start", {}, sessionCtx("owner"));
+		childPill.dispose();
+		ownerPill.thinking("still mine");
+		assert.equal(sentLines(children).at(-1).text, "still mine");
+		ownerPill.dispose();
+	});
+
+	test("when the owner shuts down, the next session in the process can claim the pill", async () => {
+		freePillSlot();
+		const { children, spawnFn } = recordingSpawn();
+		const first = fakePi();
+		const firstPill = registerPill(first, opts(spawnFn, host()));
+		await first.emit("agent_start", {}, sessionCtx("first"));
+		assert.equal(children.length, 1);
+		firstPill.dispose();
+		assert.equal(globalThis[PILL_OWNER_KEY], undefined, "the owner's shutdown frees the slot");
+		firstPill.thinking("after shutdown");
+		assert.equal(children.length, 1, "a released owner sends nothing");
+
+		const next = fakePi();
+		const nextPill = registerPill(next, opts(spawnFn, host()));
+		await next.emit("session_start", {}, sessionCtx("next"));
+		assert.equal(children.length, 1, "claiming starts no bridge: the first message does");
+		await next.emit("agent_start", {}, sessionCtx("next"));
+		assert.equal(children.length, 2, "the next session starts its own bridge");
+		assert.equal(sentLines([children[1]]).at(0).kind, "clear");
+		nextPill.dispose();
+	});
+
+	test("a second top-level session waits for the owner; clicks reach only the owner", async () => {
+		freePillSlot();
+		const calls = { abort: 0 };
+		const { children, spawnFn } = recordingSpawn();
+		const a = fakePi();
+		const b = fakePi();
+		const pillA = registerPill(a, opts(spawnFn, host()));
+		const pillB = registerPill(b, opts(spawnFn, host()));
+		await a.emit("agent_start", {}, { abort: () => (calls.abort += 1) });
+		await b.emit("agent_start", {}, { abort: () => (calls.abort += 100) });
+		assert.equal(children.length, 1, "b does not start a bridge while a owns the pill");
+		children[0].stdout.write('{"event":"stop"}\n');
+		await tick();
+		assert.equal(calls.abort, 1, "the Stop aborts the owner's turn, not b's");
+		pillA.dispose();
+		pillB.dispose();
 	});
 });
 

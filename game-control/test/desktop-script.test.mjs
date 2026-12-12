@@ -13,11 +13,11 @@
 import { test, describe, after } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KCALC, ZEN, KONSOLE, fakeDesktop, inputsSince } from "./fake-desktop.mjs";
@@ -32,8 +32,13 @@ process.env.GAME_CONTROL_TAKEOVER = "off";
 // live session's environment, so the overlay is switched off and the pill directory is a temp dir.
 process.env.GAME_CONTROL_OVERLAY = "off";
 process.env.GAME_CONTROL_PILL_DIR = mkdtempSync(join(tmpdir(), "gc-ds-pill-"));
+// The state dir is a temp folder, so screenshot files never reach the live shots folder.
+const STATE_DIR = mkdtempSync(join(tmpdir(), "gc-ds-state-"));
+process.env.GAME_CONTROL_STATE_DIR = STATE_DIR;
+const SHOTS = join(STATE_DIR, "shots");
+mkdirSync(SHOTS, { recursive: true, mode: 0o700 });
 const { default: extension } = await import("../index.ts");
-const { DesktopRepl, DESCRIPTION, MAX_WINDOWS, buildPrelude, clampTimeoutS, formatOutcome, hintFor, parseReply, parseWindows, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
+const { DesktopRepl, DESCRIPTION, MAX_WINDOWS, SHOT_READ_REASON, CLOSE_TIP, NEW_FOLDER_TIP, RENAME_TIP, SAVE_TIP, autoAwait, autoFixNote, buildPrelude, clampTimeoutS, formatOutcome, hintFor, lastShown, parseReply, parseWindows, recipeTip, shotReadBlock, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
 const { Type: StubType } = await import("./typebox-stub.mjs");
 
 const FAKE_SERVER = fileURLToPath(new URL("./fake-mcp.mjs", import.meta.url));
@@ -94,6 +99,18 @@ describe("extension wiring", () => {
 		assert.equal(tool.parameters.properties.timeout_s.minimum, 1);
 	});
 
+	test("label is an optional string of up to 80 characters, and the description says 2 to 6 words", () => {
+		assert.deepEqual(tool.parameters.required, ["code", "windows"], "label is not required");
+		const label = tool.parameters.properties.label;
+		assert.ok(label, "the schema has a label");
+		assert.equal(label.type, "string");
+		assert.equal(label.maxLength, 80);
+		assert.match(label.description, /2 to 6 words/);
+		assert.match(label.description, /action first/);
+		assert.equal(schemaAccepts(label, "Create folder folder4"), true);
+		assert.equal(schemaAccepts(label, "x".repeat(81)), false, "longer than 80");
+	});
+
 	test("windows is an array of 1 to 8 non-empty strings", () => {
 		const schema = tool.parameters.properties.windows;
 		assert.equal(schema.type, "array");
@@ -117,9 +134,9 @@ describe("extension wiring", () => {
 	});
 
 	test("description is short and teaches the one-plan, await, title and matcher rules", () => {
-		// The cap grew from 1200 to 1300 with the top-level input rule (takeover pause, WP2), and
-		// to 2300 with the helper list and the text-first rule (WP4, helpers and region shots).
-		assert.ok(DESCRIPTION.length < 2300, `description is ${DESCRIPTION.length} chars`);
+		// The cap grew from 1200 to 1300 with the top-level input rule (takeover pause, WP2), to 2300
+		// with the helper list and the text-first rule (WP4), and to 3000 with the recipes block.
+		assert.ok(DESCRIPTION.length < 3000, `description is ${DESCRIPTION.length} chars`);
 		assert.match(DESCRIPTION, /check\(cond, msg\)/);
 		assert.match(DESCRIPTION, /return \{/);
 		assert.match(DESCRIPTION, /off limits/);
@@ -129,6 +146,16 @@ describe("extension wiring", () => {
 		assert.match(DESCRIPTION, /exactName/);
 		assert.match(DESCRIPTION, /only the windows the task names/);
 		assert.match(DESCRIPTION, /one call/);
+	});
+
+	test("the recipes heading says to use the helpers first, and the description stays under 3000 characters", () => {
+		assert.ok(DESCRIPTION.includes("Recipes: use these helpers FIRST; write low-level steps only when no helper fits or the helper failed (its error lists what it saw)."));
+		assert.ok(DESCRIPTION.length < 3000, `description is ${DESCRIPTION.length} chars`);
+	});
+
+	test("agent/SYSTEM.md tells the model to check the recipes first and to compare window ids, not titles", () => {
+		const system = readFileSync(new URL("../agent/SYSTEM.md", import.meta.url), "utf8");
+		assert.ok(system.includes("For a GUI task, first check the recipes in the desktop_script description (saveAs, menu, fill, clickByName, dolphinRename, dolphinNewFolder, look, shot). Use them before own steps. To check a result, compare window_id values or file contents, not a title change."));
 	});
 
 	test("the description ends with an example of 10 lines or fewer", () => {
@@ -177,6 +204,36 @@ describe("windows parameter (parseWindows)", () => {
 
 	test("refuses an entry over 200 characters", () => {
 		assert.match(parseWindows(["x".repeat(201)]).error, /longer than 200/);
+	});
+});
+
+describe("the log line (onStep) names the windows, with or without a label", () => {
+	/** Runs one script with no desktop process (the REPL cannot start) and returns the steps the hook got. */
+	async function stepsFor(args) {
+		const saved = process.env.COMPUTER_USE_LINUX_BIN;
+		process.env.COMPUTER_USE_LINUX_BIN = "/nonexistent/computer-use-linux";
+		try {
+			const pi = fakePi();
+			const steps = [];
+			registerDesktopScript(pi, StubType, { onStep: (text) => steps.push(text) });
+			const tool = pi.tools.find((t) => t.name === "desktop_script");
+			await tool.execute("label", { code: "return 1", ...args }, undefined, undefined, {});
+			return steps;
+		} finally {
+			if (saved === undefined) delete process.env.COMPUTER_USE_LINUX_BIN;
+			else process.env.COMPUTER_USE_LINUX_BIN = saved;
+		}
+	}
+
+	test("without a label, the log line names the windows", async () => {
+		const steps = await stepsFor({ windows: ["KCalc", "Kate"] });
+		assert.equal(steps[0], "desktop_script: KCalc, Kate");
+	});
+
+	test("with a label, the log line still names the windows, and does not repeat the label (the pill shows it)", async () => {
+		const steps = await stepsFor({ windows: ["KCalc"], label: "Create folder folder4" });
+		assert.equal(steps[0], "desktop_script: KCalc");
+		assert.ok(!steps.some((text) => text.includes("Create folder folder4")));
 	});
 });
 
@@ -380,11 +437,11 @@ function runtime(api, { guard = true, windows = ["KCalc"], limitMs, channel, log
 		...(channel ? { __gcChannel: channel } : {}),
 	});
 	const limit = limitMs ?? undefined;
-	runInContext(buildPrelude(guard, windows, limit), sandbox);
+	runInContext(buildPrelude(guard, windows, limit, SHOTS), sandbox);
 	return {
 		logs,
 		run: (code) => runInContext(`(async () => { ${code} })()`, sandbox),
-		prelude: (next, withGuard = guard) => runInContext(buildPrelude(withGuard, next, limit), sandbox),
+		prelude: (next, withGuard = guard) => runInContext(buildPrelude(withGuard, next, limit, SHOTS), sandbox),
 	};
 }
 
@@ -928,6 +985,7 @@ describe("prelude: takeover pause, focus and spans", () => {
 // --- 4. Client (fake MCP server) -------------------------------------------
 
 const clients = [];
+after(() => rmSync(STATE_DIR, { recursive: true, force: true }));
 
 /** A client that runs the fake server. Each spawn is a new process. */
 function fakeRepl(options = {}) {
@@ -1127,11 +1185,17 @@ describe("formatting for the model", () => {
 			90,
 		);
 		assert.match(text, /logs:\none\ntwo/);
-		assert.match(text, /1 screenshot\(s\) not sent: return show\(file\)/);
+		assert.match(text, /1 screenshot\(s\) from the REPL not sent: use shot\(\) or show\(file\)/);
 	});
 });
 
 describe("error hints", () => {
+	test("'No matching window found' gets the waitWindow hint, one line", () => {
+		const text = formatOutcome({ ok: false, error: 'No matching window found for "Kate"', logs: [], timedOut: false, images: [], sent: [] }, 90);
+		assert.match(text, /^hint: use waitWindow\('part of the title or app id'\); desktop\.window\(\) needs an exact match$/m);
+		assert.equal(hintFor("No matching window found for \"x\"", []).split("\n").length, 1);
+	});
+
 	test("a TypeError gets the missing-await hint, one line, before the logs", () => {
 		const text = formatOutcome(
 			{ ok: false, error: "TypeError: b.click is not a function\n    at eval (x:1:1)", logs: ["one"], timedOut: false, images: [], elapsedMs: 585 },
@@ -1173,5 +1237,282 @@ describe("error hints", () => {
 	test("a clean ok result gets no hint", () => {
 		const text = formatOutcome({ ok: true, value: 1, logs: [], timedOut: false, images: [], elapsedMs: 3 }, 90);
 		assert.equal(text.includes("hint:"), false);
+	});
+});
+
+// --- 6. Auto-await ---------------------------------------------------------
+
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const parses = (code) => {
+	try {
+		new AsyncFunction(code);
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+describe("auto-await: autoAwait adds the await a model forgot", () => {
+	const cases = [
+		["a call with a member read gets the await and parentheses", "return desktop.windows().some((w) => w.title)", "return (await desktop.windows()).some((w) => w.title)", ["line 1: desktop.windows"]],
+		["a statement that only reads focus becomes a call with an await", "dlg.focus;", "await dlg.focus();", ["line 1: dlg.focus"]],
+		["an awaited focus read gets only the call", "await dlg.focus;", "await dlg.focus();", ["line 1: dlg.focus"]],
+		["a bare hotkey statement gets the await", "win.hotkey('Ctrl+S');", "await win.hotkey('Ctrl+S');", ["line 1: win.hotkey"]],
+		["a promise chain is left alone", "win.hotkey('Ctrl+S').catch(() => {});", "win.hotkey('Ctrl+S').catch(() => {});", []],
+		["a global helper gets the await", "const w = waitWindow('KCalc');", "const w = await waitWindow('KCalc');", ["line 1: waitWindow"]],
+		["return of a helper with nothing chained is left alone", "return waitWindow('KCalc');", "return waitWindow('KCalc');", []],
+		["an awaited call is left alone", "const q = await desktop.windows();", "const q = await desktop.windows();", []],
+		["a variable that holds a promise gets its method awaited too", "const wins = desktop.windows();\nwins.find((w) => w.title)", "const wins = await desktop.windows();\nawait wins.find((w) => w.title)", ["line 1: desktop.windows", "line 2: wins.find"]],
+		["a loop over a desktop call", "for (const w of desktop.windows()) { }", "for (const w of await desktop.windows()) { }", ["line 1: desktop.windows"]],
+		["a slash after a number is a division, not a regex", "const y = 10 / desktop.windows().length;", "const y = 10 / (await desktop.windows()).length;", ["line 1: desktop.windows"]],
+		["an await over a chain gets the inner call awaited too", "await desktop.window('KCalc').focus();", "await (await desktop.window('KCalc')).focus();", ["line 1: desktop.window"]],
+		["an await over a plain call is left alone", "await desktop.windows();", "await desktop.windows();", []],
+		["a chained call after a wrapped call gets its own await", "desktop.window('KCalc').focus();", "await (await desktop.window('KCalc')).focus();", ["line 1: desktop.window", "line 1: (...).focus"]],
+		["a line break after a value gets a semicolon before the wrapped call", "const a = 1\ndesktop.windows().length", "const a = 1\n;(await desktop.windows()).length", ["line 2: desktop.windows"]],
+		["an if head is not joined to the call on the next line", "if (x)\ndesktop.windows().length", "if (x)\ndesktop.windows().length", []],
+		["a function declaration of a helper is not a call", "function shot(o) { return o; }\nasync function fill(v) { return v; }", "function shot(o) { return o; }\nasync function fill(v) { return v; }", []],
+		["a focus that is only read, not a statement, is not changed", "const f = win.focus;", "const f = win.focus;", []],
+		["a regex literal after an if head is not changed", "if (ok) /desktop.windows()/.test('x');", "if (ok) /desktop.windows()/.test('x');", []],
+		["a sync arrow is refused, and the other fix stays", "const n = [1].map((x) => desktop.windows());\nconst w = desktop.windows();", "const n = [1].map((x) => desktop.windows());\nconst w = await desktop.windows();", ["line 2: desktop.windows"]],
+		["a sync function body gets no await", "[1].forEach(() => sleep(100));", "[1].forEach(() => sleep(100));", []],
+	];
+	for (const [name, code, want, fixes] of cases) {
+		test(name, () => {
+			const out = autoAwait(code);
+			assert.equal(out.code, want);
+			assert.deepEqual(out.fixes, fixes);
+			assert.equal(parses(out.code), true, "the result compiles");
+		});
+	}
+
+	test("strings, comments, regex literals and template text are not changed", () => {
+		const code = [
+			"const s = \"desktop.windows()\"; const t = 'win.focus;'; // win.hotkey(1);",
+			"/* desktop.windows() */ const r = /desktop.windows()/.test(s); const u = `win.hotkey(${1})`;",
+		].join("\n");
+		assert.deepEqual(autoAwait(code), { code, fixes: [] });
+	});
+
+	test("a call inside a template substitution is not changed", () => {
+		const code = "const u = `${desktop.windows().length}`;";
+		assert.deepEqual(autoAwait(code), { code, fixes: [] });
+	});
+
+	test("code that does not compile is returned unchanged", () => {
+		const code = "const x = ;\ndesktop.windows()";
+		assert.deepEqual(autoAwait(code), { code, fixes: [] });
+	});
+
+	test("the line count does not change", () => {
+		const code = "const a = 1;\nconst wins = desktop.windows();\nwins.find((w) => w.title);\nif (a)\n  dlg.focus;\nawait sleep(5);";
+		const out = autoAwait(code);
+		assert.equal(out.code.split("\n").length, code.split("\n").length);
+		assert.equal(out.fixes.length, 3);
+	});
+
+	test("a second pass over the result finds nothing", () => {
+		const once = autoAwait("desktop.window('KCalc').focus(); dlg.focus;");
+		assert.deepEqual(autoAwait(once.code), { code: once.code, fixes: [] });
+	});
+
+	test("the note lists at most six fixes, then the count", () => {
+		const fixes = ["line 1: a", "line 2: b", "line 3: c", "line 4: d", "line 5: e", "line 6: f", "line 7: g", "line 8: h"];
+		assert.equal(autoFixNote(fixes), "auto-fixed: added await (line 1: a, line 2: b, line 3: c, line 4: d, line 5: e, line 6: f, +2 more)");
+		assert.equal(autoFixNote(["line 3: desktop.windows"]), "auto-fixed: added await (line 3: desktop.windows)");
+	});
+});
+
+describe("execute() runs the fixed code and says what it added", () => {
+	/** One desktop_script call through the fake REPL. The fake echoes the tail of the code it got. */
+	async function fakeRun(code, windows = ["KCalc"]) {
+		const dir = mkdtempSync(join(tmpdir(), "gc-ds-fix-"));
+		const wrapper = join(dir, "fake-computer-use-linux");
+		writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_SERVER}" "$@"\n`);
+		chmodSync(wrapper, 0o755);
+		const saved = process.env.COMPUTER_USE_LINUX_BIN;
+		process.env.COMPUTER_USE_LINUX_BIN = wrapper;
+		const pi = fakePi();
+		const control = registerDesktopScript(pi, StubType, {});
+		try {
+			const tool = pi.tools.find((t) => t.name === "desktop_script");
+			return await tool.execute("fix", { code, windows }, undefined, undefined, {});
+		} finally {
+			control.reset("test finished");
+			if (saved === undefined) delete process.env.COMPUTER_USE_LINUX_BIN;
+			else process.env.COMPUTER_USE_LINUX_BIN = saved;
+		}
+	}
+
+	test("the run gets the fixed code, and the result has one auto-fixed line", async () => {
+		const result = await fakeRun("const wins = desktop.windows(); return (await wins).length; // TAIL");
+		assert.equal(result.isError, false, textOf(result));
+		assert.equal(result.details.autoFixed, 1);
+		assert.match(textOf(result), /^auto-fixed: added await \(line 1: desktop\.windows\)$/m);
+		const tail = JSON.parse(textOf(result).match(/^value: (.*)$/m)[1]);
+		assert.ok(tail.tail.endsWith("const wins = await desktop.windows(); return (await wins).length; // TAIL"), tail.tail);
+	});
+
+	test("code with nothing to fix gets no auto-fixed line", async () => {
+		const result = await fakeRun("const wins = await desktop.windows(); return wins.length; // TAIL");
+		assert.doesNotMatch(textOf(result), /auto-fixed/);
+		assert.equal(result.details.autoFixed, 0);
+	});
+});
+
+describe("recipe tips: one line when a run writes by hand a step that a helper does", () => {
+	test("Ctrl+S, Control+s and hotkey(['Control','s']) get the saveAs tip, word for word", () => {
+		assert.equal(SAVE_TIP, "tip: saveAs(win, '/path/file') does the whole save dialog (8 s); use it instead of own steps.");
+		for (const code of ["await win.hotkey('Ctrl+S');", "await win.press('Control+s');", "await win.hotkey(['Control', 's']);"]) {
+			assert.equal(recipeTip(code), SAVE_TIP, code);
+		}
+	});
+
+	test("a Save File or Save dialog title, found by waitWindow or dialog, gets the saveAs tip", () => {
+		assert.equal(recipeTip("const d = await waitWindow('Save File');"), SAVE_TIP);
+		assert.equal(recipeTip("const d = await dialog(/save/i, { since: [] });"), SAVE_TIP);
+		assert.equal(recipeTip("const d = await waitWindow('Kate');"), undefined, "a plain window name is no save");
+	});
+
+	test("saveAs in the code means no save tip, even with Ctrl+S elsewhere in it", () => {
+		assert.equal(recipeTip("await saveAs(win, '/tmp/a.txt'); await win.hotkey('Ctrl+S');"), undefined);
+		assert.equal(recipeTip("return await win.saveAs('/tmp/a.txt');"), undefined);
+	});
+
+	test("F2 in a script that names Dolphin or cul-test gets the rename tip; F2 alone does not", () => {
+		assert.equal(RENAME_TIP, "tip: dolphinRename(win, 'old.txt', 'new.txt') renames one file and checks the new name; use it instead of F2 steps.");
+		assert.equal(recipeTip("await win.press('F2');", ["cul-test"]), RENAME_TIP, "named by the windows list");
+		assert.equal(recipeTip("const d = await waitWindow('Dolphin'); await d.press('F2');"), RENAME_TIP, "named in the code");
+		assert.equal(recipeTip("await win.press('F2');", ["KCalc"]), undefined, "no Dolphin, no cul-test");
+		assert.equal(recipeTip("await dolphinRename(win, 'a', 'b'); await win.press('F2');", ["cul-test"]), undefined);
+	});
+
+	test("Ctrl+Shift+N gets the new folder tip unless dolphinNewFolder is used", () => {
+		assert.equal(recipeTip("await win.hotkey('Ctrl+Shift+N');"), NEW_FOLDER_TIP);
+		assert.equal(recipeTip("await win.hotkey(['Control', 'Shift', 'N']);"), NEW_FOLDER_TIP);
+		assert.equal(recipeTip("await dolphinNewFolder(win, 'x'); await win.hotkey('Ctrl+Shift+N');"), undefined);
+	});
+
+	test("Ctrl+W gets the close tip: it closes a tab, not always the window", () => {
+		assert.equal(CLOSE_TIP, "tip: Ctrl+W closes a tab or document, not always the window; check that the window_id is gone from desktop.windows(), and use Ctrl+Q to quit an app you started.");
+		assert.equal(recipeTip("await win.hotkey('Ctrl+W');"), CLOSE_TIP);
+		assert.equal(recipeTip("await win.press('Control+w');"), CLOSE_TIP);
+	});
+
+	test("one line per run: the first pattern in the order save, rename, new folder, close wins", () => {
+		assert.equal(recipeTip("await win.hotkey('Ctrl+W'); await win.hotkey('Ctrl+S');"), SAVE_TIP);
+		assert.equal(recipeTip("await win.hotkey('Ctrl+Shift+N'); await win.hotkey('Ctrl+W'); await d.press('F2');", ["cul-test"]), RENAME_TIP);
+	});
+
+	test("code with no pattern gets no tip; Ctrl+Shift+S and Ctrl+Sx are not Ctrl+S", () => {
+		assert.equal(recipeTip("const wins = await desktop.windows(); return wins.length;"), undefined);
+		assert.equal(recipeTip("await win.hotkey('Ctrl+Shift+S');"), undefined, "save as is not Ctrl+S");
+		assert.equal(recipeTip("await win.hotkey('Ctrl+Sx');"), undefined);
+	});
+
+	test("the result text ends with the tip line; the prelude (which contains Ctrl+S) is not scanned", async () => {
+		const saved = process.env.COMPUTER_USE_LINUX_BIN;
+		const dir = mkdtempSync(join(tmpdir(), "gc-ds-tip-"));
+		const wrapper = join(dir, "fake-computer-use-linux");
+		writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_SERVER}" "$@"\n`);
+		chmodSync(wrapper, 0o755);
+		process.env.COMPUTER_USE_LINUX_BIN = wrapper;
+		const pi = fakePi();
+		const control = registerDesktopScript(pi, StubType, {});
+		try {
+			const tool = pi.tools.find((t) => t.name === "desktop_script");
+			const withSave = await tool.execute("tip", { code: "await win.hotkey('Ctrl+S'); return 1; // TAIL", windows: ["Kate"] }, undefined, undefined, {});
+			assert.equal(textOf(withSave).split("\n").at(-1), SAVE_TIP);
+			const plain = await tool.execute("tip2", { code: "return 1; // TAIL", windows: ["Kate"] }, undefined, undefined, {});
+			assert.doesNotMatch(textOf(plain), /tip:/, "the prelude's own Ctrl+S is not a tip");
+		} finally {
+			control.reset("test finished");
+			if (saved === undefined) delete process.env.COMPUTER_USE_LINUX_BIN;
+			else process.env.COMPUTER_USE_LINUX_BIN = saved;
+		}
+	});
+});
+
+describe("the images a run sends: the send list, at most three", () => {
+	/** One desktop_script call through the fake REPL, with the given log lines (see fake-mcp.mjs LOGS). */
+	async function loggedRun(logs, { fail = false } = {}) {
+		const dir = mkdtempSync(join(tmpdir(), "gc-ds-sent-"));
+		const wrapper = join(dir, "fake-computer-use-linux");
+		writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_SERVER}" "$@"\n`);
+		chmodSync(wrapper, 0o755);
+		const saved = process.env.COMPUTER_USE_LINUX_BIN;
+		process.env.COMPUTER_USE_LINUX_BIN = wrapper;
+		const pi = fakePi();
+		const control = registerDesktopScript(pi, StubType, {});
+		try {
+			const tool = pi.tools.find((t) => t.name === "desktop_script");
+			const code = `LOGS:${JSON.stringify(logs)}${fail ? " FAIL" : ""}`;
+			return await tool.execute("sent", { code, windows: ["KCalc"] }, undefined, undefined, {});
+		} finally {
+			control.reset("test finished");
+			if (saved === undefined) delete process.env.COMPUTER_USE_LINUX_BIN;
+			else process.env.COMPUTER_USE_LINUX_BIN = saved;
+		}
+	}
+	const jpgs = ["a", "b", "c", "d"].map((name) => {
+		const file = join(SHOTS, `${name}.jpg`);
+		writeFileSync(file, `JPG-${name}`);
+		return file;
+	});
+	const imageData = (result) => result.content.filter((b) => b.type === "image").map((b) => Buffer.from(b.data, "base64").toString());
+
+	test("the send markers leave the logs, and the last three files go back", async () => {
+		const result = await loggedRun([`__gcSend:${jpgs[0]}`, "plain line", `__gcSend:${jpgs[1]}`, `__gcSend:${jpgs[2]}`, `__gcSend:${jpgs[3]}`]);
+		assert.equal(result.isError, false, textOf(result));
+		assert.match(textOf(result), /logs:\nplain line$/m);
+		assert.doesNotMatch(textOf(result), /__gcSend/);
+		assert.deepEqual(imageData(result), ["JPG-b", "JPG-c", "JPG-d"]);
+		assert.match(textOf(result), /^not sent: 1 earlier image\(s\) \(at most 3 per run\)$/m);
+		assert.equal(result.details.shown, 3);
+	});
+
+	test("a file sent twice is sent once, at its last place", async () => {
+		const result = await loggedRun([`__gcSend:${jpgs[0]}`, `__gcSend:${jpgs[1]}`, `__gcSend:${jpgs[0]}`]);
+		assert.deepEqual(imageData(result), ["JPG-b", "JPG-a"]);
+	});
+
+	test("a failed run still sends its images", async () => {
+		const result = await loggedRun([`__gcSend:${jpgs[3]}`], { fail: true });
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /^ERROR: boom/m);
+		assert.deepEqual(imageData(result), ["JPG-d"]);
+	});
+
+	test("lastShown keeps the last occurrence of each file, and counts the ones it drops", () => {
+		assert.deepEqual(lastShown(["a", "b", "a", "c", "d"]), { files: ["a", "c", "d"], dropped: 1 });
+		assert.deepEqual(lastShown(["x"]), { files: ["x"], dropped: 0 });
+		assert.deepEqual(lastShown([]), { files: [], dropped: 0 });
+	});
+});
+
+describe("tool_call: a read or present of a shot file is blocked", () => {
+	const shot = join(SHOTS, "kc.jpg");
+
+	test("read and present of a file in the shots folder get the reason", () => {
+		assert.equal(shotReadBlock("read", { path: shot }, SHOTS), SHOT_READ_REASON);
+		assert.equal(shotReadBlock("present", { uri: shot }, SHOTS), SHOT_READ_REASON);
+		assert.equal(shotReadBlock("present", { uri: `file://${shot}` }, SHOTS), SHOT_READ_REASON, "a file: URI");
+		assert.match(SHOT_READ_REASON, /^the image is already in the desktop_script result; use shot\(\) or win\.screenshot\(\) inside the script$/);
+	});
+
+	test("other files, other tools, a sibling folder with the same prefix, and a path out are not blocked", () => {
+		assert.equal(shotReadBlock("read", { path: join(STATE_DIR, "notes.txt") }, SHOTS), undefined);
+		assert.equal(shotReadBlock("read", { path: `${SHOTS}-other/x.jpg` }, SHOTS), undefined, "a sibling folder is not inside");
+		assert.equal(shotReadBlock("read", { path: `${SHOTS}/../x.jpg` }, SHOTS), undefined, "a path that climbs out is not inside");
+		assert.equal(shotReadBlock("bash", { command: `cat ${shot}` }, SHOTS), undefined, "other tools are not this hook's business");
+		assert.equal(shotReadBlock("read", {}, SHOTS), undefined);
+		assert.equal(shotReadBlock("read", undefined, SHOTS), undefined);
+	});
+
+	test("the extension registers the hook, and it returns the block for a shot file", async () => {
+		const pi = fakePi();
+		registerDesktopScript(pi, StubType, {});
+		const handler = pi.handlers.get("tool_call")[0];
+		assert.deepEqual(await handler({ toolName: "read", input: { path: shot } }, {}), { block: true, reason: SHOT_READ_REASON });
+		assert.equal(await handler({ toolName: "read", input: { path: join(STATE_DIR, "other.txt") } }, {}), undefined);
 	});
 });

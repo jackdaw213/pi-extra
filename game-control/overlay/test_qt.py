@@ -26,6 +26,8 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["GAME_CONTROL_OVERLAY_OFFSCREEN"] = "1"
 os.environ["XDG_RUNTIME_DIR"] = _RUNTIME
 os.environ["GAME_CONTROL_PILL_DIR"] = _PILLS
+# The island sits under the top panel of the real session. The tests use flush top (0 px); test_panel.py covers the panel.
+os.environ["GAME_CONTROL_ISLAND_TOP"] = "0"
 os.environ.pop("WAYLAND_DISPLAY", None)
 
 import overlay as ov  # noqa: E402
@@ -204,6 +206,93 @@ class OverlayQtTest(unittest.TestCase):
         pump(self.app, 0.05)
         self.overlay.render()
         self.assertLessEqual(len(self.overlay.island.answer), 20_000)
+
+    def use_top(self, value: int) -> None:
+        """The island's top offset for this test (a fixed value); the overlay's own offset comes back after it."""
+        previous = self.overlay.top
+        self.overlay.top = ov.TopOffset(lambda: value)
+        self.addCleanup(setattr, self.overlay, "top", previous)
+
+    def top_edge(self):
+        screen = self.app.screens()[0]
+        return self.overlay.surfaces.live.get(("edge", screen.name(), "top"))
+
+    def test_the_island_sits_below_the_top_panel_with_rounded_top_corners(self) -> None:
+        self.use_top(32)
+        window = self.start_island({"kind": "status", "state": "thinking"}, {"kind": "step", "text": "Open Dolphin"})
+        self.assertEqual(window.property("marginTop"), 32, "the window starts under the panel")
+        self.assertTrue(window.property("flushTop"), "no bleed: the body starts at the window's top")
+        key = next(k for k in self.overlay.surfaces.live if k[0] == "island")
+        points = self.overlay._masks[key]
+        x0 = (round(ov.ISLAND_WINDOW_W) - self.overlay.island.frame(self.overlay.clock()).shape_w) / 2
+        self.assertEqual(min(y for _x, y in points), 0, "the outline starts at the window's top")
+        self.assertFalse(any(abs(x - x0) < 1 and y < 1 for x, y in points), "the top-left corner is rounded")
+        self.assertEqual(round(self.overlay._island_bottom), round(32 + self.overlay.island.frame(self.overlay.clock()).shape_h))
+
+    def test_the_island_keeps_its_offset_while_the_cursor_shows(self) -> None:
+        # Regression: the cursor's own top margin reused the name of the island's offset, and the island
+        # moved to the cursor's height.
+        self.use_top(32)
+        self.settle()
+        self.pill({"kind": "status", "state": "acting"})
+        self.pill({"kind": "step", "text": "Open Dolphin"})
+        self.indicator({"agent": "Claude", "tool": "click", "x": 400, "y": 300, "space": [800, 600]})
+        self.assertTrue(wait_for(self.app, lambda: self.island_window() is not None and self.top_edge() is not None))
+        self.overlay.render()
+        self.assertEqual(self.island_window().property("marginTop"), 32)
+        self.assertTrue(self.island_window().property("flushTop"))
+
+    def test_with_no_island_what_sits_under_it_starts_below_the_panel(self) -> None:
+        self.use_top(32)
+        self.settle()
+        self.overlay.render()
+        self.assertEqual(self.overlay._island_bottom, 32.0)
+        self.assertEqual(self.overlay.cards_top(), round(32 + ov.CARDS_GAP))
+
+    def test_without_a_panel_the_island_is_flush_and_keeps_its_bleed(self) -> None:
+        self.use_top(0)
+        window = self.start_island({"kind": "status", "state": "thinking"}, {"kind": "step", "text": "Open Dolphin"})
+        self.assertEqual(window.property("marginTop"), 0)
+        self.assertFalse(window.property("flushTop"))
+
+    def test_the_top_strip_has_a_gap_under_the_island_when_the_island_reaches_it(self) -> None:
+        self.use_top(0)
+        self.settle()
+        self.pill({"kind": "status", "state": "acting"})
+        self.pill({"kind": "step", "text": "Open Dolphin"})
+        self.indicator({"agent": "Claude", "tool": "click", "x": 400, "y": 300, "space": [800, 600]})
+        self.assertTrue(wait_for(self.app, lambda: self.island_window() is not None and self.top_edge() is not None))
+        self.settle_hover()
+        window = self.island_window()
+        edge = self.top_edge()
+        shape_w = window.property("shapeW")
+        width = self.app.screens()[0].geometry().width()
+        gap_start, gap_end = edge.property("gapStart"), edge.property("gapEnd")
+        self.assertAlmostEqual(gap_start, (width - shape_w) / 2 - 12, delta=1.5, msg="12 px before the island")
+        self.assertAlmostEqual(gap_end, (width + shape_w) / 2 + 12, delta=1.5, msg="12 px after the island")
+        self.assertTrue(edge.property("gapped"))
+
+    def test_the_top_strip_is_whole_when_the_panel_is_above_it(self) -> None:
+        self.use_top(32)
+        self.settle()
+        self.pill({"kind": "status", "state": "acting"})
+        self.pill({"kind": "step", "text": "Open Dolphin"})
+        self.indicator({"agent": "Claude", "tool": "click", "x": 400, "y": 300, "space": [800, 600]})
+        self.assertTrue(wait_for(self.app, lambda: self.island_window() is not None and self.top_edge() is not None))
+        self.assertEqual(self.top_edge().property("gapStart"), -1.0, "the island is under the strip (32 px > 26 px)")
+        self.assertFalse(self.top_edge().property("gapped"))
+
+    def test_a_new_edge_strip_is_made_before_the_island_so_the_island_stays_on_top(self) -> None:
+        self.use_top(0)
+        window = self.start_island({"kind": "status", "state": "thinking"}, {"kind": "step", "text": "Open Dolphin"})
+        self.assertIsNone(self.top_edge(), "no halo before the pointer acts")
+        self.indicator({"agent": "Claude", "tool": "click", "x": 400, "y": 300, "space": [800, 600]})
+        self.assertTrue(wait_for(self.app, lambda: self.top_edge() is not None))
+        self.overlay.render()
+        self.assertIsNot(self.island_window(), window, "the island is made again after the strips")
+        again = self.island_window()
+        self.overlay.render()
+        self.assertIs(self.island_window(), again, "a frame with no new strip keeps the island")
 
     def island_window(self):
         for key, window in self.overlay.surfaces.live.items():

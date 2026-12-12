@@ -1,0 +1,150 @@
+"""The island's top offset (panel.py): the top panel's thickness from the Plasma config, the env override,
+and the refresh every 30 s. Plain files in a temporary folder: the real ~/.config is never read."""
+
+import os
+import shutil
+import tempfile
+import unittest
+
+from panel import APPLETS_FILE, REFRESH_S, VIEWS_FILE, TopOffset, config_home, island_top, top_panel_thickness
+
+APPLETS = """[Containments][1]
+plugin=org.kde.image
+location=0
+
+[Containments][60]
+formfactor=2
+lastScreen=0
+location=4
+plugin=org.kde.panel
+
+[Containments][69]
+lastScreen=0
+location=3
+plugin=org.kde.panel
+
+[Containments][69][Applets][101]
+plugin=org.kde.plasma.digitalclock
+"""
+
+VIEWS = """[PlasmaViews][Panel 60]
+panelVisibility=1
+
+[PlasmaViews][Panel 60][Defaults]
+thickness=44
+
+[PlasmaViews][Panel 69]
+panelVisibility=2
+
+[PlasmaViews][Panel 69][Defaults]
+thickness=32
+"""
+
+
+class ConfigFixture(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = tempfile.mkdtemp(prefix="gc-panel-")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.config, ignore_errors=True)
+
+    def write(self, name: str, text: str) -> None:
+        with open(os.path.join(self.config, name), "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+
+class TopPanelTests(ConfigFixture):
+    def test_the_top_panel_thickness_is_read_from_the_views_file(self) -> None:
+        self.write(APPLETS_FILE, APPLETS)
+        self.write(VIEWS_FILE, VIEWS)
+        self.assertEqual(top_panel_thickness(self.config), 32, "the bottom panel (location 4, 44 px) is not counted")
+
+    def test_the_largest_top_panel_counts_for_every_screen(self) -> None:
+        applets = APPLETS + "\n[Containments][75]\nplugin=org.kde.panel\nlocation=3\n"
+        views = VIEWS + "\n[PlasmaViews][Panel 75][Defaults]\nthickness=40\n"
+        self.write(APPLETS_FILE, applets)
+        self.write(VIEWS_FILE, views)
+        self.assertEqual(top_panel_thickness(self.config), 40)
+
+    def test_no_top_panel_gives_zero(self) -> None:
+        self.write(APPLETS_FILE, APPLETS.replace("location=3", "location=4"))
+        self.write(VIEWS_FILE, VIEWS)
+        self.assertEqual(top_panel_thickness(self.config), 0)
+
+    def test_a_top_panel_without_a_thickness_gives_zero(self) -> None:
+        self.write(APPLETS_FILE, APPLETS)
+        self.write(VIEWS_FILE, "[PlasmaViews][Panel 69]\npanelVisibility=2\n")
+        self.assertEqual(top_panel_thickness(self.config), 0)
+
+    def test_a_missing_or_unreadable_file_gives_zero(self) -> None:
+        self.assertEqual(top_panel_thickness(self.config), 0, "no files at all")
+        self.write(APPLETS_FILE, APPLETS)
+        self.assertEqual(top_panel_thickness(self.config), 0, "the views file is missing")
+        os.mkdir(os.path.join(self.config, VIEWS_FILE))
+        self.assertEqual(top_panel_thickness(self.config), 0, "a folder where the file should be")
+
+    def test_a_thickness_that_is_not_a_number_is_not_used(self) -> None:
+        self.write(APPLETS_FILE, APPLETS)
+        self.write(VIEWS_FILE, VIEWS.replace("thickness=32", "thickness=big"))
+        self.assertEqual(top_panel_thickness(self.config), 0)
+
+    def test_an_absurd_thickness_is_clamped(self) -> None:
+        self.write(APPLETS_FILE, APPLETS)
+        self.write(VIEWS_FILE, VIEWS.replace("thickness=32", "thickness=900"))
+        self.assertEqual(top_panel_thickness(self.config), 300)
+
+    def test_the_read_never_writes(self) -> None:
+        self.write(APPLETS_FILE, APPLETS)
+        self.write(VIEWS_FILE, VIEWS)
+        before = sorted(os.listdir(self.config))
+        top_panel_thickness(self.config)
+        self.assertEqual(sorted(os.listdir(self.config)), before)
+
+
+class EnvironmentTests(ConfigFixture):
+    def test_the_env_override_wins_and_zero_means_flush(self) -> None:
+        self.write(APPLETS_FILE, APPLETS)
+        self.write(VIEWS_FILE, VIEWS)
+        self.assertEqual(island_top({"GAME_CONTROL_ISLAND_TOP": "0"}, self.config), 0)
+        self.assertEqual(island_top({"GAME_CONTROL_ISLAND_TOP": " 48 "}, self.config), 48)
+        self.assertEqual(island_top({}, self.config), 32, "no override: the panel's thickness")
+
+    def test_an_override_that_is_not_a_whole_number_is_ignored(self) -> None:
+        self.write(APPLETS_FILE, APPLETS)
+        self.write(VIEWS_FILE, VIEWS)
+        for raw in ("", "-4", "tall", "1.5"):
+            self.assertEqual(island_top({"GAME_CONTROL_ISLAND_TOP": raw}, self.config), 32, raw)
+
+    def test_the_config_folder_follows_xdg(self) -> None:
+        self.assertEqual(config_home({"XDG_CONFIG_HOME": "/x/cfg"}, "/home/a"), "/x/cfg")
+        self.assertEqual(config_home({}, "/home/a"), "/home/a/.config")
+
+
+class RefreshTests(unittest.TestCase):
+    def test_the_offset_is_read_first_and_then_every_thirty_seconds(self) -> None:
+        calls = []
+
+        def read() -> int:
+            calls.append(1)
+            return 32 if len(calls) == 1 else 40
+
+        offset = TopOffset(read)
+        self.assertEqual(offset.refresh(100.0), 32)
+        self.assertEqual(offset.refresh(100.0 + REFRESH_S - 1), 32, "not yet due")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(offset.refresh(100.0 + REFRESH_S), 40, "due after 30 s")
+        self.assertEqual(len(calls), 2)
+
+    def test_a_failing_read_is_zero(self) -> None:
+        def broken() -> int:
+            raise OSError("gone")
+
+        offset = TopOffset(broken)
+        self.assertEqual(offset.refresh(0.0), 0)
+
+    def test_a_negative_value_is_zero(self) -> None:
+        self.assertEqual(TopOffset(lambda: -5).refresh(0.0), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

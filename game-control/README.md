@@ -49,11 +49,35 @@ Parameters:
   empty entry is refused. List only the windows the task names.
 - `timeout_s` (number, optional): stops the run after this many seconds.
   Default 90, maximum 600. The REPL stops every run at 120 s.
+- `label` (string, optional, at most 80 characters): 2 to 6 words saying what the script does,
+  action first, for example "Save note as note4.txt". The pill shows it as the step of the run.
+  Without it, the pill says "Working in <first window>". The log line still names the windows.
 
-The result shows `ok` or `ERROR:` first. Then it shows `value`, `logs` and
-the number of screenshots the REPL attached. Those are not sent. Up to two images
-come back only when the script returns `show(file)`. See "Helpers and region
-screenshots".
+The result shows `ok` or `ERROR:` first. If the host added an await, an
+`auto-fixed:` line comes next. Then it shows `value` and `logs`. Images come back
+only for the files the run sent: `shot()`, `show(file)`, and the screenshots the
+script takes itself. At most three come back, the last ones. They also come back
+when the run fails. The REPL's own image attachments are not sent. See "Missing
+awaits" and "Helpers and region screenshots".
+
+### Missing awaits
+
+The host reads the code before it runs. It adds an `await` where a desktop call has
+none. The rules:
+
+- A statement `X.focus;` or `X.activate;` becomes `await X.focus();`.
+- A call of a desktop method or a handle method (`desktop.windows()`,
+  `win.hotkey(...)`, `el.click()`, and so on) gets an `await`. When the value is read
+  from, the call gets parentheses: `(await desktop.windows()).some(...)`.
+- A global helper call (`waitWindow(...)`, `clickByName(...)`, and so on) gets an
+  `await`. `return helper(...)` with nothing after it is left alone.
+- A promise chain (`.then`, `.catch`, `.finally`) is left alone.
+
+A change is kept only when the code still compiles. Strings, template text,
+comments and regex literals are not changed. The host adds no line break, so the
+line numbers do not move. The result shows one line, for example
+`auto-fixed: added await (line 3: desktop.windows, line 7: dlg.focus)`. It names at
+most six fixes.
 
 ### Window allow-list
 
@@ -86,6 +110,50 @@ Other refusals:
   `run_shell`) is refused.
 
 Each `desktop_script` call sets its own list. The list does not carry over.
+
+### Window scope
+
+The tree of a window handle is the tree of the whole application. A main window
+and its dialogs are in one tree. A helper that read the whole tree could pick the
+wrong button. The measured case (KDE Plasma 6, Kate): a `find` on the Save File
+dialog for `{role: 'push button', exactName: 'Save'}` returned the main window's
+toolbar Save button. Its action opened a second save dialog, and the REPL call
+blocked until the timeout.
+
+So the helpers, and `find`, `findAll`, `waitFor` and `look` on a window handle,
+read only the nodes of their own window:
+
+- The top node is the frame, dialog, window, alert or file chooser whose name is
+  the window title. Repeated spaces count as one space. Of several, the helper
+  takes the largest. It ignores a node under 10% of the window area.
+- The top node and its children are in scope. Top-level menus and popups (role
+  menu, or no name) are in scope too, so `menu()` finds their items.
+- If no top node has the title, the helper tries the title the window has now.
+  If it still finds none, it keeps every node except the subtrees of top-level
+  frames that are named as another open window of the same app.
+- `look` shows the scope on its first line: `scoped to dialog "Save File — Kate"`,
+  or `not scoped`.
+- `scope: false` turns the scope off for one call of `find`, `findAll`, `waitFor`,
+  `look`, `clickByName` or `expectText`.
+
+### Clicks at a point, and dialog buttons
+
+`clickTree(win, x, y)` takes a point in tree coordinates. The window's top node
+has a position in the tree, and it has margins inside the window rectangle. The
+left margin is (window width - node width) / 2. The top margin is the rest: the
+title bar. The offset is the margins minus the node's own position. Then
+`win.click` gets window pixels. Two measured cases:
+
+- KCalc: window 648 x 524, node 640 x 480 at (0,0). The offset is (+4,+40).
+- Zen, with its own decorations: window 1200 x 720, node 1200 x 720 at (56,50).
+  The tree point (1236,50) is window pixel (1180,0).
+
+A point outside the window is refused with the numbers. Nothing is clicked.
+
+A push button in a dialog scope is clicked at its centre with the pointer. The
+log says `pointer click: <name>`. The AT-SPI action of such a button can block the
+REPL while a modal dialog opens or closes. A button without bounds keeps the
+element click.
 
 ### How the guard is wired
 
@@ -124,6 +192,17 @@ A TypeError gets one hint line. So does an "is not a function" error or an
 `win.title` used as a method. The hint points to `return desktop.help()`. An
 un-awaited desktop call gets its own hint.
 
+A run that writes a step by hand gets one `tip:` line, at the end of the
+result. The tip names the helper to use:
+
+- Ctrl+S, or a Save File dialog title, and no `saveAs(`: the tip names `saveAs`.
+- F2 on Dolphin or on a window named `cul-test`, and no `dolphinRename(`.
+- Ctrl+Shift+N, and no `dolphinNewFolder(`.
+- Ctrl+W. It closes a tab or a document, not always the window. The tip says to
+  check the window id in `desktop.windows()`.
+
+The host reads the run's own code and its window list. It does not read the prelude.
+
 ### Known gaps
 
 - A top-level input is focused on its target first, and the focus is checked.
@@ -139,6 +218,9 @@ un-awaited desktop call gets its own hint.
   either.
 - `screenshot` with a window id raises that window. It is a read, so it is allowed.
 - `setup_accessibility` and `setup_window_targeting` are allowed. They send no input.
+- A fallback click (`clickTree`, used when the REPL refuses an element click) on a
+  popup menu item uses the window's offset, not the popup's. The popup's offset is
+  not measured.
 
 How the process works:
 
@@ -318,6 +400,36 @@ Each is documented in one line in the tool description.
 substring for names of 4 or more characters. So `OK` does not match `Book`.
 `saveAs` takes a dialog only from the same app as the document.
 
+Two more helpers add to the table:
+
+| Helper | What it does | Why |
+|---|---|---|
+| `look(win, {role, max})` | a text outline of the window: one line per named node, `[index] role "name" = "text" {flags} (x,y,w,h)`, at most 120 lines and 3500 characters | one call instead of several tree dumps |
+| `clickTree(win, x, y)` | a click at a point in tree coordinates (element bounds). The frame's margin is added, because `win.click` takes window pixels with the title bar | the KCalc test: a raw centre click missed the button by 40 px |
+
+An element click that the REPL refuses for its bounds (`No clickable bounds`,
+`click-equivalent`, `coordinate mapping failed`) falls back to a click at the
+element's centre with `clickTree`. The log says `click fallback: tree point (x,y)`.
+`clickByName` and the elements from `find`, `findAll` and `waitFor` have this fallback.
+
+### Helpers as methods
+
+Each helper is also a method. `desktop.fill` is the same function as `fill`. A window
+handle from `desktop.window()`, `desktop.windows()`, `desktop.focused()`,
+`waitWindow()` or `dialog()` has `win.fill(values)`, `win.menu(path, opts)`,
+`win.saveAs(path)`, `win.clickByName(name, opts)`, `win.expectText(text)`,
+`win.shot(opts)`, `win.look(opts)`, `win.clickTree(x, y)`, `win.dolphinRename(a, b)`,
+`win.dolphinNewFolder(name)` and `win.focusAndCheck()`. The window is the handle's own.
+The methods use the same gated calls, so the allow-list and the terminal guard apply.
+They do not appear in the handle's JSON.
+
+`win.find`, `win.findAll`, `win.waitFor` and `win.look` see only the window's own nodes (see "Window scope").
+
+A failed helper names what it saw, so the next call can fix the name. `clickByName`
+lists up to 25 names of the nodes with its role. `fill` lists the field labels,
+`menu` lists the menu items it found, `dolphinRename` lists the item names, and
+`expectText` gives the first 300 characters on screen.
+
 A helper that cannot finish throws an error that names what it did not find, and
 lists the open window titles when a window is missing. A dialog opened by an
 allowed window is not allowed by that window: name the dialog's title in `windows`
@@ -331,9 +443,13 @@ result. So the work runs in two places:
 
 - **The host** (the extension) passes a `screenshot_file_path` in a new folder
   `<state dir>/shots` (mode 0700). Old files (over 30 minutes) are removed at the
-  start of each run. The image never goes through the REPL. The REPL's own image
-  attachments are not sent to the model either: the result says how many were
-  dropped.
+  start of each run. The image never goes through the REPL. A screenshot the script
+  takes itself (`win.screenshot()`, `desktop.screenshot()`) gets a file in this folder
+  too, so the model gets it with the other images. The REPL's own image attachments
+  are not sent to the model. The result says how many were dropped.
+- **The tool_call hook** refuses a `read` or a `present` of a file in the shots
+  folder. The image is already in the `desktop_script` result. The reason says to use
+  `shot()` or `win.screenshot()` in the script instead.
 - **The takeover watcher** (`input/regions.py`, reached over the REPL channel)
   does the two pixel operations, with Pillow:
   - `crop`: a box of a capture, scaled (at most 1), to a new JPEG or PNG file.
@@ -361,10 +477,14 @@ installed on this machine. The diff runs on the host, so the model never sees it
   again, and asks for the diff. True when at least `minRatio` (default 1%) of the
   pixels changed. Logs one line with the percentage. Needs the watcher: it throws
   before any input when there is none.
-- `show(file)`: marks a file for the model. Only a value returned with `show` is
-  sent as an image, at most two per run, `.jpg` or `.png`, under 3 MB, inside the
-  shots folder. A file the script did not name is never sent, and the result says
-  why. Example: `return show(await shot({win, region: [0, 0, 400, 200]}))`.
+- `show(x)`: sends an image. `x` is a path, a `shot()` result, or a screenshot
+  result with `file_path`. Any other value is refused, and the error names its type.
+  The file must be `.jpg` or `.png`, under 3 MB, and inside the shots folder.
+  Example: `return show(await shot({win, region: [0, 0, 400, 200]}))`.
+- The images that come back are the last three the run sent (`shot`, `show`, and the
+  screenshots the script takes itself). An earlier one is named in a note.
+- `shot({win, send: false})` keeps the file out of the result. When the window refuses
+  a capture as "not focused exactly", `shot` focuses it and tries once more.
 
 Text first: `expectText`, window titles, names and states answer most checks.
 Use `changed` when no text shows the result (a canvas, a game, a visual toggle).
@@ -392,7 +512,7 @@ Use `shot` plus `show` when the model must look at something.
 
 ### Tests
 
-`test/helpers.test.mjs` (56 tests) runs the real prelude, with the helper library,
+`test/helpers.test.mjs` (110 tests) runs the real prelude, with the helper library,
 in a VM context over the fake desktop (`test/fake-desktop.mjs`). The fake has app
 models for a Kate-style save dialog, a View menu with a check item, a form with
 entries, a combo box and a check box, and Dolphin's rename and new-folder dialogs.
@@ -402,6 +522,11 @@ channel answers `diff` and `crop`. `input/test_regions.py` (21 tests) runs the
 pixel ops on real Pillow images in a temporary shots folder: a diff in a box, a
 symlink out of the folder, a crop that refuses to replace a file, and the watcher's
 dispatch. No test sends input or captures the real desktop.
+
+`test/desktop-script.test.mjs` (207 tests, 1 skipped without the launcher) covers the `windows` parameter, the `label` parameter, the window allow-list,
+the takeover pause, `autoAwait` (each rule, the compile check, the line count), the
+send list (the last three files, a failed run, markers taken out of the logs), `show`
+inputs, and the `tool_call` block for shot files.
 
 ## host-run: start apps in the normal session
 
@@ -589,7 +714,7 @@ already set wins.
 ### Dynamic Island
 
 The status pill is now the Dynamic Island (`DESIGN-dynamic-island.md`): one surface at the top
-centre, flush with the top edge, whose shape follows what it shows. `scene.py` (`Island`) decides
+centre, under the top panel, whose shape follows what it shows. `scene.py` (`Island`) decides
 the state and the size; `qml/Island.qml` draws it.
 
 - **Hidden**: nothing before the first question, and after `kde-agent new` (a `clear`).
@@ -619,15 +744,28 @@ the state and the size; `qml/Island.qml` draws it.
 - The cards strip (`kde-agent search --show`) sits under the island's bottom edge. The picture-in-picture
   is its own window.
 
-Steps come from the tools (`mapping.py` in the KDE agent, `pill.ts` in the terminal Pi, the same table):
-`host-run dolphin` is "Open Dolphin" (friendly names for Dolphin, Kate, KCalc, System Settings and Zen
-Browser), `yt-dlp ytsearch` is "Searching videos", `mv` is "Rename file", `mkdir` is "Create folder",
-`find`, `ls` and `grep` are "Looking at files", any other command is "Running a command". `read`,
-`edit` and `write` are "Reading", "Editing" and "Writing" the file's name, `grep` and `find` (Pi's tools)
-are "Searching files". Bladebro's `act` opens a site ("Opening youtube.com") or clicks a name ("Clicking
-Accept all"), `see` is "Reading the page". `desktop_script` is its `label` argument when it has one, else
-"Using the desktop". A successful tool adds no step; a failed one says which step failed. No extra model
-call makes a label.
+Steps come from the tools. `mapping.py` (the KDE agent) and `pill.ts` (the terminal Pi) use the same
+rules. A step says what the tool does and on what. A label has at most 60 characters. No model call makes
+a label.
+
+- `bash`: the first command of the line that is not skipped. The skipped words are `cd`, `echo`,
+  `VAR=1`, `sudo` and `timeout N`. `host-run dolphin` is "Open Dolphin". `ls` is "Listing files in
+  this folder". `mv a.txt b.txt` is "Renaming a.txt to b.txt". `npm test` is "Running the tests". A
+  command with no rule is "Running <program> <argument>", for example "Running make build".
+- `read`, `edit` and `write` name the file and its folder: "Reading notes.txt (a/)". An image is
+  "Looking at image photo.png (shots/)".
+- `grep`, `find` and `ls` name the pattern and the folder: `Searching for "pattern" in src/`.
+- `desktop_script` shows its `label` argument. Without one, it says "Working in <first window>".
+- Bladebro's `act` opens a site ("Opening youtube.com") or clicks a name ("Clicking Accept all").
+  `see` is "Reading the page".
+- The subagent tools, the web tools and the todo tools have fixed labels, for example "Starting
+  helper: <description>". A tool with no rule shows its name in words: "Get subagent result".
+- A failed tool adds a step that says which step failed. A successful tool adds no step.
+- `kde-agent` calls have their own labels. The KDE agent says "Searching videos for <query>", and
+  the terminal pill says "Searching videos: <query>".
+
+`test/tool-labels.json` holds the shared cases. `test/pill.test.mjs` and `agent/test_mapping.py`
+both read it, so the two rule sets stay the same.
 
 Messages (JSON datagrams to `$GAME_CONTROL_PILL_DIR/pill.sock`, default `/tmp/game-control`, mode 0700):
 `{"kind": "status", "state": ...}`, `{"kind": "step", "text": ...}` (an action label; `step` from inside
@@ -635,6 +773,22 @@ a running script works the same), `{"kind": "text", "text": ...}` (collected, no
 `{"kind": "takeover", "seconds": N}` (0 ends it), `{"kind": "clear"}`, and `{"kind": "ask", ...}` for the
 question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go back as
 `{"event": "stop" | "pause" | "resume"}` to `pill-events.sock`. With no listener the click is dropped.
+
+#### Position: under the top panel
+
+- The island sits below a panel on the top edge. Plasma's panel reserves no space when windows can
+  cover it, so the compositor does not move the island. The overlay moves it instead.
+- `panel.py` reads the panel's thickness from `~/.config/plasma-org.kde.plasma.desktop-appletsrc` (the
+  panels at location 3) and `~/.config/plasmashellrc` (their thickness). Both files are only read.
+  The largest top panel counts for every screen. No panel gives 0.
+- The overlay reads the offset at start, then again every 30 s.
+- `GAME_CONTROL_ISLAND_TOP=<px>` sets the offset. `0` puts the island flush with the top edge.
+- Below a panel, the island has no bleed. Its top corners are rounded, and its input and blur
+  outline follows the same shape. Without a panel, the island still bleeds 16 px above the screen.
+- The top glow strip (`Edge.qml`, 26 px) leaves a gap under the island. The gap is the island's width
+  plus 12 px on each side. It is only made when the island reaches the strip (an offset under 26 px).
+- Windows of one layer stack in the order they are made. When a new glow strip is made, the island is
+  made again after it, so the island stays on top of the strips.
 
 ### Pi side
 
@@ -649,12 +803,18 @@ question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go 
   in (messages), JSON lines out (clicks). The bridge starts an overlay only with
   `GAME_CONTROL_PILL_AUTOSTART=1`. Otherwise the overlay runs when the launcher starts it on the
   first desktop action, or when you run `overlay/overlay-indicator` in the session.
+- One pill per process. Subagents run in the same process, and each one loads this extension again.
+  The first session that starts owns the pill. A process-wide slot records the owner. A child
+  session (its header names a parent session) never owns the pill. Its steps and its clicks do not
+  reach the pill. When the owner shuts down, the slot is free, and the next session can claim it.
 
 ### Environment
 
 - `GAME_CONTROL_OVERLAY=off`: no overlay, so the upstream indicator and no pill.
 - `GAME_CONTROL_PILL_DIR`: the directory of the pill sockets (default `/tmp/game-control`).
 - `GAME_CONTROL_PILL_AUTOSTART=1`: the pill bridge starts the overlay when a message finds none.
+- `GAME_CONTROL_ISLAND_TOP=<px>`: the island's top offset (0 = flush with the top edge). Default: the
+  top panel's thickness (see "Position: under the top panel").
 - `GAME_CONTROL_OVERLAY_OFFSCREEN=1`: tests only. The offscreen Qt platform, no Wayland.
 - `GAME_CONTROL_AGENT=1`: set by the KDE agent for its Pi process. This extension then starts no
   pill bridge; the agent daemon owns the pill (see "KDE agent").
@@ -695,9 +855,11 @@ and `python3 -m unittest discover -s overlay`. The Python tests cover the protoc
 handshake, the animation state, the sprite (`test_sprite.py`), the environment rules and the socket
 files (`test_environment.py`), the island's state machine and geometry (`test_island.py`: the lines, the
 answer, the hold, the cap, the animation, the outlines), the blur helper with a fake library
-(`test_blur.py`), the ask field (`test_ask.py`), the overlay in-process on the offscreen Qt platform
+(`test_blur.py`), the ask field (`test_ask.py`), the top panel's thickness and the island's offset
+from temporary config files (`test_panel.py`), the overlay in-process on the offscreen Qt platform
 (`test_qt.py`, `test_ask_qt.py`: the steady opacity, the sprite, the island's windows, the bridge calls,
-the buttons, the mask and the blur re-applied on each shape change), and the processes (the command
+the buttons, the mask and the blur re-applied on each shape change, the offset under the panel, the
+glow gap and the stacking), and the processes (the command
 line, one instance, the capture reply over a real socket, startup datagrams, SIGTERM cleanup, the
 wrapper's environment, the bridge). They run in temporary directories and never touch a live overlay.
 
@@ -710,10 +872,24 @@ full tool set are not changed.
 
 ### Bind the hotkey
 
-1. System Settings > Shortcuts > Custom Shortcuts > Edit > New > Global Shortcut > Command/URL.
-2. Command: the launcher in your checkout, for example
+This is for Plasma 6. The old "Custom Shortcuts" page is gone. Add a command shortcut like this:
+
+1. Open System Settings > Keyboard > Shortcuts.
+2. Click "Add New" at the bottom. Choose "Command or Script…".
+3. Name: "KDE agent: ask".
+4. Command: the launcher in your checkout, for example
    `/home/jackdaw/GitHub/pi-extra/game-control/agent/bin/kde-agent toggle`
-3. Trigger: the key you want (for example Meta+Space).
+5. Click the new entry. Click "Add custom shortcut" (or the "+ Add" field for the key). Press the
+   key you want, for example Meta+Space.
+6. Click "Apply".
+
+Add a second entry for talking. Name: "KDE agent: talk". Command:
+`/home/jackdaw/GitHub/pi-extra/game-control/agent/bin/kde-agent talk`. Use a free key, for example
+Meta+Shift+T (Meta+V is taken: it opens the clipboard history). When a key is already in use, System
+Settings shows a conflict message: choose another key. The names of the menu items can change in other Plasma versions.
+
+The steps do not use a command line tool to set the shortcut. `~/.config` is read-only in the
+agent's sandbox, so a script cannot write the shortcut file. Set it in System Settings.
 
 Pressing the key opens the ask field at the top centre, under the pill, with the keyboard. Type a
 question, press Enter: the keyboard goes back to the window you were in, and the answer shows under
@@ -842,7 +1018,7 @@ Answers are text only: nothing is spoken.
   speech, after 30 s, or when `kde-agent talk` runs again (SIGUSR1). Then the whole take is
   transcribed (4 threads) and sent to the agent as a question. The pill shows "Listening", "Hearing
   you", "Transcribing", then the usual thinking and answer.
-- The hotkey: bind `kde-agent talk` in System Settings (Custom Shortcuts, Command/URL). Pressing it
+- The hotkey: bind `kde-agent talk` in System Settings ("Bind the hotkey" above, the second entry). Pressing it
   again stops the take. True hold-to-talk needs key-release events, which KDE global shortcuts do not
   give, so the operator presses once to start and once to stop (or waits for the pause).
 - Check input: a WAV made with Piper (a test fixture, not speech output) of "find a guide for building

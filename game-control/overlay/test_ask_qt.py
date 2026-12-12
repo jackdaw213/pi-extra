@@ -21,6 +21,8 @@ os.chmod(_RUNTIME, 0o700)
 os.chmod(_PILLS, 0o700)
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["GAME_CONTROL_OVERLAY_OFFSCREEN"] = "1"
+# The island sits under the top panel of the real session. The tests use flush top (0 px); test_panel.py covers the panel.
+os.environ["GAME_CONTROL_ISLAND_TOP"] = "0"
 os.environ.pop("WAYLAND_DISPLAY", None)
 
 import overlay as ov  # noqa: E402

@@ -1,5 +1,8 @@
 #!/bin/sh
-# kde-agent: the KDE desktop agent's command line (game-control/agent). Bind `kde-agent toggle`
-# to a shortcut in System Settings. See the README section "KDE agent".
+# kde-agent: the KDE desktop agent's command line (game-control/agent).
+# Bind `kde-agent toggle` and `kde-agent talk` to shortcuts. On Plasma 6: System Settings >
+# Keyboard > Shortcuts > Add New > Command or Script. The steps are in the README, section
+# "KDE agent" > "Bind the hotkey". This script does not set the shortcut: ~/.config is read-only
+# in the agent's sandbox.
 here=$(cd "$(dirname "$0")" && pwd)
 exec python3 "$here/../kde_agent.py" "$@"

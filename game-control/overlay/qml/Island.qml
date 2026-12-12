@@ -6,9 +6,11 @@
 // and stop buttons), the answer (the close mark, the text, scrolled inside when it is longer than the
 // cap), the idle line (dim, the last result's title) and the red error line. No thinking text.
 //
-// The top corners are square: the body starts 16 px above the window (the screen edge clips it), so
-// the rounded corners are off screen. Clicks: only the island's rectangle (the window mask, set by
-// overlay.py). Hover goes to overlay.islandHover. Nothing takes the keyboard.
+// The top corners: with no panel above the island, the body starts 16 px above the window (the screen
+// edge clips it), so its top corners are off screen and square. Below the top panel (flushTop), there
+// is no bleed: the body starts at the window's top edge, and its top corners are rounded.
+// Clicks: only the island's rectangle (the window mask, set by overlay.py). Hover goes to
+// overlay.islandHover. Nothing takes the keyboard.
 import QtQuick
 import QtQuick.Window
 import org.kde.layershell as LayerShell
@@ -41,8 +43,10 @@ Window {
     property bool running: false
     property bool blurred: false
     property color tint: "#c08af0"
+    // Set by overlay.py: the island sits below a panel (its top offset is above 0), so there is no bleed.
+    property bool flushTop: false
 
-    readonly property int bleed: 16
+    readonly property int bleed: flushTop ? 0 : 16
     readonly property int headerHeight: 36
     readonly property int textPad: 20
     readonly property color amber: "#f2c14e"
@@ -121,7 +125,7 @@ Window {
             border.color: Qt.rgba(1, 1, 1, 0.14)
         }
 
-        // Everything below sits under the bleed: y 0 is the screen edge.
+        // Everything below sits under the bleed: y 0 is the screen edge, or the body's top below a panel.
         Item {
             id: content
             x: 0

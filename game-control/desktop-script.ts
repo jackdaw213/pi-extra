@@ -15,8 +15,9 @@
  *   titles or app ids the task names). Reads are not limited. The terminal guard
  *   refuses terminal windows (Konsole, kitty, ...), where pi itself may run.
  *   GAME_CONTROL_ALLOW_TERMINAL=1 turns that guard off; the allow-list still applies.
- * - Screenshots are files in <state dir>/shots. Only the images a script returns
- *   with show(file) reach the model; the REPL's own image attachments do not.
+ * - Screenshots are files in <state dir>/shots. The images a run sends (shot, show, and
+ *   the screenshots the script takes itself) come back in its result, at most three;
+ *   the REPL's own image attachments do not.
  * - Before each input the prelude waits while the operator is using the input
  *   (the takeover pause), focuses the target window and checks the focus, then
  *   sends the input and records its span. See takeover-setup.ts and the README.
@@ -25,6 +26,7 @@
 
 import { spawn } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -36,6 +38,8 @@ type TypeBox = typeof import("typebox").Type;
 
 export const DEFAULT_TIMEOUT_S = 90;
 export const MAX_TIMEOUT_S = 600;
+/** The longest `label` a run may send (the pill shows at most 60 characters of it). */
+export const LABEL_MAX_CHARS = 80;
 
 /** The REPL clamps timeout_ms to this range. */
 const REPL_MIN_MS = 1_000;
@@ -57,22 +61,28 @@ export const DESCRIPTION = [
 	"",
 	"Rules:",
 	"- windows: only the windows the task names, and a dialog it opens by its title. Other windows refuse input. Reads are free.",
-	"- await every desktop call. win.title is a property, not a method.",
+	"- await every desktop call (a missing await is added for you; the result says so). win.title is a property, not a method.",
 	"- Matchers {role, name, text, state}: case-insensitive substrings (exactName, exactRole: exact). No wildcards. Menu, label and list items need {interactive_only: false}.",
-	"- Find a window with waitWindow(m): desktop.window(/re/) returns the first window, not the match.",
+	"- Find a window with waitWindow('part of the title or app id'): desktop.window(/re/) needs an exact match.",
 	"- Top-level input (desktop.click, hotkey) goes to the last window handle used: name one first.",
-	"- check(cond, msg) throws msg if cond is false. End with return {...}.",
+	"- check(cond, msg) throws msg if cond is false. End with return {...}. Terminal windows are off limits. Runs stop at 120 s.",
+	"",
+	"Recipes: use these helpers FIRST; write low-level steps only when no helper fits or the helper failed (its error lists what it saw).",
+	"- save a file: await saveAs(win, '/path/file.txt')",
+	"- menu item on/off: await menu(win, ['View', 'Show Line Numbers'], {set: true})",
+	"- fill a form: await fill(win, {Name: 'Ada', 'I agree': true}); then await clickByName(win, 'Send')",
+	"- rename in Dolphin: await dolphinRename(win, 'a.txt', 'b.txt'); new folder: await dolphinNewFolder(win, 'x')",
+	"- see the window: return await look(win) (text outline), or await shot({win}) (the image comes back in this result)",
+	"- click an element: await clickByName(win, 'OK') or el.click(); a point from el.bounds: await clickTree(win, x, y)",
+	"- Images from shot() and win.screenshot() come back in the result (the last 3). Do not read or present a shot file.",
 	"",
 	"Helpers (each waits and retries; each reads the tree before it acts):",
-	"- waitWindow(m, {timeout}) -> win. focusAndCheck(win). dialog(m, {since: await windowIds()}) -> win.",
+	"- waitWindow(m, {timeout}) -> win. dialog(m, {since: await windowIds()}) -> win. focusAndCheck(win).",
 	"- clickByName(win, name, {role}). fill(win, {Label: 'text' | true/false}) -> ok | unverified per field.",
-	"- menu(win, ['View', 'Show Line Numbers'], {set: true}) -> checked. expectText(win, text) throws unless the title or tree has it.",
-	"- saveAs(win, path). dolphinRename(win, from, to). dolphinNewFolder(win, name).",
-	"- shot({win, region: [x, y, w, h] or element, scale, afterMs}) -> {file}: a JPEG file, not sent to you.",
-	"- changed(win, region, fn, {afterMs}) -> true/false: did those pixels change? No image is sent.",
-	"- show(file): return it (return show(f)) to send that image. Only returned images reach you.",
+	"- menu(win, path, {set}) -> checked. expectText(win, text) throws unless the title or tree has it.",
+	"- shot({win, region, scale, afterMs}) -> {file}. show(file or shot result) sends an image. changed(win, region, fn) -> true/false.",
+	"- look(win, {role, max}) -> text outline. clickTree(win, x, y): a point in tree coordinates.",
 	"Verify with text first: expectText, window titles, names and states. Use shot and changed only when text cannot tell.",
-	"Terminal windows are off limits. Runs stop at 120 s.",
 	"",
 	"API: desktop.windows()|focused(); win.focus|find|findAll|waitFor(m, {timeoutMs}); el.click|setValue(v)|type(t)|press(k); win.type|hotkey(keys). Helpers: check, waitUntil(fn), sleep(ms). More: return desktop.help().",
 	"",
@@ -126,7 +136,7 @@ const GATE_LINES = [
 	"const INPUT = new Set(['click', 'type_text', 'press_key', 'perform_action', 'set_value', 'scroll', 'drag', 'activate_window', 'move_window', 'resize_window']);",
 	"const READ = new Set(['list_windows', 'focused_window', 'list_apps', 'doctor', 'get_app_state', 'get_tree_page', 'screenshot', 'setup_accessibility', 'setup_window_targeting']);",
 	"const TARGET = ['element_index', 'element_identifier', 'name', 'role', 'states', 'title', 'app_id', 'wm_class', 'pid', 'window_title', 'app_name_or_bundle_identifier', 'tty', 'terminal_pid', 'terminal_command', 'terminal_cwd', 'browser_tab', 'snapshot_id'];",
-	"const notListed = (what) => new Error('window not in allow-list: ' + what + ' (allowed: ' + (st.allow || []).join(', ') + ')');",
+	"const notListed = (what) => new Error('window not in allow-list: ' + what + ' (allowed: ' + (st.allow || []).join(', ') + '). tip: use a short stable part of the title or the app id (e.g. \"org.kde.kate\")');",
 	"const judge = (w) => { if (GUARD_TERM && isTerm(w)) throw new Error(OFF + ' (' + (w.app_id || w.wm_class || 'unknown app') + ')'); if (!st.allow.some((p) => lc(w.title).includes(lc(p)) || lc(w.app_id).includes(lc(p)))) throw notListed(String(w.title || w.app_id || 'unknown window')); };",
 	"const judgeId = async (wid) => { const res = await st.origCall('list_windows', {}); const w = ((res && res.windows) || []).find((x) => x.window_id === wid); if (!w) throw notListed('window ' + wid + ' is not on the desktop'); judge(w); return w; };",
 	"const gate = async (tool, args) => { const a = args && typeof args === 'object' ? args : {}; const has = a.window_id !== undefined && a.window_id !== null; if (READ.has(tool)) { if (has) st.lastTarget = a.window_id; return; } if (!INPUT.has(tool)) throw new Error('tool not allowed in desktop_script: ' + String(tool)); if (!Array.isArray(st.allow) || st.allow.length === 0) throw notListed(String(tool)); if (has) { await judgeId(a.window_id); st.lastTarget = a.window_id; return; } if (TARGET.some((k) => a[k] !== undefined && a[k] !== null)) throw notListed(String(tool) + ' needs a window_id'); if (st.lastTarget === null || st.lastTarget === undefined) throw new Error(" + JSON.stringify(TOP_HINT) + "); await judgeId(st.lastTarget); };",
@@ -134,7 +144,7 @@ const GATE_LINES = [
 	"st.gcPause = async () => { const ch = st.channel; if (!ch) { gcNote(" + JSON.stringify(NO_CHANNEL_NOTE) + "); return; } let heartbeat = false; for (;;) { const manual = ch.paused(); let reply; try { reply = await ch.query({ op: 'check', wait: heartbeat, manual }); } catch (err) { reply = { ok: false, error: String((err && err.message) || err) }; } if (!reply || typeof reply !== 'object') reply = { ok: false, error: 'bad reply' }; if (reply.ok === false) gcNote('takeover pause unavailable: ' + String(reply.error || 'no answer')); const takeover = reply.ok !== false && reply.remaining > 0; if (!manual && !takeover) return; if (Date.now() >= st.deadline) throw new Error('paused by the user; run the script again'); heartbeat = true; await sleep(200); } };",
 	"st.gcFocus = async (wid) => { const cur = await st.origCall('focused_window', {}); if (cur && cur.focused_window && cur.focused_window.window_id === wid) return; await st.origCall('activate_window', { window_id: wid }); const after = await st.origCall('focused_window', {}); if (!(after && after.focused_window && after.focused_window.window_id === wid)) throw new Error('could not focus the window the script targets (focus not verified); no input sent'); };",
 	"st.inputCall = async (tool, args, options) => { const a = args && typeof args === 'object' ? args : {}; const target = (a.window_id !== undefined && a.window_id !== null) ? a.window_id : st.lastTarget; await st.gcPause(); const began = Date.now() / 1000; try { await st.gcFocus(target); return await st.origCall(tool, args, options); } finally { if (st.channel) st.channel.span(began, Date.now() / 1000); } };",
-	"d.call = async (tool, args, options) => { await gate(tool, args); if (READ.has(tool)) return st.origCall(tool, args, options); return st.inputCall(tool, args, options); };",
+	"d.call = async (tool, args, options) => { await gate(tool, args); if (READ.has(tool)) return tool === 'screenshot' ? st.rawShot(args, options) : st.origCall(tool, args, options); return st.inputCall(tool, args, options); };",
 ];
 
 /** Terminal guard (GAME_CONTROL_ALLOW_TERMINAL unset): refuses terminal windows on every path. */
@@ -157,6 +167,7 @@ function guardLines(guardTerminals: boolean, windows: string[], limitMs: number)
 		"const st = d.__gcState;",
 		`st.allow = ${JSON.stringify(windows)};`,
 		"st.lastTarget = null; st.noted = false;",
+		"st.sent = []; st.sendFile = (file) => { const f = String(file); st.sent.push(f); console.log(" + JSON.stringify(SEND_MARK) + " + f); };",
 		`st.deadline = Date.now() + ${Math.max(0, Math.round(limitMs) - PAUSE_BUDGET_RESERVE_MS)};`,
 		"if (!st.channel && typeof __gcChannel !== 'undefined') st.channel = __gcChannel;",
 		"try { delete globalThis.__gcChannel; } catch (e) { }",
@@ -205,6 +216,8 @@ export interface ReplOutcome {
 	elapsedMs?: number;
 	timedOut: boolean;
 	images: ReplImage[];
+	/** Files the run sent (shot, show, a raw screenshot), in order. The marker lines are not in `logs`. */
+	sent: string[];
 }
 
 interface Reply {
@@ -423,7 +436,7 @@ export class DesktopRepl {
 }
 
 function failure(error: string): ReplOutcome {
-	return { ok: false, error, logs: [], timedOut: TIMEOUT_RE.test(error), images: [] };
+	return { ok: false, error, logs: [], timedOut: TIMEOUT_RE.test(error), images: [], sent: [] };
 }
 
 function errorText(err: unknown): string {
@@ -432,6 +445,18 @@ function errorText(err: unknown): string {
 
 function stringLogs(logs: unknown): string[] {
 	return Array.isArray(logs) ? logs.map((line) => String(line)) : [];
+}
+
+/** Takes the send markers out of the log lines: each one names a file the run sent. */
+function splitSent(logs: unknown): { logs: string[]; sent: string[] } {
+	const kept: string[] = [];
+	const sent: string[] = [];
+	for (const line of stringLogs(logs)) {
+		const text = line.trim();
+		if (text.startsWith(SEND_MARK)) sent.push(text.slice(SEND_MARK.length));
+		else kept.push(line);
+	}
+	return { logs: kept, sent };
 }
 
 /** Turn one JSON-RPC reply of the `js` tool into an outcome. Exported for tests. */
@@ -457,10 +482,12 @@ export function parseReply(reply: Reply): ReplOutcome {
 	if (payload && typeof payload.ok === "boolean") {
 		const ok = payload.ok === true && result.isError !== true;
 		const error = ok ? undefined : String(payload.error || "script failed");
+		const { logs, sent } = splitSent(payload.logs);
 		return {
 			ok,
 			value: payload.value,
-			logs: stringLogs(payload.logs),
+			logs,
+			sent,
 			error,
 			elapsedMs: typeof payload.elapsed_ms === "number" ? payload.elapsed_ms : undefined,
 			timedOut: !ok && TIMEOUT_RE.test(error ?? ""),
@@ -469,7 +496,7 @@ export function parseReply(reply: Reply): ReplOutcome {
 	}
 	// Plain text: the REPL's own timeout message, or a transport problem.
 	const raw = text.trim() || "the desktop process sent an empty reply";
-	return { ok: false, error: raw, logs: [], timedOut: TIMEOUT_RE.test(raw), images };
+	return { ok: false, error: raw, logs: [], timedOut: TIMEOUT_RE.test(raw), images, sent: [] };
 }
 
 function isBlock(type: string): (block: unknown) => block is Record<string, unknown> {
@@ -504,11 +531,43 @@ const AWAIT_HINT = "hint: most likely a missing await (find, findAll, waitFor, w
 const UNAWAITED_HINT = "hint: a desktop call was not awaited. Await every desktop call. Run `return desktop.help()` to see the API.";
 const TYPE_ERROR_RE = /TypeError|is not a function|is not iterable|Cannot read propert(?:y|ies) of (?:undefined|null)/;
 const UNAWAITED_RE = /ended before pending desktop RPC completed/;
+const NO_WINDOW_RE = /No matching window found/;
+const NO_WINDOW_HINT = "hint: use waitWindow('part of the title or app id'); desktop.window() needs an exact match";
 
 /** One line that names the likely cause of a script error, or undefined. */
 export function hintFor(error: string, logs: string[]): string | undefined {
+	if (NO_WINDOW_RE.test(error)) return NO_WINDOW_HINT;
 	if (TYPE_ERROR_RE.test(error)) return AWAIT_HINT;
 	if (UNAWAITED_RE.test(error) || logs.some((line) => UNAWAITED_RE.test(line))) return UNAWAITED_HINT;
+	return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Recipe tips: one line when a run writes by hand a step that a helper does (desktop-helpers.ts).
+// ---------------------------------------------------------------------------
+
+export const SAVE_TIP = "tip: saveAs(win, '/path/file') does the whole save dialog (8 s); use it instead of own steps.";
+export const RENAME_TIP = "tip: dolphinRename(win, 'old.txt', 'new.txt') renames one file and checks the new name; use it instead of F2 steps.";
+export const NEW_FOLDER_TIP = "tip: dolphinNewFolder(win, 'name') makes a folder and checks it; use it instead of Ctrl+Shift+N steps.";
+export const CLOSE_TIP = "tip: Ctrl+W closes a tab or document, not always the window; check that the window_id is gone from desktop.windows(), and use Ctrl+Q to quit an app you started.";
+
+const SAVE_KEYS = /(?:ctrl|control)\s*\+\s*s(?![a-z])|['"](?:ctrl|control)['"]\s*,\s*['"]s['"]/i;
+const SAVE_DIALOG = /['"][^'"]*save file[^'"]*['"]|(?:waitWindow|dialog)\(\s*(?:['"]save|\/save)/i;
+const F2_KEY = /['"]F2['"]/;
+const RENAME_TARGET = /dolphin|cul-test/i;
+const NEW_FOLDER_KEYS = /(?:ctrl|control)\s*\+\s*shift\s*\+\s*n(?![a-z])|['"](?:ctrl|control)['"]\s*,\s*['"]shift['"]\s*,\s*['"]n['"]/i;
+const CLOSE_KEYS = /(?:ctrl|control)\s*\+\s*w(?![a-z])|['"](?:ctrl|control)['"]\s*,\s*['"]w['"]/i;
+
+/**
+ * The one tip for a run, or undefined. It reads the user's code and the windows list, never the prelude.
+ * A helper named in the code means no tip for it: saveAs, dolphinRename, dolphinNewFolder. The order is
+ * save, rename, new folder, close, and a run gets at most one line.
+ */
+export function recipeTip(code: string, windows: string[] = []): string | undefined {
+	if (!/\bsaveAs\s*\(/.test(code) && (SAVE_KEYS.test(code) || SAVE_DIALOG.test(code))) return SAVE_TIP;
+	if (!/\bdolphinRename\s*\(/.test(code) && F2_KEY.test(code) && RENAME_TARGET.test(`${code} ${windows.join(" ")}`)) return RENAME_TIP;
+	if (!/\bdolphinNewFolder\s*\(/.test(code) && NEW_FOLDER_KEYS.test(code)) return NEW_FOLDER_TIP;
+	if (CLOSE_KEYS.test(code)) return CLOSE_TIP;
 	return undefined;
 }
 
@@ -531,7 +590,7 @@ export function formatOutcome(outcome: ReplOutcome, timeoutS: number, prelude = 
 	const hint = hintFor(error, outcome.logs);
 	if (hint) lines.push(hint);
 	if (outcome.logs.length > 0) lines.push(`logs:\n${clip(outcome.logs.join("\n"), LOG_CHARS)}`);
-	if (outcome.images.length > 0) lines.push(`${outcome.images.length} screenshot(s) not sent: return show(file) to send an image`);
+	if (outcome.images.length > 0) lines.push(`${outcome.images.length} screenshot(s) from the REPL not sent: use shot() or show(file)`);
 	lines.push(...notes);
 	return lines.join("\n");
 }
@@ -542,8 +601,11 @@ export function formatOutcome(outcome: ReplOutcome, timeoutS: number, prelude = 
 
 /** The marker show(file) returns; the key is never a page value. */
 const SHOW_KEY = "__gcShow";
+/** The log line a script writes for each file it sends (shot, show, a raw screenshot). Taken out of the logs. */
+export const SEND_MARK = "__gcSend:";
 /** Images one run may send. The rest are named in a note. */
-const MAX_SHOWN = MAX_IMAGES;
+/** Images one run may send: the last ones it sent (see lastShown). */
+const MAX_SHOWN = 3;
 /** Largest image show() sends. A shot at scale 1 of a big window can pass this: use scale. */
 export const MAX_SHOWN_BYTES = 3 * 1024 * 1024;
 /** Screenshot files older than this are removed when a run starts. */
@@ -590,6 +652,22 @@ function showReplacer(_key: string, value: unknown): unknown {
 
 function isUnder(path: string, root: string): boolean {
 	return path === root || path.startsWith(root + sep);
+}
+
+/**
+ * The files to send: each file once (its last place in the run), and only the last `max` of them.
+ * `dropped` counts the earlier ones that are not sent.
+ */
+export function lastShown(files: string[], max: number = MAX_SHOWN): { files: string[]; dropped: number } {
+	const seen = new Set<string>();
+	const unique: string[] = [];
+	for (let k = files.length - 1; k >= 0; k -= 1) {
+		if (seen.has(files[k])) continue;
+		seen.add(files[k]);
+		unique.unshift(files[k]);
+	}
+	const kept = unique.slice(Math.max(0, unique.length - max));
+	return { files: kept, dropped: unique.length - kept.length };
 }
 
 /**
@@ -676,6 +754,436 @@ export function parseWindows(value: unknown): WindowsParse {
 }
 
 // ---------------------------------------------------------------------------
+// Auto-await: a missing await on a desktop call is added before the run.
+// The scan works on tokens, so strings, template literals, comments and regex
+// literals are never changed. Each insertion is kept only when the code still
+// compiles. Only text is inserted, never a line break, so line numbers stay right.
+// ---------------------------------------------------------------------------
+
+/** Desktop methods that return a promise: the desktop, window and element handles. */
+const AWAIT_METHODS = new Set([
+	"windows", "focused", "window", "getWindow", "find", "findAll", "waitFor", "click", "doubleClick", "rightClick",
+	"focus", "activate", "type", "press", "hotkey", "key", "setValue", "performAction", "screenshot", "state",
+	"summary", "tree", "scroll", "drag", "help",
+	// the window-handle helpers (desktop-helpers.ts)
+	"fill", "menu", "saveAs", "clickByName", "expectText", "shot", "look", "clickTree", "dolphinRename", "dolphinNewFolder", "focusAndCheck",
+]);
+
+/** The global helpers (desktop-helpers.ts) and prelude functions that return a promise. */
+const AWAIT_HELPERS = new Set([
+	"waitWindow", "clickByName", "fill", "menu", "saveAs", "shot", "changed", "expectText", "dialog", "focusAndCheck",
+	"windowIds", "dolphinRename", "dolphinNewFolder", "look", "clickTree", "sleep", "waitUntil",
+]);
+
+/** Words after which a "(" or an operator starts a new expression (they do not end one). */
+const NON_ENDING_WORDS = new Set([
+	"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield", "await",
+	"if", "while", "for", "with", "switch", "catch", "function", "class", "const", "let", "var", "export", "import", "extends", "async",
+]);
+
+const PUNCTUATORS = [">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>"];
+const ID_START = /[A-Za-z_$\u0080-\uffff]/;
+const ID_PART = /[\w$\u0080-\uffff]/;
+const LINE_BREAK = /[\n\r\u2028\u2029]/;
+/** Passes over the code: a fix can make another one possible (a chained call after a wrapped one). */
+const AUTO_AWAIT_PASSES = 3;
+
+interface Tok {
+	t: "id" | "num" | "str" | "tpl" | "re" | "p";
+	v: string;
+	s: number;
+	e: number;
+	/** A line break sits between this token and the one before it. */
+	nl: boolean;
+}
+
+interface Insert {
+	pos: number;
+	text: string;
+}
+
+interface Fix {
+	line: number;
+	label: string;
+	inserts: Insert[];
+}
+
+const AsyncFunctionCtor = Object.getPrototypeOf(async function () {}).constructor as new (...args: string[]) => unknown;
+
+/** True when the source parses as an async function body. Nothing runs. */
+function compiles(src: string): boolean {
+	try {
+		new AsyncFunctionCtor(src);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Index just past the closing quote of the string at i, or -1. */
+function skipString(src: string, i: number): number {
+	const quote = src[i];
+	for (let j = i + 1; j < src.length; j += 1) {
+		const c = src[j];
+		if (c === "\\") j += 1;
+		else if (c === quote) return j + 1;
+		else if (c === "\n") return -1;
+	}
+	return -1;
+}
+
+/** Index just past the `}` that closes a template substitution whose code starts at i, or -1. */
+function skipBraces(src: string, i: number): number {
+	let depth = 1;
+	for (let j = i; j < src.length; j += 1) {
+		const c = src[j];
+		if (c === "'" || c === '"') {
+			const end = skipString(src, j);
+			if (end < 0) return -1;
+			j = end - 1;
+		} else if (c === "`") {
+			const end = skipTemplate(src, j);
+			if (end < 0) return -1;
+			j = end - 1;
+		} else if (c === "/" && src[j + 1] === "/") {
+			const nl = src.indexOf("\n", j);
+			if (nl < 0) return -1;
+			j = nl;
+		} else if (c === "/" && src[j + 1] === "*") {
+			const end = src.indexOf("*/", j + 2);
+			if (end < 0) return -1;
+			j = end + 1;
+		} else if (c === "{") {
+			depth += 1;
+		} else if (c === "}") {
+			depth -= 1;
+			if (depth === 0) return j + 1;
+		}
+	}
+	return -1;
+}
+
+/** Index just past the closing backtick of the template literal at i, or -1. Substitutions are skipped whole. */
+function skipTemplate(src: string, i: number): number {
+	for (let j = i + 1; j < src.length; j += 1) {
+		const c = src[j];
+		if (c === "\\") j += 1;
+		else if (c === "`") return j + 1;
+		else if (c === "$" && src[j + 1] === "{") {
+			const end = skipBraces(src, j + 2);
+			if (end < 0) return -1;
+			j = end - 1;
+		}
+	}
+	return -1;
+}
+
+/** Index just past the regex literal at i (flags included), or -1. */
+function skipRegex(src: string, i: number): number {
+	let inClass = false;
+	for (let j = i + 1; j < src.length; j += 1) {
+		const c = src[j];
+		if (c === "\n") return -1;
+		if (c === "\\") j += 1;
+		else if (c === "[") inClass = true;
+		else if (c === "]") inClass = false;
+		else if (c === "/" && !inClass) {
+			let k = j + 1;
+			while (k < src.length && /[A-Za-z]/.test(src[k])) k += 1;
+			return k;
+		}
+	}
+	return -1;
+}
+
+/** A "/" after this token starts a regex literal (not a division). A ")" that closes an if head does too. */
+function regexAllowed(toks: Tok[]): boolean {
+	const prev = toks[toks.length - 1];
+	if (!prev) return true;
+	if (prev.t === "id") return NON_ENDING_WORDS.has(prev.v);
+	if (prev.t === "p" && prev.v === ")") return controlHead(toks, toks.length - 1);
+	if (prev.t === "p") return !(prev.v === "]" || prev.v === "}" || prev.v === "++" || prev.v === "--");
+	return false;
+}
+
+function scanToken(src: string, i: number, toks: Tok[], nl: boolean): Tok | null {
+	const c = src[i];
+	const at = (t: Tok["t"], e: number): Tok => ({ t, v: src.slice(i, e), s: i, e, nl });
+	if (c === "'" || c === '"') {
+		const e = skipString(src, i);
+		return e < 0 ? null : at("str", e);
+	}
+	if (c === "`") {
+		const e = skipTemplate(src, i);
+		return e < 0 ? null : at("tpl", e);
+	}
+	if (c === "/" && regexAllowed(toks)) {
+		const e = skipRegex(src, i);
+		return e < 0 ? null : at("re", e);
+	}
+	if (ID_START.test(c)) {
+		let e = i + 1;
+		while (e < src.length && ID_PART.test(src[e])) e += 1;
+		return at("id", e);
+	}
+	if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(src[i + 1] ?? ""))) {
+		let e = i + 1;
+		while (e < src.length && /[0-9A-Za-z_.]/.test(src[e])) e += 1;
+		return at("num", e);
+	}
+	const punct = PUNCTUATORS.find((p) => src.startsWith(p, i) && !(p === "?." && /[0-9]/.test(src[i + 2] ?? "")));
+	return at("p", i + (punct ? punct.length : 1));
+}
+
+/** The tokens of the code, or null when the scan cannot finish (an unclosed string or comment). */
+function tokenize(src: string): Tok[] | null {
+	const toks: Tok[] = [];
+	let nl = false;
+	let i = 0;
+	while (i < src.length) {
+		const c = src[i];
+		if (LINE_BREAK.test(c)) {
+			nl = true;
+			i += 1;
+		} else if (/\s/.test(c)) {
+			i += 1;
+		} else if (c === "/" && src[i + 1] === "/") {
+			const end = src.indexOf("\n", i);
+			i = end < 0 ? src.length : end;
+		} else if (c === "/" && src[i + 1] === "*") {
+			const end = src.indexOf("*/", i + 2);
+			if (end < 0) return null;
+			if (/[\n\r]/.test(src.slice(i, end))) nl = true;
+			i = end + 2;
+		} else {
+			const tok = scanToken(src, i, toks, nl);
+			if (!tok) return null;
+			toks.push(tok);
+			nl = false;
+			i = tok.e;
+		}
+	}
+	return toks;
+}
+
+const isP = (t: Tok | undefined, v: string): boolean => !!t && t.t === "p" && t.v === v;
+const isWord = (t: Tok | undefined, v: string): boolean => !!t && t.t === "id" && t.v === v;
+const isDot = (t: Tok | undefined): boolean => isP(t, ".") || isP(t, "?.");
+
+/** True when the token can end an expression, so a "(" right after it would be a call. */
+function endsExpr(t: Tok | undefined): boolean {
+	if (!t) return false;
+	if (t.t === "id") return !NON_ENDING_WORDS.has(t.v);
+	if (t.t === "p") return [")", "]", "}", "++", "--"].includes(t.v);
+	return true;
+}
+
+/** True when a statement can start at the token after `t` (no token: the start of the code). */
+function statementStart(t: Tok | undefined): boolean {
+	return !t || isP(t, ";") || isP(t, "{") || isP(t, "}") || isP(t, ")") || isWord(t, "else") || isWord(t, "do") || isWord(t, "await");
+}
+
+/** True when a statement can end at token `t` (a ";", a "}", the end, or a new line that starts a word). */
+function statementEnd(t: Tok | undefined): boolean {
+	return !t || isP(t, ";") || isP(t, "}") || (t.nl && t.t === "id");
+}
+
+/** Index of the first token of the plain dotted name that ends just before the dot at `dot`, or -1. */
+function chainStart(toks: Tok[], dot: number): number {
+	let s = dot - 1;
+	if (s < 0 || toks[s].t !== "id" || NON_ENDING_WORDS.has(toks[s].v)) return -1;
+	while (s >= 2 && isDot(toks[s - 1]) && toks[s - 2].t === "id" && !NON_ENDING_WORDS.has(toks[s - 2].v)) s -= 2;
+	return s;
+}
+
+/** Index of the ")" that closes the "(" at `open`, or -1. */
+function closeOf(toks: Tok[], open: number): number {
+	let depth = 0;
+	for (let k = open; k < toks.length; k += 1) {
+		if (isP(toks[k], "(")) depth += 1;
+		else if (isP(toks[k], ")")) {
+			depth -= 1;
+			if (depth === 0) return k;
+		}
+	}
+	return -1;
+}
+
+/** Index of the "(" that opens the ")" at `close`, or -1. */
+function openOf(toks: Tok[], close: number): number {
+	let depth = 0;
+	for (let k = close; k >= 0; k -= 1) {
+		if (isP(toks[k], ")")) depth += 1;
+		else if (isP(toks[k], "(")) {
+			depth -= 1;
+			if (depth === 0) return k;
+		}
+	}
+	return -1;
+}
+
+/** True when the ")" at idx closes the head of an if, while, for or with (a statement follows it). */
+function controlHead(toks: Tok[], idx: number): boolean {
+	if (!isP(toks[idx], ")")) return false;
+	const open = openOf(toks, idx);
+	return open > 0 && ["if", "while", "for", "with"].some((w) => isWord(toks[open - 1], w));
+}
+
+/** What follows the call's ")": nothing, a member or index (a value is read), or a promise chain (left alone). */
+function chainsOn(toks: Tok[], close: number): "none" | "member" | "promise" {
+	const after = toks[close + 1];
+	if (!isDot(after) && !isP(after, "[")) return "none";
+	if (isDot(after) && ["then", "catch", "finally"].some((w) => isWord(toks[close + 2], w))) return "promise";
+	return "member";
+}
+
+/**
+ * The inserts that wrap the expression from token `start` to token `close` in an await. A value that
+ * is read from afterwards gets parentheses: (await X).prop. A "(" that a line break would join to the
+ * line before gets a ";" first, unless that line ends an if, while, for or with head.
+ */
+function awaitInserts(toks: Tok[], start: number, close: number, chained: boolean): Insert[] | null {
+	const first = toks[start];
+	if (!chained) return [{ pos: first.s, text: "await " }];
+	let open = "(await ";
+	if (endsExpr(toks[start - 1]) && first.nl) {
+		if (controlHead(toks, start - 1)) return null;
+		open = ";(await ";
+	}
+	return [
+		{ pos: first.s, text: open },
+		{ pos: toks[close].e, text: ")" },
+	];
+}
+
+/** `X.focus;` or `X.activate;` as a statement: it becomes `await X.focus();`. */
+function focusStatementFix(src: string, toks: Tok[], i: number): Omit<Fix, "line"> | null {
+	const t = toks[i];
+	const s = chainStart(toks, i - 1);
+	if (s < 0) return null;
+	const before = toks[s - 1];
+	if (!statementStart(s > 0 ? before : undefined) || !statementEnd(toks[i + 1])) return null;
+	const inserts: Insert[] = [{ pos: t.e, text: "()" }];
+	if (!isWord(before, "await")) inserts.push({ pos: toks[s].s, text: "await " });
+	return { label: src.slice(toks[s].s, t.e), inserts };
+}
+
+/** `R.m(...)` with a method from AWAIT_METHODS. The receiver is a plain dotted name, or a parenthesized await. */
+function methodCallFix(src: string, toks: Tok[], i: number): Omit<Fix, "line"> | null {
+	const t = toks[i];
+	const close = closeOf(toks, i + 1);
+	if (close < 0) return null;
+	const s = chainStart(toks, i - 1);
+	if (s < 0) return groupFix(src, toks, i, close);
+	const before = s > 0 ? toks[s - 1] : undefined;
+	if (isWord(before, "new") || isDot(before)) return null;
+	const chained = chainsOn(toks, close);
+	if (chained === "promise") return null;
+	// "await X.m()" is right as it is. "await X.m().p" awaits the wrong value: X.m() needs its own await.
+	if (isWord(before, "await") && chained !== "member") return null;
+	const inserts = awaitInserts(toks, s, close, chained === "member");
+	return inserts ? { label: src.slice(toks[s].s, t.e), inserts } : null;
+}
+
+/** `(await X).m(...)`, the case left after the first pass wrapped X: the call gets its own await. */
+function groupFix(src: string, toks: Tok[], i: number, close: number): Omit<Fix, "line"> | null {
+	const recv = i - 2;
+	if (recv < 0 || !isP(toks[recv], ")")) return null;
+	const open = openOf(toks, recv);
+	if (open < 0 || !isWord(toks[open + 1], "await")) return null;
+	const before = toks[open - 1];
+	if (endsExpr(before) || isWord(before, "await")) return null;
+	const chained = chainsOn(toks, close);
+	if (chained === "promise") return null;
+	const inserts = awaitInserts(toks, open, close, chained === "member");
+	return inserts ? { label: `(...).${toks[i].v}`, inserts } : null;
+}
+
+/** A global helper called as a function, not after a dot, not a declaration, not `return f()` with nothing chained. */
+function helperFix(src: string, toks: Tok[], i: number): Omit<Fix, "line"> | null {
+	const t = toks[i];
+	const before = toks[i - 1];
+	if (isWord(before, "function") || isWord(before, "async") || isWord(before, "new") || isWord(before, "await")) return null;
+	const close = closeOf(toks, i + 1);
+	if (close < 0) return null;
+	const chained = chainsOn(toks, close);
+	if (chained === "promise") return null;
+	if (chained === "none" && isWord(before, "return")) return null;
+	const inserts = awaitInserts(toks, i, close, chained === "member");
+	return inserts ? { label: t.v, inserts } : null;
+}
+
+function findFixes(src: string, toks: Tok[]): Fix[] {
+	const fixes: Fix[] = [];
+	for (let i = 0; i < toks.length; i += 1) {
+		const t = toks[i];
+		if (t.t !== "id") continue;
+		const member = isDot(toks[i - 1]);
+		const callNext = isP(toks[i + 1], "(");
+		let found: Omit<Fix, "line"> | null = null;
+		if (member && (t.v === "focus" || t.v === "activate") && !callNext) found = focusStatementFix(src, toks, i);
+		else if (member && AWAIT_METHODS.has(t.v) && callNext) found = methodCallFix(src, toks, i);
+		else if (!member && AWAIT_HELPERS.has(t.v) && callNext) found = helperFix(src, toks, i);
+		if (found) fixes.push({ ...found, line: lineOf(src, t.s) });
+	}
+	return fixes;
+}
+
+/** The 1-based line of a position in the code. */
+function lineOf(src: string, pos: number): number {
+	let line = 1;
+	for (let k = 0; k < pos; k += 1) if (src.charCodeAt(k) === 10) line += 1;
+	return line;
+}
+
+/** The code with the inserts made. Inserts at one position keep their order. */
+function applyInserts(src: string, inserts: Insert[]): string {
+	const sorted = inserts.map((ins, k) => ({ ...ins, k })).sort((a, b) => a.pos - b.pos || a.k - b.k);
+	let out = "";
+	let last = 0;
+	for (const ins of sorted) {
+		out += src.slice(last, ins.pos) + ins.text;
+		last = ins.pos;
+	}
+	return out + src.slice(last);
+}
+
+/**
+ * Adds the await a model forgot. Returns the code and one entry per fix ("line 3: desktop.windows").
+ * Code that does not compile is returned unchanged, and so is a fix that stops the code compiling.
+ */
+export function autoAwait(code: string): { code: string; fixes: string[] } {
+	if (!compiles(code)) return { code, fixes: [] };
+	let current = code;
+	const fixes: string[] = [];
+	for (let pass = 0; pass < AUTO_AWAIT_PASSES; pass += 1) {
+		const toks = tokenize(current);
+		if (!toks) break;
+		let accepted: Insert[] = [];
+		let added = 0;
+		for (const fix of findFixes(current, toks)) {
+			const trial = [...accepted, ...fix.inserts];
+			if (!compiles(applyInserts(current, trial))) continue;
+			accepted = trial;
+			fixes.push(`line ${fix.line}: ${fix.label}`);
+			added += 1;
+		}
+		if (added === 0) break;
+		current = applyInserts(current, accepted);
+	}
+	return { code: current, fixes };
+}
+
+const AUTO_FIX_SHOWN = 6;
+
+/** The one line the model reads about the fixes: at most six items, then the count left over. */
+export function autoFixNote(fixes: string[]): string {
+	const shown = fixes.slice(0, AUTO_FIX_SHOWN);
+	const more = fixes.length > shown.length ? `, +${fixes.length - shown.length} more` : "";
+	return `auto-fixed: added await (${shown.join(", ")}${more})`;
+}
+
+// ---------------------------------------------------------------------------
 // Tool registration
 // ---------------------------------------------------------------------------
 
@@ -757,6 +1265,12 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: 
 		hooks.onShutdown?.();
 	});
 
+	// The images are already in the desktop_script result: a read or present of a shot file is refused.
+	pi.on("tool_call", async (event) => {
+		const reason = shotReadBlock(event.toolName, event.input, shotDirFor());
+		return reason ? { block: true, reason } : undefined;
+	});
+
 	pi.registerTool({
 		name: "desktop_script",
 		label: "Desktop script",
@@ -777,6 +1291,12 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: 
 					minimum: 1,
 					maximum: MAX_TIMEOUT_S,
 					description: `Seconds before the run is stopped. Default ${DEFAULT_TIMEOUT_S}, max ${MAX_TIMEOUT_S}.`,
+				}),
+			),
+			label: Type.Optional(
+				Type.String({
+					maxLength: LABEL_MAX_CHARS,
+					description: "2 to 6 words: what this script does, action first, e.g. 'Save note as note4.txt'. Shown to the operator.",
 				}),
 			),
 		}),
@@ -812,29 +1332,51 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: 
 			} catch {
 				// shot and changed then fail with the REPL's own error; the script still runs
 			}
+			// A missing await is added here, before the prelude goes in front of the code.
+			const fixed = autoAwait(code);
 			const prelude = buildPrelude(guardTerminals, allowed.windows, replMs, shotDir);
 			const watch: WatchStatus = options.ensureWatch ? await options.ensureWatch() : { ok: true };
 			const client = repl ?? (repl = new DesktopRepl({ command: resolveCommand }));
+			// The log line names the windows. The label is the pill's step for this run (pill.ts toolLabel), so it is not repeated here.
 			hooks.onStep?.(`desktop_script: ${allowed.windows.join(", ")}`);
-			const outcome = await client.run(prelude + code, replMs, signal);
+			const outcome = await client.run(prelude + fixed.code, replMs, signal);
 			hooks.onStep?.(stepText(outcome));
-			// Only the images show() named go back to the model; the REPL's own attachments do not.
-			const shown = readShown(shownFiles(outcome.value), shotDir);
+			// The images go back to the model: the files the run sent (shot, show, its own screenshots),
+			// at most three. The REPL's own attachments do not go back.
+			const picked = lastShown([...outcome.sent, ...shownFiles(outcome.value)]);
+			const dropNote = picked.dropped > 0 ? [`not sent: ${picked.dropped} earlier image(s) (at most ${MAX_SHOWN} per run)`] : [];
+			const shown = readShown(picked.files, shotDir);
 			// The REPL stops every run at 120 s, so that is the limit the model must hear about.
 			const effectiveS = Math.min(timeoutS, REPL_MAX_MS / 1000);
 			const watchNote = watch.ok ? "" : `takeover watch: ${watch.error ?? "not running"}\n`;
+			const fixNote = fixed.fixes.length > 0 ? `${autoFixNote(fixed.fixes)}\n` : "";
+			const tip = recipeTip(code, allowed.windows);
+			const tipNote = tip ? `\n${tip}` : "";
 			return {
 				content: [
-					{ type: "text" as const, text: watchNote + formatOutcome(outcome, effectiveS, prelude, shown.notes) },
+					{ type: "text" as const, text: watchNote + fixNote + formatOutcome(outcome, effectiveS, prelude, [...dropNote, ...shown.notes]) + tipNote },
 					...shown.images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })),
 				],
-				details: { ok: outcome.ok, timedOut: outcome.timedOut, elapsedMs: outcome.elapsedMs, timeoutS, shown: shown.images.length },
+				details: { ok: outcome.ok, timedOut: outcome.timedOut, elapsedMs: outcome.elapsedMs, timeoutS, shown: shown.images.length, autoFixed: fixed.fixes.length },
 				isError: !outcome.ok,
 			};
 		},
 	});
 
 	return { reset };
+}
+
+/** The reason a read or present of a file in the shots folder is refused (the image is in the result already). */
+export const SHOT_READ_REASON = "the image is already in the desktop_script result; use shot() or win.screenshot() inside the script";
+
+/** The block for a tool call that reads a file in the shots folder (read: path, present: uri), else undefined. */
+export function shotReadBlock(toolName: string, input: unknown, shotDir: string): string | undefined {
+	if (toolName !== "read" && toolName !== "present") return undefined;
+	const raw = input && typeof input === "object" ? (input as Record<string, unknown>)[toolName === "read" ? "path" : "uri"] : undefined;
+	if (typeof raw !== "string" || raw.trim() === "") return undefined;
+	let path = raw.trim().replace(/^file:\/\//, "");
+	if (path === "~" || path.startsWith("~/")) path = join(homedir(), path.slice(1));
+	return isUnder(resolve(path), resolve(shotDir)) ? SHOT_READ_REASON : undefined;
 }
 
 /** The last log line of a run, or its error, for the status pill. */

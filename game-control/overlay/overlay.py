@@ -8,7 +8,8 @@ no upstream "is using your computer" pill. Click-through everywhere.
 The island (DESIGN-dynamic-island.md, the shared contract in PLAN-desktop-agent.md): top centre, from
 $GAME_CONTROL_PILL_DIR/pill.sock. Its shape follows what it shows (scene.Island). Only its rectangle
 takes the pointer (the window mask), the play/pause, stop and close buttons send their events to
-pill-events.sock, and KWin blurs it behind (blur.py).
+pill-events.sock, and KWin blurs it behind (blur.py). It sits below the top panel (panel.py): the
+panel's thickness, or GAME_CONTROL_ISLAND_TOP, is its top margin.
 
 Both are hidden while a server captures the screen, when idle, and the process exits after
 ten idle minutes. One instance runs per session (lock file).
@@ -24,6 +25,7 @@ always "generic" and the XDG dirs are writable (paths.qt_environment), so no KDE
 Environment:
   GAME_CONTROL_PILL_DIR          default /tmp/game-control (pill.sock, pill-events.sock)
   GAME_CONTROL_KDE_DIR           where the writable XDG copies go (default /tmp/game-control/kde-xdg)
+  GAME_CONTROL_ISLAND_TOP        the island's top offset in px (0 = flush with the top edge); default: the top panel's thickness
   GAME_CONTROL_OVERLAY_OFFSCREEN=1  tests only: run on the offscreen Qt platform, no Wayland
 """
 
@@ -45,6 +47,7 @@ if HERE not in sys.path:
 
 from ask import AskPanel  # noqa: E402
 from capture import CaptureGate  # noqa: E402
+from panel import TopOffset, config_home, island_top  # noqa: E402
 from paths import (  # noqa: E402
     capture_lock,
     ensure_private_dir,
@@ -75,6 +78,7 @@ from scene import (  # noqa: E402
     BUBBLE_SIZE,
     CURSOR_SIZE,
     EDGE,
+    EDGE_ISLAND_PAD,
     EXIT_AFTER_IDLE,
     ISLAND_CAP_FRACTION,
     ISLAND_GAP,
@@ -151,6 +155,12 @@ class Surfaces:
         destroyed = 0
         for key in list(self.live):
             if key not in specs:
+                self.destroy(key)
+                destroyed += 1
+        # Windows of one layer stack in the order they were made. An edge strip made now would lie over a live
+        # island, so the island is made again, after the strips (specs keeps the island last).
+        if any(key[0] == "edge" and key not in self.live for key in specs):
+            for key in [k for k in self.live if k[0] == "island"]:
                 self.destroy(key)
                 destroyed += 1
         for key, spec in specs.items():
@@ -348,7 +358,15 @@ class Bridge:
 class Overlay:
     """The running overlay: the sockets, the frame loop, the capture gate and the windows."""
 
-    def __init__(self, app, runtime: str, lock_fd: int, pills: str, bound: Optional[BoundSockets] = None) -> None:
+    def __init__(
+        self,
+        app,
+        runtime: str,
+        lock_fd: int,
+        pills: str,
+        bound: Optional[BoundSockets] = None,
+        config: Optional[str] = None,
+    ) -> None:
         from PySide6.QtCore import QSocketNotifier, QTimer, QUrl
         from PySide6.QtQml import QQmlComponent, QQmlEngine
 
@@ -356,6 +374,10 @@ class Overlay:
         self.clock = time.monotonic
         self.indicator = Indicator(self.clock)
         self.island = Island(measure=make_measure())
+        # The Plasma config folder the panel's thickness is read from (the real one: run() passes it before Qt's XDG copies).
+        self.config = config if config is not None else config_home(os.environ, os.path.expanduser("~"))
+        self.top = TopOffset(lambda: island_top(os.environ, self.config))
+        self.top.refresh(self.clock())
         self.ask = AskPanel(self.clock)
         self.blur = BlurBehind(self.log, session_ok=self.blur_session_ok)
         self.blur.check()
@@ -557,6 +579,7 @@ class Overlay:
     def render(self) -> None:
         """One frame: advance the animations, then make the windows match the state."""
         now = self.clock()
+        self.top.refresh(now)
         self.indicator.tick(now)
         self.island.tick(now, now - self.last_render)
         if self.ask.tick(now) == "edit-expired":
@@ -660,12 +683,23 @@ class Overlay:
             self.island.set_cap(cap)
             island = self.island.frame(now)
         shown = island is not None and island.presence > 0.001
-        # Under the island (flush with the screen's top edge): what sits below it follows its bottom.
-        self._island_bottom = island.shape_h if shown else 0.0
+        # The island's top offset (below the top panel). `top` is reused below for the cursor, so it has its own name.
+        offset = self.top.value
+        # Below the island: what sits under the island follows its bottom. With no island, the line
+        # under the panel is the reference (the island would sit there).
+        self._island_bottom = offset + island.shape_h if shown else float(offset)
         if frame.active and outs:
-            for screen, rect in outs:
+            for index, (screen, rect) in enumerate(outs):
                 for side in SIDES:
-                    horizontal = side in ("top", "bottom")
+                    props = {"tint": _hex(frame.color), "alpha": frame.alpha}
+                    if side == "top":
+                        # The island's span is left empty on its output's top strip when the island reaches that
+                        # strip (its top is under EDGE px). Otherwise the strip is whole (-1 = no gap).
+                        start = end = -1.0
+                        if shown and index == island_index and offset < EDGE:
+                            start = max(0.0, (rect.w - island.shape_w) / 2 - EDGE_ISLAND_PAD)
+                            end = min(float(rect.w), (rect.w + island.shape_w) / 2 + EDGE_ISLAND_PAD)
+                        props.update(gapStart=start, gapEnd=end)
                     specs[("edge", screen.name(), side)] = Spec(
                         "Edge.qml",
                         screen,
@@ -675,7 +709,7 @@ class Overlay:
                             "outputHeight": int(rect.h),
                             "thickness": EDGE,
                         },
-                        props={"tint": _hex(frame.color), "alpha": frame.alpha},
+                        props=props,
                     )
         if frame.cursor is not None and frame.active and outs:
             tip = frame.cursor
@@ -785,18 +819,21 @@ class Overlay:
             )
             self._masks[("ask", screen.name())] = rounded_outline(0, 0, ASK_PANEL_W, ASK_PANEL_H, ISLAND_RADIUS, ISLAND_RADIUS)
         if shown:
-            # The island: a window as wide as its widest shape, centred on the output, flush with the top.
+            # The island: a window as wide as its widest shape, centred on the output, under the top panel.
+            # Below a panel (top > 0) there is no screen edge to clip its top, so its top corners are rounded.
             screen, rect = outs[island_index]
             window_w = round(ISLAND_WINDOW_W)
             window_h = round(cap + ISLAND_SHADOW)
             left = round((rect.w - window_w) / 2)
+            flush = offset > 0
             specs[("island", screen.name())] = Spec(
                 "Island.qml",
                 screen,
-                initial={"marginTop": 0, "marginLeft": left, "winWidth": window_w, "winHeight": window_h},
+                initial={"marginTop": offset, "marginLeft": left, "winWidth": window_w, "winHeight": window_h},
                 props={
-                    "marginTop": 0,
+                    "marginTop": offset,
                     "marginLeft": left,
+                    "flushTop": flush,
                     "winWidth": window_w,
                     "winHeight": window_h,
                     "presence": island.presence,
@@ -820,7 +857,7 @@ class Overlay:
             )
             x0 = (window_w - island.shape_w) / 2
             self._masks[("island", screen.name())] = rounded_outline(
-                x0, 0, island.shape_w, island.shape_h, 0, ISLAND_RADIUS
+                x0, 0, island.shape_w, island.shape_h, ISLAND_RADIUS if flush else 0, ISLAND_RADIUS
             )
         return specs
 
@@ -920,6 +957,8 @@ def run() -> int:
         signal.signal(getattr(signal, name), _request_stop)
     home = os.path.expanduser("~")
     runtime = fix_environment(os.environ, home)
+    # The Plasma config (the panel's thickness): read before qt_environment may point XDG_CONFIG_HOME at a copy.
+    config = config_home(os.environ, home)
     try:
         lock_fd = _take_instance_lock(runtime)
     except OSError as err:
@@ -969,7 +1008,7 @@ def run() -> int:
     app.setQuitOnLastWindowClosed(False)
     _STOP["app"] = app
     try:
-        overlay = Overlay(app, runtime, lock_fd, pills, bound)
+        overlay = Overlay(app, runtime, lock_fd, pills, bound, config=config)
     except (OSError, RuntimeError) as err:
         bound.unlink()
         sys.stderr.write(f"[{BIN}] {err}\n")

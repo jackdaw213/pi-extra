@@ -16,7 +16,7 @@ import { createContext, runInContext } from "node:vm";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, symlinkSync, statSync, readdirSync, utimesSync, chmodSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fakeDesktop, KCALC, ZEN } from "./fake-desktop.mjs";
+import { fakeDesktop, inputsSince, KCALC, ZEN, KONSOLE } from "./fake-desktop.mjs";
 import { fileURLToPath } from "node:url";
 
 register("./hooks.mjs", import.meta.url);
@@ -101,6 +101,13 @@ describe("the prelude carries the helpers", () => {
 		assert.equal(/[^\n]*\/\/ /.test(HELPERS_SOURCE.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n")), false, "no trailing // comments");
 	});
 
+	test("the helper source has no backslash, backtick or dollar-brace (it is a String.raw template)", () => {
+		const body = HELPERS_SOURCE;
+		assert.equal(body.includes("\\"), false, "backslash");
+		assert.equal(body.includes("`"), false, "backtick");
+		assert.equal(body.includes("${"), false, "dollar-brace");
+	});
+
 	test("the helpers come after the guard, so their input goes through it", () => {
 		const prelude = buildPrelude(true, ["KCalc"], undefined, SHOTS);
 		assert.ok(prelude.indexOf("d.call = async") > 0, "the guard wraps d.call");
@@ -110,18 +117,19 @@ describe("the prelude carries the helpers", () => {
 
 	test("every helper is defined in the script's global scope", async () => {
 		const { run } = runtime(fakeDesktop([KCALC, ZEN]).desktop, { windows: ["KCalc"] });
-		const names = ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "expectText", "menu", "saveAs", "dolphinRename", "dolphinNewFolder", "shot", "changed", "show", "windowIds"];
+		const names = ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "expectText", "menu", "saveAs", "dolphinRename", "dolphinNewFolder", "shot", "changed", "show", "windowIds", "look", "clickTree"];
 		const found = await run(`return [${names.map((n) => `typeof ${n}`).join(", ")}]`);
 		assert.deepEqual(found, names.map(() => "function"));
 	});
 
 	test("the description names every helper, once, in one line each", () => {
-		for (const name of ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "menu", "expectText", "saveAs", "dolphinRename", "dolphinNewFolder", "shot", "changed", "show", "windowIds"]) {
+		for (const name of ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "menu", "expectText", "saveAs", "dolphinRename", "dolphinNewFolder", "shot", "changed", "show", "windowIds", "look", "clickTree"]) {
 			assert.match(DESCRIPTION, new RegExp(`${name}\\(`), name);
 		}
 		assert.match(DESCRIPTION, /Verify with text first/);
-		assert.match(DESCRIPTION, /return show\(f\)/);
-		assert.ok(DESCRIPTION.length < 2300, `description is ${DESCRIPTION.length} chars`);
+		assert.match(DESCRIPTION, /show\(file or shot result\) sends an image/);
+		assert.match(DESCRIPTION, /the last 3/);
+		assert.ok(DESCRIPTION.length < 3000, `description is ${DESCRIPTION.length} chars`);
 	});
 });
 
@@ -813,12 +821,12 @@ describe("show and the images a run sends", () => {
 		assert.match(refused.notes[3], /outside the shots folder/, "a symlink out is refused");
 	});
 
-	test("at most two images per run; the rest are named in notes", () => {
-		const files = ["a.jpg", "b.jpg", "c.jpg"].map((name) => join(SHOTS, name));
+	test("at most three images per run; the rest are named in notes", () => {
+		const files = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].map((name) => join(SHOTS, name));
 		for (const file of files) writeFileSync(file, "x");
 		const out = readShown(files, SHOTS);
-		assert.equal(out.images.length, 2);
-		assert.match(out.notes[0], /at most 2 images per run/);
+		assert.equal(out.images.length, 3);
+		assert.match(out.notes[0], /at most 3 images per run/);
 	});
 
 	test("a file over the size limit is not sent", () => {
@@ -832,7 +840,7 @@ describe("show and the images a run sends", () => {
 	test("formatOutcome shows a marker as text and counts the REPL's own attachments as not sent", () => {
 		const text = formatOutcome({ ok: true, value: { note: "shot", img: { __gcShow: jpg } }, logs: [], timedOut: false, images: [{ data: "A", mimeType: "image/png" }], elapsedMs: 3 }, 90, "", ["not sent: x"]);
 		assert.match(text, /value: \{"note":"shot","img":"\[image: .*send-me\.jpg\]"\}/);
-		assert.match(text, /1 screenshot\(s\) not sent: return show\(file\)/);
+		assert.match(text, /1 screenshot\(s\) from the REPL not sent: use shot\(\) or show\(file\)/);
 		assert.match(text, /not sent: x$/);
 	});
 
@@ -863,7 +871,7 @@ describe("show and the images a run sends", () => {
 			const result = await tool.execute("show-1", { code: `SHOWFILE:${jpg}`, windows: ["KCalc"] }, undefined, undefined, {});
 			const text = result.content.find((b) => b.type === "text").text;
 			assert.match(text, /\[image: .*send-me\.jpg\]/);
-			assert.match(text, /1 screenshot\(s\) not sent/, "the REPL's attachment is named as not sent");
+			assert.match(text, /1 screenshot\(s\) from the REPL not sent/, "the REPL's attachment is named as not sent");
 			const images = result.content.filter((b) => b.type === "image");
 			assert.equal(images.length, 1, "only the shown image is sent");
 			assert.equal(images[0].data, Buffer.from("JPEGDATA").toString("base64"));
@@ -877,6 +885,132 @@ describe("show and the images a run sends", () => {
 	});
 });
 
+describe("the send list, raw screenshots and show inputs", () => {
+	const SENT = "__gcSend:";
+	const markers = (logs) => logs.filter((l) => l.startsWith(SENT)).map((l) => l.slice(SENT.length));
+
+	test("shot adds its file to the send list; send:false does not", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		const out = await run(`const w = await waitWindow('KCalc'); return shot({ win: w, scale: 0.5 });`);
+		assert.deepEqual(markers(logs), [out.file]);
+		await run(`const w = await waitWindow('KCalc'); return shot({ win: w, send: false });`);
+		assert.deepEqual(markers(logs), [out.file], "no second marker");
+	});
+
+	test("a region shot sends the cropped file, and the full capture is not sent", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], channel: fakeChannel(), logs });
+		const out = await run(`const w = await waitWindow('KCalc'); return shot({ win: w, region: [10, 20, 100, 50] });`);
+		assert.deepEqual(markers(logs), [out.file]);
+		assert.notEqual(out.file, fake.state.captures[0].args.screenshot_file_path, "the capture is not the file sent");
+	});
+
+	test("a raw win.screenshot() gets a jpeg file in the shots folder, no image, and is sent", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		const meta = await run(`const w = await waitWindow('KCalc'); return await w.screenshot({ format: 'jpeg' });`);
+		const args = fake.state.captures[0].args;
+		assert.ok(args.screenshot_file_path.startsWith(SHOTS + "/") && args.screenshot_file_path.endsWith(".jpg"), args.screenshot_file_path);
+		assert.equal(args.attach, false, "the REPL attaches nothing");
+		assert.equal(meta.file_path, args.screenshot_file_path, "the result names the file");
+		assert.deepEqual(markers(logs), [args.screenshot_file_path]);
+		assert.equal(existsSync(args.screenshot_file_path), true);
+	});
+
+	test("a raw screenshot without a format is a png, and desktop.screenshot() counts too", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		await run("return await desktop.screenshot({ scale: 0.5 })");
+		const args = fake.state.captures[0].args;
+		assert.ok(args.screenshot_file_path.endsWith(".png"), args.screenshot_file_path);
+		assert.deepEqual(markers(logs), [args.screenshot_file_path]);
+	});
+
+	test("a file the model names for a screenshot is left as it is, and is not sent", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		const mine = join(SHOTS, "mine.jpg");
+		await run(`return await desktop.screenshot({ format: 'jpeg', screenshot_file_path: ${JSON.stringify(mine)} })`);
+		assert.equal(fake.state.captures[0].args.screenshot_file_path, mine);
+		assert.equal(fake.state.captures[0].args.attach, undefined);
+		assert.deepEqual(markers(logs), []);
+	});
+
+	test("the pixel captures of changed() are internal: none is sent", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], channel: fakeChannel({ ratios: [0] }), logs });
+		await run(`const w = await waitWindow('KCalc'); return changed(w, [0, 0, 5, 5], null, { afterMs: 1 });`);
+		assert.equal(fake.state.captures.length, 2, "two captures were taken");
+		assert.deepEqual(markers(logs), []);
+	});
+
+	test("the send list is reset by each run", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const session = runtime(fake.desktop, { windows: ["KCalc"] });
+		await session.run(`const w = await waitWindow('KCalc'); return shot({ win: w });`);
+		assert.equal(await session.run("return desktop.__gcState.sent.length"), 1);
+		runInContext(buildPrelude(true, ["KCalc"], undefined, SHOTS), session.sandbox);
+		assert.equal(await session.run("return desktop.__gcState.sent.length"), 0);
+	});
+
+	test("show takes a path, a shot result, or a screenshot result, and sends each", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		const out = await run(`const w = await waitWindow('KCalc'); const s = await shot({ win: w, scale: 0.5 }); const raw = await w.screenshot({ format: 'jpeg' }); return { file: s.file, byShot: show(s).__gcShow, byPath: show(s.file).__gcShow, byMeta: show(raw).__gcShow, rawFile: raw.file_path };`);
+		assert.equal(out.byShot, out.file);
+		assert.equal(out.byPath, out.file);
+		assert.equal(out.byMeta, out.rawFile);
+		assert.ok(markers(logs).includes(out.file) && markers(logs).includes(out.rawFile), "show sent both");
+	});
+
+	test("show names what it got when it is not a file, a shot or a screenshot", async () => {
+		const { run } = runtime(fakeDesktop([KCALC]).desktop, { windows: ["KCalc"] });
+		await assert.rejects(run("return show(5)"), /show needs a file path, a shot\(\) result, or a screenshot result with file_path \(got number 5\)/);
+		await assert.rejects(run("return show(null)"), /\(got null\)/);
+		await assert.rejects(run("return show({ width: 3, height: 2 })"), /\(got an object with keys width, height\)/);
+		await assert.rejects(run("return show(Promise.resolve(1))"), /show got a promise: write await first/);
+	});
+
+	test("a capture refused as not focused exactly is retried once after a focus", async () => {
+		const fake = fakeDesktop([KCALC], { focused: null });
+		let refused = 0;
+		const call = fake.desktop.call;
+		fake.desktop.call = async (tool, args) => {
+			if (tool === "screenshot" && refused === 0) {
+				refused += 1;
+				throw new Error("window could not be focused exactly; no capture");
+			}
+			return call(tool, args);
+		};
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		const out = await run(`const w = await waitWindow('KCalc'); return shot({ win: w, scale: 0.5 });`);
+		assert.equal(refused, 1);
+		assert.equal(out.cropped, false);
+		assert.ok(fake.rpcs.some((r) => r.tool === "activate_window"), "the window was focused before the retry");
+		assert.equal(fake.state.captures.length, 1, "the retry captured");
+	});
+
+	test("any other capture error is not retried", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const call = fake.desktop.call;
+		fake.desktop.call = async (tool, args) => {
+			if (tool === "screenshot") throw new Error("the capture backend is gone");
+			return call(tool, args);
+		};
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await assert.rejects(run(`const w = await waitWindow('KCalc'); return shot({ win: w });`), /the capture backend is gone/);
+		assert.equal(fake.rpcs.some((r) => r.tool === "activate_window"), false);
+	});
+});
+
 function fakePi() {
 	const tools = [];
 	return {
@@ -887,6 +1021,532 @@ function fakePi() {
 		on() {},
 	};
 }
+
+const OFF_LIST = /window not in allow-list: Zen Browser \(allowed: KCalc\)/;
+
+describe("helpers as methods: desktop.X and win.X", () => {
+	const HANDLE_HELPERS = ["fill", "menu", "saveAs", "clickByName", "expectText", "dolphinRename", "dolphinNewFolder", "focusAndCheck", "shot", "look", "clickTree"];
+	const DESKTOP_HELPERS = ["waitWindow", "focusAndCheck", "dialog", "clickByName", "fill", "menu", "expectText", "saveAs", "dolphinRename", "dolphinNewFolder", "shot", "changed", "show", "windowIds", "look", "clickTree"];
+
+	test("every helper is also a method of desktop, and it is the same function", async () => {
+		const { run } = runtime(fakeDesktop([KCALC]).desktop, { windows: ["KCalc"] });
+		assert.deepEqual(await run(`return [${DESKTOP_HELPERS.map((n) => `desktop.${n} === ${n}`).join(", ")}]`), DESKTOP_HELPERS.map(() => true));
+	});
+
+	test("window handles from window, windows, focused and waitWindow have the helper methods", async () => {
+		const { run } = runtime(fakeDesktop([KCALC, ZEN], { focused: 0 }).desktop, { windows: ["KCalc"] });
+		const check = (code) => run(`const w = ${code}; return [${HANDLE_HELPERS.map((n) => `typeof w.${n} === 'function'`).join(", ")}];`);
+		for (const code of ["await desktop.window('KCalc')", "(await desktop.windows())[0]", "await desktop.focused()", "await waitWindow('KCalc')"]) {
+			assert.deepEqual(await check(code), HANDLE_HELPERS.map(() => true), code);
+		}
+	});
+
+	test("the helper methods are not enumerable, so the handle's JSON does not change", async () => {
+		const { run } = runtime(fakeDesktop([KCALC]).desktop, { windows: ["KCalc"] });
+		assert.deepEqual(await run("const w = await desktop.window('KCalc'); return [Object.keys(w).includes('fill'), JSON.parse(JSON.stringify(w)).title]"), [false, KCALC.title]);
+	});
+
+	test("win.fill and win.clickByName work like the helpers", async () => {
+		const model = formApp();
+		const fake = fakeDesktop([FORM], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["CUL Test Form"] });
+		assert.deepEqual(await run("const w = await desktop.window('CUL Test Form'); return w.fill({ Name: 'Ada', 'I agree': true });"), { Name: "ok", "I agree": "ok" });
+		assert.equal(await run("const w = await desktop.window('CUL Test Form'); return w.clickByName('Send');"), "Send");
+		assert.equal(model.f.submitted, true);
+	});
+
+	test("win.menu works on a Kate-like window", async () => {
+		const model = menuApp();
+		const fake = fakeDesktop([MENU_WIN], { focused: 0, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const w = await desktop.window('note4.txt'); return w.menu(['View', 'Show Line Numbers'], { set: true });"), { item: "Show Line Numbers", checked: true, changed: true });
+	});
+
+	test("the helper methods go through the allow-list: a window not listed is refused, nothing is sent", async () => {
+		const fake = fakeDesktop([KCALC, ZEN]);
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await assert.rejects(run("const z = await desktop.window('Zen'); return z.clickByName('Close tab')"), OFF_LIST);
+		await assert.rejects(run("const z = await desktop.window('Zen'); return z.fill({ Search: 'x' })"), /window not in allow-list: Zen Browser/);
+		assert.equal(fake.rpcs.filter((r) => ["click", "activate_window", "press_key", "type_text", "set_value"].includes(r.tool)).length, 0);
+	});
+
+	test("a terminal handle keeps its helper methods refused", async () => {
+		const fake = fakeDesktop([ZEN, KONSOLE]);
+		const { run } = runtime(fake.desktop, { windows: ["Zen", "Konsole"] });
+		await assert.rejects(run("const k = (await desktop.windows())[1]; return k.clickByName('x')"), /off limits/);
+		await assert.rejects(run("const k = (await desktop.windows())[1]; return k.fill({ a: 'b' })"), /off limits/);
+		assert.equal(await run("return (await desktop.windows())[1].title"), KONSOLE.title);
+	});
+});
+
+// --- 6a. Errors that name what the helper saw ---------------------------------
+
+describe("helper errors name the candidates", () => {
+	test("clickByName lists the names of the nodes with its role, distinct, in tree order", async () => {
+		const fake = fakeDesktop([KCALC], { app: { nodes: calcNodes, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await assert.rejects(
+			run("const w = await waitWindow('KCalc'); return clickByName(w, 'Seven', { role: 'push button', timeout: 300 });"),
+			/^Error: no element named "Seven" \(role push button\) in "KCalc"\. Names here: "Two", "Equals"$/,
+		);
+	});
+
+	test("clickByName without a role lists the named nodes with actions, else all named nodes", async () => {
+		const fake = fakeDesktop([KCALC], { app: { nodes: calcNodes, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await assert.rejects(run("const w = await waitWindow('KCalc'); return clickByName(w, 'Seven', { timeout: 300 });"), /Names here: "Two", "Equals", "6"$/);
+	});
+
+	test("the list holds at most 25 distinct names, then ', ...'", async () => {
+		const nodes = () => numbered(Array.from({ length: 30 }, (_, i) => ({ role: "push button", name: `B${i}`, states: ["showing", "visible"] })));
+		const fake = fakeDesktop([KCALC], { app: { nodes, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		const message = await run("const w = await waitWindow('KCalc'); try { await clickByName(w, 'Nope', { timeout: 200 }); } catch (e) { return e.message; }").catch((e) => e.message);
+		const names = message.split("Names here: ")[1];
+		assert.equal(names.split(", ").length, 26, "25 names and the dots");
+		assert.match(names, /"B24", \.\.\.$/);
+	});
+
+	test("fill lists the field labels it saw", async () => {
+		const fake = fakeDesktop([FORM], { focused: 0, app: formApp() });
+		const { run } = runtime(fake.desktop, { windows: ["CUL Test Form"] });
+		await assert.rejects(
+			run("const w = await waitWindow('CUL Test Form'); return fill(w, { Phone: '1' }, { timeout: 300 });"),
+			/no field named "Phone" in "CUL Test Form[^"]*"\. Names here: "Name", "Email", "Notes", "Favorite color", "I agree"$/,
+		);
+	});
+
+	test("menu lists the menu item names it saw, after it opened the menus on the path", async () => {
+		const fake = fakeDesktop([MENU_WIN], { focused: 0, app: menuApp() });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		await assert.rejects(
+			run("const w = await waitWindow('note4.txt'); return menu(w, ['View', 'Nope'], { timeout: 300 });"),
+			/menu item "Nope" not found \(View > Nope\)\. Names here: "View", "Edit", "Join Lines", "Show Line Numbers"$/,
+		);
+	});
+
+	test("dolphinRename lists the item names of the view", async () => {
+		const windows = [DOLPHIN];
+		const fake = fakeDesktop(windows, { focused: 0, app: dolphinApp(windows) });
+		const { run } = runtime(fake.desktop, { windows: ["cul-test"] });
+		await assert.rejects(
+			run("const w = await waitWindow('cul-test'); return dolphinRename(w, 'missing.txt', 'x.txt', { timeout: 300 });"),
+			/no item named "missing\.txt" in the view \(it may be off screen, or not in the accessibility tree\)\. Names here: "note4\.txt", "other\.txt"$/,
+		);
+	});
+
+	test("expectText says what is on the screen (names and texts, shown ones first)", async () => {
+		const fake = fakeDesktop([KCALC], { app: { nodes: calcNodes, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await assert.rejects(
+			run("const w = await waitWindow('KCalc'); return expectText(w, 'Pi 3.14', { timeout: 300 });"),
+			/expected text not found: "Pi 3\.14" \(window title: "KCalc"\)\. On screen: Two \| Equals \| 6$/,
+		);
+	});
+
+	test("the allow-list refusal carries the tip about a stable part of the title or the app id", async () => {
+		const fake = fakeDesktop([KCALC, ZEN]);
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		await assert.rejects(
+			run("const z = await desktop.window('Zen'); return z.focus();"),
+			/window not in allow-list: Zen Browser \(allowed: KCalc\)\. tip: use a short stable part of the title or the app id \(e\.g\. "org\.kde\.kate"\)/,
+		);
+	});
+});
+
+// --- 6b. look, clickTree and the element click fallback ----------------------
+
+describe("look", () => {
+	test("one line per named node, in tree order, with index, role, name, text, flags and bounds", async () => {
+		const app = {
+			nodes: () => numbered([
+				{ role: "frame", name: "KCalc", states: ["active"], bounds: { x: 0, y: 0, width: 640, height: 480 } },
+				{ role: "check box", name: "I agree", states: ["checkable", "checked"], text: { content: "42" }, bounds: { x: 10, y: 20, width: 30, height: 40 } },
+				{ role: "push button", name: "", actions: ["click"], states: ["enabled"] },
+				{ role: "separator", states: [] },
+			]),
+			onInput: ({ tool }) => ok(tool),
+		};
+		const { run } = runtime(fakeDesktop([KCALC], { app }).desktop, { windows: ["KCalc"] });
+		assert.equal(
+			await run("const w = await desktop.window('KCalc'); return look(w);"),
+			'# KCalc (org.kde.kcalc) scoped to frame "KCalc"\n[0] frame "KCalc" (0,0,640,480)\n[1] check box "I agree" = "42" {checked} (10,20,30,40)\n[2] push button',
+		);
+	});
+
+	test("role keeps the nodes whose role contains it; max limits the lines and says how many are left", async () => {
+		const { run } = runtime(fakeDesktop([KCALC], { app: { nodes: calcNodes, onInput: ({ tool }) => ok(tool) } }).desktop, { windows: ["KCalc"] });
+		assert.equal(await run("const w = await desktop.window('KCalc'); return look(w, { role: 'label' });"), '# KCalc (org.kde.kcalc) not scoped\n[3] label "6"');
+		assert.equal(
+			await run("const w = await desktop.window('KCalc'); return look(w, { max: 2 });"),
+			'# KCalc (org.kde.kcalc) not scoped\n[0] push button "Two"\n[1] push button "Two"\n... 2 more node(s) (use max or role)',
+		);
+	});
+
+	test("win.look and desktop.look are the same helper; look is read-only (no input)", async () => {
+		const fake = fakeDesktop([KCALC], { app: { nodes: calcNodes, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		const from = fake.rpcs.length;
+		assert.equal(await run("const w = await desktop.window('KCalc'); const a = await w.look({ role: 'label' }); const b = await look(w, { role: 'label' }); return a === b;"), true);
+		assert.deepEqual(inputsSince(fake.rpcs, from), []);
+	});
+});
+
+describe("clickTree", () => {
+	/** The Save File dialog of Kate: the window is 1728 x 764, its dialog node 1720 x 720 at (0,0). */
+	const SAVE_DLG_FRAMED = { window_id: 611, title: "Save File — Kate", app_id: "org.kde.kate", wm_class: "org.kde.kate", bounds: { x: 856, y: 338, width: 1728, height: 764 } };
+	/** A framed window: the window is 648 x 524 on the desktop, its root frame 640 x 480 at (0,0). */
+	const FRAMED = { ...KCALC, bounds: { x: 100, y: 50, width: 648, height: 524 } };
+	const framedNodes = () => numbered([
+		{ role: "frame", name: "KCalc", states: ["active"], bounds: { x: 0, y: 0, width: 640, height: 480 } },
+		{ role: "push button", name: "Two", states: ["enabled", "showing"], bounds: { x: 100, y: 200, width: 40, height: 30 } },
+	]);
+
+	test("a tree point is moved by the frame's margin: left (window - frame) / 2, top the rest", async () => {
+		const fake = fakeDesktop([FRAMED], { app: { nodes: framedNodes, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		const from = fake.rpcs.length;
+		assert.deepEqual(await run("const w = await desktop.window('KCalc'); return clickTree(w, 120, 215);"), { x: 124, y: 255 });
+		const click = inputsSince(fake.rpcs, from).find((r) => r.tool === "click");
+		assert.equal(click.args.x, 124);
+		assert.equal(click.args.y, 255);
+		assert.equal(click.args.window_id, FRAMED.window_id);
+	});
+
+	test("with no root frame node the point is clicked as it is, and the log says so", async () => {
+		const fake = fakeDesktop([FRAMED], { app: { nodes: () => numbered([{ role: "push button", name: "Two", bounds: { x: 1, y: 2, width: 4, height: 4 } }]), onInput: ({ tool }) => ok(tool) } });
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		assert.deepEqual(await run("const w = await desktop.window('KCalc'); return clickTree(w, 10, 20);"), { x: 10, y: 20 });
+		assert.match(logs.join("\n"), /clickTree: no root frame node/);
+	});
+
+	test("a handle's clickTree uses the handle's window", async () => {
+		const fake = fakeDesktop([FRAMED], { app: { nodes: framedNodes, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
+		assert.deepEqual(await run("const w = await desktop.window('KCalc'); return w.clickTree(120, 215);"), { x: 124, y: 255 });
+	});
+
+	test("the measured offsets: KCalc (+4,+40), the Kate dialog 1728 x 764 around 1720 x 720 (+4,+40)", async () => {
+		const kcalc = fakeDesktop([FRAMED], { app: { nodes: framedNodes, onInput: ({ tool }) => ok(tool) } });
+		assert.deepEqual(await runtime(kcalc.desktop, { windows: ["KCalc"] }).run("const w = await desktop.window('KCalc'); return clickTree(w, 0, 0);"), { x: 4, y: 40 });
+		const dlg = { ...SAVE_DLG_FRAMED };
+		const kate = fakeDesktop([dlg], { app: { nodes: () => appTree({ role: "application", name: "kate", children: [{ role: "dialog", name: "Save File — Kate", bounds: { x: 0, y: 0, width: 1720, height: 720 } }] }), onInput: ({ tool }) => ok(tool) } });
+		assert.deepEqual(await runtime(kate.desktop, { windows: ["Kate"] }).run("const w = await desktop.window((x) => x.window_id === 611); return clickTree(w, 100, 100);"), { x: 104, y: 140 });
+	});
+
+	test("Zen (client-side decorations): the frame at (56,50) is subtracted, so tree (1236,50) is window (1180,0)", async () => {
+		const zen = { ...ZEN, bounds: { x: 1120, y: 360, width: 1200, height: 720 } };
+		const app = { nodes: () => appTree({ role: "application", name: "zen", children: [{ role: "frame", name: "Zen Browser", bounds: { x: 56, y: 50, width: 1200, height: 720 } }] }), onInput: ({ tool }) => ok(tool) };
+		const fake = fakeDesktop([zen], { app });
+		const { run } = runtime(fake.desktop, { windows: ["Zen"] });
+		const from = fake.rpcs.length;
+		assert.deepEqual(await run("const w = await desktop.window('Zen'); return clickTree(w, 1236, 50);"), { x: 1180, y: 0 });
+		const click = inputsSince(fake.rpcs, from).find((r) => r.tool === "click");
+		assert.equal(click.args.x, 1180);
+		assert.equal(click.args.y, 0);
+	});
+
+	test("a point that lands outside the window is refused with the numbers, and nothing is clicked", async () => {
+		const zen = { ...ZEN, bounds: { x: 1120, y: 360, width: 1200, height: 720 } };
+		const app = { nodes: () => appTree({ role: "application", name: "zen", children: [{ role: "frame", name: "Zen Browser", bounds: { x: 56, y: 50, width: 1200, height: 720 } }] }), onInput: ({ tool }) => ok(tool) };
+		const fake = fakeDesktop([zen], { app });
+		const { run } = runtime(fake.desktop, { windows: ["Zen"] });
+		const from = fake.rpcs.length;
+		await assert.rejects(run("const w = await desktop.window('Zen'); return clickTree(w, 1000, 0);"), /clickTree: the point \(944,-50\) is outside the window \(1200x720\)/);
+		assert.equal(inputsSince(fake.rpcs, from).filter((r) => r.tool === "click").length, 0);
+	});
+
+	test("a window without bounds: the point is clicked as it is, and the log says so", async () => {
+		const logs = [];
+		const app = { nodes: () => appTree({ role: "application", name: "kate", children: [{ role: "dialog", name: "Save File — Kate", bounds: { x: 0, y: 0, width: 1720, height: 720 } }] }), onInput: ({ tool }) => ok(tool) };
+		const fake = fakeDesktop([{ window_id: 611, title: "Save File — Kate", app_id: "org.kde.kate", wm_class: "org.kde.kate" }], { app });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"], logs });
+		assert.deepEqual(await run("const w = await desktop.window((x) => x.window_id === 611); return clickTree(w, 100, 100);"), { x: 100, y: 100 });
+		assert.match(logs.join("\n"), /clickTree: no root frame node or window bounds/);
+	});
+});
+
+describe("element click fallback", () => {
+	const REFUSED = { ...KCALC, bounds: { x: 100, y: 50, width: 648, height: 524 } };
+	/** A Two button the REPL cannot click by its element index, with bounds in tree coordinates. */
+	function refusingApp({ bounds = { x: 10, y: 10, width: 20, height: 20 } } = {}) {
+		return {
+			nodes: () => numbered([{ role: "push button", name: "Two", states: ["enabled", "showing", "visible"], ...(bounds ? { bounds } : {}) }]),
+			onInput({ tool, args }) {
+				if (tool === "click" && args.element_index !== undefined) throw new Error("KWin element coordinate mapping failed for element 0");
+				return ok(tool);
+			},
+		};
+	}
+
+	test("clickByName falls back to the element's centre, clicked with clickTree, and logs the point", async () => {
+		const fake = fakeDesktop([REFUSED], { app: refusingApp() });
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		assert.equal(await run("const w = await desktop.window('KCalc'); return clickByName(w, 'Two');"), "Two");
+		assert.match(logs.join("\n"), /click fallback: tree point \(20,20\)/);
+		const clicks = fake.rpcs.filter((r) => r.tool === "click" && r.args.element_index === undefined);
+		assert.equal(clicks.length, 1, "one coordinate click");
+		assert.equal(clicks[0].args.x, 20);
+		assert.equal(clicks[0].args.y, 20);
+	});
+
+	test("an element's find result has the fallback too", async () => {
+		const fake = fakeDesktop([REFUSED], { app: refusingApp() });
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		await run("const w = await desktop.window('KCalc'); const e = await w.find({ role: 'push button', exactName: 'Two' }); await e.click();");
+		assert.match(logs.join("\n"), /click fallback: tree point \(20,20\)/);
+	});
+
+	test("an element without bounds has no fallback: the REPL's error is the result", async () => {
+		const fake = fakeDesktop([REFUSED], { app: refusingApp({ bounds: null }) });
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		await assert.rejects(run("const w = await desktop.window('KCalc'); return clickByName(w, 'Two');"), /coordinate mapping failed/);
+		assert.equal(logs.some((l) => l.startsWith("click fallback")), false);
+	});
+
+	test("any other click error is not caught by the fallback", async () => {
+		const app = { nodes: calcNodes, onInput({ tool }) { if (tool === "click") throw new Error("the desktop is locked"); return ok(tool); } };
+		const { run } = runtime(fakeDesktop([KCALC], { app }).desktop, { windows: ["KCalc"], logs: [] });
+		await assert.rejects(run("const w = await desktop.window('KCalc'); return clickByName(w, 'Two');"), /the desktop is locked/);
+	});
+});
+
+// --- 6c. Window scope: a handle's tree is the whole application's tree -----------
+
+/** One application's tree from a nested spec, as get_app_state gives it (index, parent_index, depth). */
+function appTree(spec) {
+	const out = [];
+	const walk = (node, parent, depth) => {
+		const index = out.length;
+		out.push({
+			index,
+			parent_index: parent,
+			depth,
+			role: node.role,
+			name: node.name ?? "",
+			states: node.states ?? ["enabled", "showing", "visible"],
+			...(node.bounds ? { bounds: node.bounds } : {}),
+			...(node.text ? { text: node.text } : {}),
+		});
+		for (const child of node.children ?? []) walk(child, index, depth + 1);
+	};
+	walk(spec, -1, 0);
+	return out;
+}
+
+/** The two Kate windows of the measured case (Kate's Save File dialog, its main window). Fresh objects per test. */
+function saveWindows() {
+	return {
+		main: { window_id: 610, title: "Untitled (hello save9) * — Kate", app_id: "org.kde.kate", wm_class: "org.kde.kate", bounds: { x: 0, y: 40, width: 1405, height: 897 } },
+		dlg: { window_id: 611, title: "Save File — Kate", app_id: "org.kde.kate", wm_class: "org.kde.kate", bounds: { x: 856, y: 338, width: 1728, height: 764 } },
+	};
+}
+
+/**
+ * The measured tree: the main frame with a toolbar Save, the Save File dialog (1720 x 720) with its own Save,
+ * a stray 100 x 30 copy of the same title, and an Overwrite dialog of another window.
+ */
+const kateSaveTree = () =>
+	appTree({
+		role: "application",
+		name: "kate",
+		children: [
+			{
+				role: "frame",
+				name: "Untitled (hello save9) * — Kate",
+				bounds: { x: 0, y: 0, width: 1405, height: 897 },
+				children: [
+					{ role: "tool bar", name: "", children: [{ role: "push button", name: "Save", bounds: { x: 207, y: 6, width: 60, height: 24 } }] },
+					{ role: "text", name: "", text: { content: "hello" } },
+				],
+			},
+			{
+				role: "dialog",
+				name: "Save File — Kate",
+				bounds: { x: 0, y: 0, width: 1720, height: 720 },
+				children: [
+					{ role: "combo box", name: "Name", states: ["editable", "enabled", "focusable", "showing", "visible"], text: { content: "" } },
+					{ role: "push button", name: "Save", bounds: { x: 1600, y: 660, width: 100, height: 30 } },
+					{ role: "push button", name: "Cancel", bounds: { x: 1500, y: 660, width: 100, height: 30 } },
+				],
+			},
+			{ role: "dialog", name: "Save File — Kate", bounds: { x: 642, y: 393, width: 100, height: 30 }, children: [{ role: "label", name: "stray" }] },
+			{ role: "dialog", name: "Overwrite File? — Kate", bounds: { x: 300, y: 200, width: 600, height: 300 }, children: [{ role: "push button", name: "Overwrite" }] },
+		],
+	});
+
+describe("window scope: a handle sees its own window, not the application", () => {
+	test("a dialog's find returns the dialog's Save button, not the main window's toolbar Save (the measured root cause)", async () => {
+		const w = saveWindows();
+		const fake = fakeDesktop([w.main, w.dlg], { focused: 1, app: { nodes: kateSaveTree, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(
+			await run("const dlg = await waitWindow('Save File'); const el = await dlg.find({ role: 'push button', exactName: 'Save' }); return el.bounds;"),
+			{ x: 1600, y: 660, width: 100, height: 30 },
+		);
+	});
+
+	test("findAll, waitFor and look see only the dialog and its children, never the stray copy or the other dialog", async () => {
+		const w = saveWindows();
+		const fake = fakeDesktop([w.main, w.dlg], { focused: 1, app: { nodes: kateSaveTree, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const dlg = await waitWindow('Save File'); return (await dlg.findAll({ role: 'push button' })).map((el) => el.name);"), ["Save", "Cancel"]);
+		assert.deepEqual(await run("const dlg = await waitWindow('Save File'); return (await dlg.findAll({ exactName: 'Overwrite' })).length;"), 0);
+		assert.deepEqual(await run("const dlg = await waitWindow('Save File'); const el = await dlg.waitFor({ role: 'push button', exactName: 'Cancel' }, { timeoutMs: 500 }); return el.name;"), "Cancel");
+		const outline = await run("const dlg = await waitWindow('Save File'); return look(dlg);");
+		assert.equal(outline.split("\n")[0], '# Save File — Kate (org.kde.kate) scoped to dialog "Save File — Kate"');
+		assert.equal(/tool bar|hello|stray|Overwrite/.test(outline), false, outline);
+		assert.match(outline, /\[7\] push button "Save" \(1600,660,100,30\)/);
+	});
+
+	test("waitFor throws with its timeout when the element is not in the window", async () => {
+		const w = saveWindows();
+		const fake = fakeDesktop([w.main, w.dlg], { focused: 1, app: { nodes: kateSaveTree, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		await assert.rejects(run("const dlg = await waitWindow('Save File'); return dlg.waitFor({ exactName: 'Print' }, { timeoutMs: 300 });"), /waitFor element timed out after 300ms/);
+	});
+
+	test("scope false: a call sees every node of the application, the toolbar Save included", async () => {
+		const w = saveWindows();
+		const fake = fakeDesktop([w.main, w.dlg], { focused: 1, app: { nodes: kateSaveTree, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(
+			await run("const dlg = await waitWindow('Save File'); return (await dlg.findAll({ role: 'push button', exactName: 'Save' }, { scope: false })).map((el) => el.bounds.x);"),
+			[207, 1600],
+		);
+	});
+
+	test("clickByName and expectText use the window's nodes: the page text of the main window is not on the dialog", async () => {
+		const w = saveWindows();
+		const clicked = [];
+		const app = {
+			nodes: kateSaveTree,
+			onInput({ tool, args, element }) {
+				if (tool === "click" && args.element_index !== undefined) clicked.push(element(args).bounds.x);
+				return ok(tool);
+			},
+		};
+		const fake = fakeDesktop([w.main, w.dlg], { focused: 1, app });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		const from = fake.rpcs.length;
+		assert.equal(await run("const dlg = await waitWindow('Save File'); return clickByName(dlg, 'Save', { role: 'push button' });"), "Save");
+		assert.deepEqual(clicked, [], "no element click: a dialog button is clicked at its centre");
+		assert.equal(inputsSince(fake.rpcs, from).filter((r) => r.tool === "click" && r.args.x === 1654 && r.args.y === 715).length, 1, "the dialog's Save centre");
+		await assert.rejects(run("const dlg = await waitWindow('Save File'); return expectText(dlg, 'hello', { timeout: 300 });"), /expected text not found: "hello"/);
+	});
+
+	test("the window's own top node is picked by its title: a title with extra spaces still matches", async () => {
+		const w = saveWindows();
+		const spaced = { ...w.dlg, title: "Save  File — Kate " };
+		const fake = fakeDesktop([w.main, spaced], { focused: 1, app: { nodes: kateSaveTree, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.equal(await run("const dlg = await desktop.window((x) => x.window_id === 611); return (await dlg.find({ exactName: 'Cancel' })).name;"), "Cancel");
+		assert.match((await run("const dlg = await desktop.window((x) => x.window_id === 611); return look(dlg);")).split("\n")[0], /scoped to dialog "Save File — Kate"$/);
+	});
+
+	test("without a top node named as the window, the frames of other open windows are left out", async () => {
+		const w = saveWindows();
+		const onlyMain = () => appTree({ role: "application", name: "kate", children: [{ role: "frame", name: "Untitled (hello save9) * — Kate", children: [{ role: "push button", name: "Save", bounds: { x: 207, y: 6, width: 60, height: 24 } }] }] });
+		const fake = fakeDesktop([w.main, w.dlg], { focused: 1, app: { nodes: onlyMain, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.equal(await run("const dlg = await waitWindow('Save File'); return dlg.find({ exactName: 'Save' });"), null, "the main window's toolbar Save is not the dialog's");
+		assert.match((await run("const dlg = await waitWindow('Save File'); return look(dlg);")).split("\n")[0], /not scoped$/);
+	});
+
+	test("a stale handle title: the top node is found by the window's live title", async () => {
+		const w = saveWindows();
+		const tree = () => appTree({ role: "application", name: "kate", children: [{ role: "frame", name: "note4.txt — Kate", children: [{ role: "push button", name: "Save", bounds: { x: 9, y: 9, width: 20, height: 20 } }] }] });
+		const app = {
+			nodes: tree,
+			onInput({ tool }) {
+				if (tool === "press_key") w.main.title = "note4.txt — Kate";
+				return ok(tool);
+			},
+		};
+		const fake = fakeDesktop([w.main], { focused: 0, app });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		const header = await run("const win = await waitWindow('Untitled'); await win.press('F9'); return (await look(win)).split('\\n')[0];");
+		assert.match(header, /scoped to frame "note4\.txt — Kate"$/);
+	});
+
+	test("handles without an index are matched by role, name and bounds, and found in the scope too", async () => {
+		const w = saveWindows();
+		const bare = () => [
+			{ role: "frame", name: "Untitled (hello save9) * — Kate", bounds: { x: 0, y: 0, width: 1405, height: 897 } },
+			{ role: "push button", name: "Save", bounds: { x: 207, y: 6, width: 60, height: 24 } },
+		];
+		const fake = fakeDesktop([w.main], { focused: 0, app: { nodes: bare, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const win = await waitWindow('Untitled'); const el = await win.find({ exactName: 'Save' }); return el.bounds;"), { x: 207, y: 6, width: 60, height: 24 });
+	});
+
+	test("a top-level popup menu (no name) stays in scope, so a menu item on it is found", async () => {
+		const w = saveWindows();
+		const tree = () => appTree({
+			role: "application",
+			name: "kate",
+			children: [
+				{ role: "frame", name: "note4.txt — Kate", children: [{ role: "menu item", name: "View" }] },
+				{ role: "popup menu", name: "", children: [{ role: "menu item", name: "Show Line Numbers", states: ["enabled", "showing", "visible", "checkable"] }] },
+			],
+		});
+		const fake = fakeDesktop([w.main], { focused: 0, app: { nodes: tree, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const win = await waitWindow('Untitled'); return menu(win, ['Show Line Numbers']);"), { item: "Show Line Numbers", checked: false, changed: true });
+	});
+});
+
+describe("dialog buttons: a pointer click at the centre", () => {
+	test("a push button of a dialog is clicked at its centre with clickTree, and logged as a pointer click", async () => {
+		const w = saveWindows();
+		const fake = fakeDesktop([w.main, w.dlg], { focused: 1, app: { nodes: kateSaveTree, onInput: ({ tool }) => ok(tool) } });
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["Kate"], logs });
+		const from = fake.rpcs.length;
+		assert.equal(await run("const dlg = await waitWindow('Save File'); return clickByName(dlg, 'Save', { role: 'push button' });"), "Save");
+		const clicks = inputsSince(fake.rpcs, from).filter((r) => r.tool === "click");
+		assert.equal(clicks.length, 1, "one click");
+		assert.equal(clicks[0].args.element_index, undefined, "a pointer click, not the element's action");
+		// The Save centre in the dialog is (1650,675); the dialog node is 1720 x 720 in a 1728 x 764 window: +4,+40.
+		assert.equal(clicks[0].args.x, 1654);
+		assert.equal(clicks[0].args.y, 715);
+		assert.equal(clicks[0].args.window_id, w.dlg.window_id);
+		assert.match(logs.join("\n"), /pointer click: Save/);
+	});
+
+	test("the main window's toolbar button keeps the element click (its scope is a frame, not a dialog)", async () => {
+		const w = saveWindows();
+		const fake = fakeDesktop([w.main, w.dlg], { focused: 0, app: { nodes: kateSaveTree, onInput: ({ tool }) => ok(tool) } });
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["Kate"], logs });
+		const from = fake.rpcs.length;
+		assert.equal(await run("const main = await desktop.window((x) => x.window_id === 610); return clickByName(main, 'Save', { role: 'push button' });"), "Save");
+		const clicks = inputsSince(fake.rpcs, from).filter((r) => r.tool === "click");
+		assert.equal(clicks.length, 1);
+		assert.equal(clicks[0].args.element_index, 3, "the toolbar Save, by its element index");
+		assert.equal(logs.some((l) => l.startsWith("pointer click")), false);
+	});
+
+	test("a dialog button without bounds keeps the element click: there is no point to use", async () => {
+		const w = saveWindows();
+		const app = {
+			nodes: () => appTree({ role: "application", name: "kate", children: [{ role: "dialog", name: "Save File — Kate", bounds: { x: 0, y: 0, width: 1720, height: 720 }, children: [{ role: "push button", name: "OK" }] }] }),
+			onInput: ({ tool }) => ok(tool),
+		};
+		const fake = fakeDesktop([w.dlg], { focused: 0, app });
+		const logs = [];
+		const { run } = runtime(fake.desktop, { windows: ["Kate"], logs });
+		const from = fake.rpcs.length;
+		assert.equal(await run("const dlg = await waitWindow('Save File'); return clickByName(dlg, 'OK', { role: 'push button' });"), "OK");
+		const clicks = inputsSince(fake.rpcs, from).filter((r) => r.tool === "click");
+		assert.equal(clicks[0].args.element_index, 2);
+		assert.equal(logs.some((l) => l.startsWith("pointer click")), false);
+	});
+});
 
 // --- 7. Allow-list and takeover gate -----------------------------------------
 

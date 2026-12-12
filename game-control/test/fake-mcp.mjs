@@ -8,6 +8,8 @@
 //   TIMEOUT  reply with the REPL's own timeout text (isError, plain text)
 //   SHOWFILE:<path>  reply with value {__gcShow: path}, and attach an image block as the
 //            REPL does for a screenshot the script did not return (it must not be sent)
+//   LOGS:[..] reply with those log lines (a JSON array); FAIL in the code makes the run fail
+//   TAIL     reply with value {tail}: the last 400 characters of the code (the prelude is longer than a value)
 //   other    reply with {ok:true, value: {code, concurrent}}
 // `concurrent` is true when a call arrives while another is still unanswered.
 
@@ -36,6 +38,16 @@ function handleCall(id, code) {
 		const text = JSON.stringify({ ok: true, value: { __gcShow: shown[1] }, logs: [], error: null, elapsed_ms: 1 });
 		pending--;
 		send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }, { type: "image", data: "UkVQTA==", mimeType: "image/png" }], isError: false } });
+		return;
+	}
+	const logged = /LOGS:(\[.*\])/.exec(code);
+	if (logged) {
+		const ok = !code.includes("FAIL");
+		reply(JSON.stringify({ ok, value: ok ? 1 : null, logs: JSON.parse(logged[1]), error: ok ? null : "boom", elapsed_ms: 1 }), !ok);
+		return;
+	}
+	if (code.includes("TAIL")) {
+		reply(JSON.stringify({ ok: true, value: { tail: code.slice(-400) }, logs: [], error: null, elapsed_ms: 0 }));
 		return;
 	}
 	if (code.includes("PID")) {

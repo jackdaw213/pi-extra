@@ -6,7 +6,8 @@
  * through the window allow-list and the takeover gate, as the script's own calls do. Reads
  * are free. Each helper waits and retries inside itself: a script calls one helper where it
  * used to write 5 to 20 steps. Matching is by text (accessibility names, window titles), and
- * screenshots are files: nothing reaches the model unless the script returns show(file).
+ * screenshots are files: an image reaches the model only when the run sends it (shot, show, or a
+ * screenshot the script takes itself). The run's send list is set in desktop-script.ts (guardLines).
  *
  * Rules for this source: full-line comments only (no trailing // comments: the prelude joins
  * the lines), no backslashes and no backticks (it is a String.raw template), no dollar-brace.
@@ -58,7 +59,136 @@ const textOf = (n) => {
   if (n.value !== undefined && n.value !== null) return String(n.value);
   return null;
 };
-const treeOf = (win) => win.findAll({}, { interactive_only: false });
+// Window scope. A window handle's tree is the tree of the whole application: every window of the app is
+// in it. A helper reads only this window. Its top node is the frame, dialog, window, alert or file chooser
+// named as the window's title (spaces collapsed), and the node's descendants come with it. Top-level menus
+// and popups (role menu, or no name) stay in scope too. Without such a node, every node stays, except the
+// subtrees of top-level frames named as another open window of the same app.
+const TOP_ROLE = /frame|dialog|window|alert|file chooser/;
+const MENU_ROLE = /^(popup )?menu$/;
+const DIALOG_TOP = /dialog|alert|file chooser/;
+const collapseTitle = (s) => String(s === undefined || s === null ? '' : s).trim().split(' ').filter((p) => p !== '').join(' ');
+const emptyName = (n) => collapseTitle(n.name) === '';
+const isStarter = (n) => TOP_ROLE.test(norm(n.role)) || MENU_ROLE.test(norm(n.role));
+// The parent position of each node, from parent_index or else from depth (-1 for a root). A flat list has
+// neither: then a frame or a menu starts a group, and the nodes after it belong to that group.
+const parentsOf = (nodes) => {
+  const linked = nodes.some((n) => typeof n.parent_index === 'number' || typeof n.depth === 'number');
+  if (!linked) {
+    let last = -1;
+    const flat = nodes.map((n, i) => {
+      if (isStarter(n)) { last = i; return -1; }
+      return last;
+    });
+    return { linked: false, par: flat };
+  }
+  const at = new Map();
+  nodes.forEach((n, i) => at.set(n.index === undefined ? i : n.index, i));
+  const lastAt = [];
+  const par = nodes.map((n, i) => {
+    let p = -1;
+    if (typeof n.parent_index === 'number') p = at.has(n.parent_index) ? at.get(n.parent_index) : -1;
+    else if (typeof n.depth === 'number' && n.depth > 0 && lastAt[n.depth - 1] !== undefined) p = lastAt[n.depth - 1];
+    if (typeof n.depth === 'number') lastAt[n.depth] = i;
+    return p;
+  });
+  return { linked: true, par: par };
+};
+// The top node of the window: a node of TOP_ROLE named as the title. Of several, the largest. A node under
+// a tenth of the window's area is a stray copy (a 100 x 30 dialog), so it is not a candidate.
+const pickTop = (nodes, title, wb) => {
+  const want = collapseTitle(title);
+  if (!want) return -1;
+  const area = wb && wb.width > 0 && wb.height > 0 ? wb.width * wb.height : 0;
+  let best = -1;
+  let bestArea = -1;
+  nodes.forEach((n, i) => {
+    if (!TOP_ROLE.test(norm(n.role)) || collapseTitle(n.name) !== want) return;
+    const b = n.bounds;
+    const a = b ? b.width * b.height : 0;
+    if (area > 0 && b && a < area / 10) return;
+    if (a > bestArea) {
+      best = i;
+      bestArea = a;
+    }
+  });
+  return best;
+};
+// keep[i]: node i belongs to the window. top: the position of the window's top node, or -1. list: the open
+// windows, or null (the first pass reads none). Without a top node, the subtrees of top-level frames named
+// as another open window of the same app are dropped.
+const scopeCut = (nodes, win, list) => {
+  const shape = parentsOf(nodes);
+  const par = shape.par;
+  const isTop = (i) => par[i] < 0 || norm(nodes[par[i]].role) === 'application';
+  const frames = nodes.some((n, i) => isTop(i) && TOP_ROLE.test(norm(n.role)));
+  const keep = [];
+  let top = pickTop(nodes, win.title, win.bounds);
+  const live = list ? list.find((w) => w.window_id === win.window_id) : null;
+  if (top < 0 && live && collapseTitle(live.title) !== collapseTitle(win.title)) top = pickTop(nodes, live.title, win.bounds);
+  if (top >= 0) {
+    nodes.forEach((n, i) => {
+      const role = norm(n.role);
+      const extra = isTop(i) && role !== 'application' && (role.indexOf('menu') >= 0 || emptyName(n)) && (shape.linked || isStarter(n));
+      keep[i] = i === top || extra || (par[i] >= 0 && keep[par[i]] === true);
+    });
+    return { top: top, keep: keep, frames: frames };
+  }
+  const own = collapseTitle(win.title);
+  const others = [];
+  for (const w of list || []) {
+    const t = collapseTitle(w.title);
+    if (w.window_id !== win.window_id && (w.app_id || '') === (win.app_id || '') && t && t !== own && others.indexOf(t) < 0) others.push(t);
+  }
+  const drop = [];
+  nodes.forEach((n, i) => {
+    const named = isTop(i) && TOP_ROLE.test(norm(n.role)) && others.indexOf(collapseTitle(n.name)) >= 0;
+    drop[i] = named || (par[i] >= 0 && drop[par[i]] === true);
+    keep[i] = !drop[i];
+  });
+  return { top: -1, keep: keep, frames: frames };
+};
+// The window's nodes and its top node. The open windows are read once, and only when the tree has top-level
+// frames that the window's own title does not pick (the fallback).
+const scopeNodes = async (win, nodes) => {
+  let cut = scopeCut(nodes, win, null);
+  if (cut.top < 0 && cut.frames) {
+    let list = null;
+    try { list = await d.windows(); } catch (e) { list = null; }
+    cut = scopeCut(nodes, win, list);
+  }
+  return { nodes: nodes.filter((n, i) => cut.keep[i]), top: cut.top >= 0 ? nodes[cut.top] : null };
+};
+const rawFinder = (win, key) => (win.__gcRaw && win.__gcRaw[key] ? win.__gcRaw[key] : win[key]);
+// Every node of the application's tree (one read), as element handles. The raw finder: no scope.
+const allNodesOf = (win) => rawFinder(win, 'findAll').call(win, {}, { interactive_only: false });
+// The window's nodes (scope false: all the application's nodes), its top node, and every node read (all).
+const scopedTree = async (win, opts) => {
+  const all = (await allNodesOf(win)) || [];
+  const sc = opts && opts.scope === false ? { nodes: all, top: null } : await scopeNodes(win, all);
+  if (sc.top) sc.nodes.forEach((el) => setOwn(el, '__gcTop', String(sc.top.role)));
+  return { all: all, nodes: sc.nodes.map((el) => fixEl(win, el)), top: sc.top };
+};
+const treeOf = async (win, opts) => (await scopedTree(win, opts)).nodes;
+// The names an error shows: up to 25 distinct names of the nodes that pass keep, in tree order.
+const NAME_LIST = 25;
+const listNames = (nodes, keep) => {
+  const seen = [];
+  for (const n of nodes) {
+    if (!keep(n)) continue;
+    const s = String(n.name === undefined || n.name === null ? '' : n.name).trim();
+    if (s && seen.indexOf(s) < 0) seen.push(s);
+  }
+  if (!seen.length) return '(none)';
+  return seen.slice(0, NAME_LIST).map((s) => JSON.stringify(s)).join(', ') + (seen.length > NAME_LIST ? ', ...' : '');
+};
+// The names of the nodes with the role (any role: the named nodes with actions, else all named ones).
+const namesHere = (nodes, role) => {
+  if (role) return listNames(nodes, (n) => norm(n.role).indexOf(norm(role)) >= 0);
+  const acted = listNames(nodes, (n) => Array.isArray(n.actions) && n.actions.length > 0);
+  return acted !== '(none)' ? acted : listNames(nodes, () => true);
+};
+const isFieldNode = (n) => /entry|text|combo|check|spin/.test(norm(n.role));
 const winById = async (id) => (await d.windows()).find((w) => w.window_id === id) || null;
 g.windowIds = async () => (await d.windows()).map((w) => w.window_id);
 
@@ -108,8 +238,9 @@ g.clickByName = async (win, name, opts) => {
   const o = opts || {};
   const timeout = o.timeout === undefined ? 5000 : o.timeout;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const el = await pollFor(async () => pickNode(await treeOf(win), name, o.role), timeout);
-    if (!el) throw new Error('no element named "' + name + '"' + (o.role ? ' (role ' + o.role + ')' : '') + ' in "' + win.title + '"');
+    let seen = [];
+    const el = await pollFor(async () => { seen = await treeOf(win, o); return pickNode(seen, name, o.role); }, timeout);
+    if (!el) throw new Error('no element named "' + name + '"' + (o.role ? ' (role ' + o.role + ')' : '') + ' in "' + win.title + '". Names here: ' + namesHere(seen, o.role));
     try {
       await el.click();
       return el.name;
@@ -166,9 +297,13 @@ const setCombo = async (win, label, combo, value, timeout) => {
 };
 
 const setCheck = async (win, label, want, timeout) => {
-  const finder = async () => pickNode((await treeOf(win)).filter((n) => norm(n.role).indexOf('check') >= 0), label, null);
+  let seen = [];
+  const finder = async () => {
+    seen = await treeOf(win);
+    return pickNode(seen.filter((n) => norm(n.role).indexOf('check') >= 0), label, null);
+  };
   const el = await pollFor(finder, timeout);
-  if (!el) throw new Error('no check box "' + label + '" in "' + win.title + '"');
+  if (!el) throw new Error('no check box "' + label + '" in "' + win.title + '". Names here: ' + listNames(seen, (n) => norm(n.role).indexOf('check') >= 0));
   if (hasState(el, 'checked') === want) return 'ok';
   await el.click();
   await sleep(250);
@@ -189,14 +324,26 @@ g.fill = async (win, values, opts) => {
       continue;
     }
     const finder = labelField(label);
-    const first = await pollFor(async () => finder(await treeOf(win)), timeout);
-    if (!first) throw new Error('no field named "' + label + '" in "' + win.title + '"');
+    let seen = [];
+    const first = await pollFor(async () => { seen = await treeOf(win); return finder(seen); }, timeout);
+    if (!first) throw new Error('no field named "' + label + '" in "' + win.title + '". Names here: ' + listNames(seen, isFieldNode));
     if (norm(first.role).indexOf('combo') >= 0) out[label] = await setCombo(win, label, first, String(want), timeout);
     else out[label] = await setIn(win, finder, String(want), timeout, 'field "' + label + '"');
   }
   return out;
 };
 
+// What is on the screen, as one line of names and texts (the first 300 characters).
+const onScreen = (nodes) => {
+  const shown = nodes.filter((n) => hasState(n, 'showing') || hasState(n, 'visible'));
+  const pool = shown.length ? shown : nodes;
+  const bits = [];
+  for (const n of pool) {
+    const s = String(n.name || '') || String(textOf(n) || '');
+    if (s) bits.push(s);
+  }
+  return bits.join(' | ').slice(0, 300);
+};
 g.expectText = async (win, text, opts) => {
   const o = opts || {};
   const timeout = o.timeout === undefined ? 5000 : o.timeout;
@@ -204,21 +351,28 @@ g.expectText = async (win, text, opts) => {
   if (!want) throw new Error('expectText needs some text');
   const end = Date.now() + timeout;
   let title = win.title;
+  let nodes = [];
   for (;;) {
     const me = await winById(win.window_id);
     if (me) title = me.title;
     if (norm(title).indexOf(want) >= 0) return { where: 'title', title: title };
-    const st = await win.state({ interactive_only: false });
-    const nodes = Array.isArray(st.accessibility_tree) ? st.accessibility_tree : [];
+    nodes = await treeOf(win, o);
     const hit = nodes.find((n) => norm(n.name).indexOf(want) >= 0 || norm(textOf(n) || '').indexOf(want) >= 0 || norm(n.description).indexOf(want) >= 0);
     if (hit) return { where: 'node', role: hit.role, name: hit.name || textOf(hit) };
     if (Date.now() >= end) break;
     await sleep(300);
   }
-  throw new Error('expected text not found: "' + text + '" (window title: "' + title + '")');
+  throw new Error('expected text not found: "' + text + '" (window title: "' + title + '"). On screen: ' + onScreen(nodes));
 };
 
 const menuItem = (win, name, timeout) => pollFor(async () => pickNode((await treeOf(win)).filter((n) => norm(n.role).indexOf('menu') >= 0), name, null), timeout);
+const menuNames = async (win) => {
+  try {
+    return listNames(await treeOf(win), (n) => norm(n.role).indexOf('menu') >= 0);
+  } catch (e) {
+    return '(none)';
+  }
+};
 
 g.menu = async (win, path, opts) => {
   const o = opts || {};
@@ -231,13 +385,13 @@ g.menu = async (win, path, opts) => {
     if (!leaf) {
       for (const parent of names.slice(0, -1)) {
         const p = await menuItem(win, parent, timeout);
-        if (!p) throw new Error('menu item "' + parent + '" not found in "' + win.title + '"');
+        if (!p) throw new Error('menu item "' + parent + '" not found in "' + win.title + '". Names here: ' + await menuNames(win));
         await p.click();
         await sleep(250);
       }
       leaf = await menuItem(win, leafName, timeout);
     }
-    if (!leaf) throw new Error('menu item "' + leafName + '" not found (' + names.join(' > ') + ')');
+    if (!leaf) throw new Error('menu item "' + leafName + '" not found (' + names.join(' > ') + '). Names here: ' + await menuNames(win));
     return leaf;
   };
   const leaf = await reveal();
@@ -300,8 +454,12 @@ g.dolphinRename = async (win, from, to, opts) => {
   const o = opts || {};
   const timeout = o.timeout === undefined ? 5000 : o.timeout;
   await g.focusAndCheck(win);
-  const item = await pollFor(async () => pickNode(await treeOf(win), from, null), timeout);
-  if (!item) throw new Error('no item named "' + from + '" in the view (it may be off screen, or not in the accessibility tree)');
+  let seen = [];
+  const item = await pollFor(async () => { seen = await treeOf(win); return pickNode(seen, from, null); }, timeout);
+  if (!item) {
+    const items = listNames(seen, (n) => /item|cell/.test(norm(n.role)));
+    throw new Error('no item named "' + from + '" in the view (it may be off screen, or not in the accessibility tree). Names here: ' + (items !== '(none)' ? items : listNames(seen, () => true)));
+  }
   await item.click();
   await sleep(300);
   await win.press('F2');
@@ -343,6 +501,72 @@ g.dolphinNewFolder = async (win, name, opts) => {
   return { created: String(name), seen: seen };
 };
 
+// An outline of a window: one line per node that has a name, a text or actions, in tree order:
+// [index] role "name" = "text" {checked,focused} (x,y,w,h). Bounds are tree (client) coordinates.
+// At most max lines (default 120) and LOOK_CHARS characters; role keeps the roles that contain it.
+const LOOK_CHARS = 3500;
+const LOOK_STATES = ['checked', 'focused', 'selected', 'expanded', 'pressed'];
+g.look = async (win, opts) => {
+  const o = opts || {};
+  const max = o.max === undefined ? 120 : o.max;
+  const want = norm(o.role);
+  const sc = await scopedTree(win, o);
+  const nodes = sc.nodes;
+  const rows = [];
+  let chars = 0;
+  let left = 0;
+  for (const n of nodes) {
+    if (want && norm(n.role).indexOf(want) < 0) continue;
+    const name = n.name === undefined || n.name === null ? '' : String(n.name);
+    const text = textOf(n);
+    const acts = Array.isArray(n.actions) ? n.actions : [];
+    if (!name && !text && !acts.length) continue;
+    const parts = ['[' + (n.index === undefined ? rows.length : n.index) + ']', String(n.role)];
+    if (name) parts.push(JSON.stringify(name));
+    if (text) parts.push('= ' + JSON.stringify(text.slice(0, 80)));
+    const flags = LOOK_STATES.filter((st) => hasState(n, st));
+    if (flags.length) parts.push('{' + flags.join(',') + '}');
+    if (n.bounds) parts.push('(' + [n.bounds.x, n.bounds.y, n.bounds.width, n.bounds.height].join(',') + ')');
+    const line = parts.join(' ');
+    if (rows.length >= max || chars + line.length > LOOK_CHARS) {
+      left += 1;
+      continue;
+    }
+    rows.push(line);
+    chars += line.length + 1;
+  }
+  const scoped = sc.top ? 'scoped to ' + String(sc.top.role) + ' "' + String(sc.top.name) + '"' : 'not scoped';
+  const head = '# ' + String(win.title) + (win.app_id ? ' (' + win.app_id + ')' : '') + ' ' + scoped;
+  const tail = left > 0 ? ['... ' + left + ' more node(s) (use max or role)'] : [];
+  return [head].concat(rows, tail).join(String.fromCharCode(10));
+};
+
+// A point in tree coordinates (an element's bounds) clicked on the window. The window's top node (the scoped
+// frame) sits at (x, y) in the tree. Inside the window rectangle its left margin is (width - w) / 2 and its top
+// margin is the rest (the title bar). win.click takes window pixels, so the margins minus the node's own
+// position are the offset. Without a top node or window bounds the point is clicked as it is.
+g.clickTree = async (win, x, y) => {
+  const sc = await scopedTree(win);
+  const wb = win.bounds;
+  if (!sc.top || !sc.top.bounds || !wb) {
+    console.log('clickTree: no root frame node or window bounds, so the point is not moved');
+    const qx = Math.round(x);
+    const qy = Math.round(y);
+    await win.click(qx, qy);
+    return { x: qx, y: qy };
+  }
+  const tb = sc.top.bounds;
+  const left = Math.round((wb.width - tb.width) / 2);
+  const topBorder = wb.height - tb.height - left;
+  const px = Math.round(x + Math.max(0, left) - tb.x);
+  const py = Math.round(y + Math.max(0, topBorder) - tb.y);
+  if (px < 0 || py < 0 || px >= wb.width || py >= wb.height) {
+    throw new Error('clickTree: the point (' + px + ',' + py + ') is outside the window (' + wb.width + 'x' + wb.height + '). The tree point is (' + x + ',' + y + ') and the frame is at (' + tb.x + ',' + tb.y + ') with size ' + tb.width + 'x' + tb.height);
+  }
+  await win.click(px, py);
+  return { x: px, y: py };
+};
+
 let shotCount = 0;
 const fileFor = (name, ext) => {
   if (name) {
@@ -374,6 +598,26 @@ const toImageBox = (r, m) => {
   const k = m.coordinate_width ? m.width / m.coordinate_width : 1;
   return r.map((v) => Math.round(v * k));
 };
+// A screenshot the script takes itself (win.screenshot, desktop.screenshot) gets a file in the shots
+// folder and no image in the result: the file is sent with the run's other images.
+st.rawShot = async (args, options) => {
+  const a = args && typeof args === 'object' ? args : {};
+  if (a.screenshot_file_path !== undefined && a.screenshot_file_path !== null) return st.origCall('screenshot', args, options);
+  const file = fileFor(null, a.format === 'jpeg' ? 'jpg' : 'png');
+  const reply = await st.origCall('screenshot', Object.assign({}, a, { screenshot_file_path: file, attach: false }), options);
+  st.sendFile(file);
+  return reply;
+};
+// A window that is not focused exactly refuses a capture: focus it, then capture once more.
+const captureWin = async (win, args) => {
+  try {
+    return await win.screenshot(args);
+  } catch (e) {
+    if (!/could not be focused exactly/.test(String((e && e.message) || e))) throw e;
+    await g.focusAndCheck(win);
+    return win.screenshot(args);
+  }
+};
 const pixelCall = async (op, req) => {
   const ch = st.channel;
   if (!ch) throw new Error('the pixel check needs the takeover watcher (GAME_CONTROL_TAKEOVER=off or no launcher)');
@@ -387,25 +631,31 @@ g.shot = async (opts) => {
   if (!o.win) throw new Error('shot needs {win: <window>}');
   if (o.afterMs) await sleep(Math.min(Number(o.afterMs) || 0, 30000));
   const quality = o.quality || 70;
+  let out;
   if (o.region === undefined) {
     const scale = o.scale === undefined ? 0.6 : o.scale;
     const file = fileFor(o.file, 'jpg');
-    const m = await o.win.screenshot({ format: 'jpeg', quality: quality, scale: scale, attach: false, screenshot_file_path: file });
-    return { file: file, width: m.width, height: m.height, scale: scale, cropped: false, bytes: m.bytes };
+    const m = await captureWin(o.win, { format: 'jpeg', quality: quality, scale: scale, attach: false, screenshot_file_path: file });
+    out = { file: file, width: m.width, height: m.height, scale: scale, cropped: false, bytes: m.bytes };
+  } else {
+    const region = boxOf(o.region, o.win);
+    const full = fileFor(null, 'jpg');
+    const m = await captureWin(o.win, { format: 'jpeg', quality: quality, scale: 1, attach: false, screenshot_file_path: full });
+    // The crop is a convenience: when the watcher cannot crop, the script still gets the window.
+    out = { file: full, width: m.width, height: m.height, cropped: false, why: 'no pixel watcher: the file is the whole window', region: region };
+    if (st.channel) {
+      const scale = o.scale === undefined ? 1 : o.scale;
+      const file = fileFor(o.file, 'jpg');
+      try {
+        const reply = await pixelCall('crop', { src: full, dst: file, box: toImageBox(region, m), scale: scale, quality: quality });
+        out = { file: file, width: reply.width, height: reply.height, scale: scale, cropped: true, region: region, bytes: reply.bytes };
+      } catch (e) {
+        out = { file: full, width: m.width, height: m.height, cropped: false, why: String((e && e.message) || e), region: region };
+      }
+    }
   }
-  const region = boxOf(o.region, o.win);
-  const full = fileFor(null, 'jpg');
-  const m = await o.win.screenshot({ format: 'jpeg', quality: quality, scale: 1, attach: false, screenshot_file_path: full });
-  if (!st.channel) return { file: full, width: m.width, height: m.height, cropped: false, why: 'no pixel watcher: the file is the whole window', region: region };
-  const scale = o.scale === undefined ? 1 : o.scale;
-  const file = fileFor(o.file, 'jpg');
-  // The crop is a convenience: when the watcher cannot crop, the script still gets the window.
-  try {
-    const reply = await pixelCall('crop', { src: full, dst: file, box: toImageBox(region, m), scale: scale, quality: quality });
-    return { file: file, width: reply.width, height: reply.height, scale: scale, cropped: true, region: region, bytes: reply.bytes };
-  } catch (e) {
-    return { file: full, width: m.width, height: m.height, cropped: false, why: String((e && e.message) || e), region: region };
-  }
+  if (o.send !== false) st.sendFile(out.file);
+  return out;
 };
 
 g.changed = async (win, region, fn, opts) => {
@@ -413,22 +663,164 @@ g.changed = async (win, region, fn, opts) => {
   if (!st.channel) throw new Error('changed needs the pixel check, which needs the takeover watcher (GAME_CONTROL_TAKEOVER=off or no launcher). Use expectText, or shot and show.');
   const r = boxOf(region, win);
   const a = fileFor(null, 'jpg');
-  const ma = await win.screenshot({ format: 'jpeg', quality: 80, scale: 1, attach: false, screenshot_file_path: a });
+  const ma = await captureWin(win, { format: 'jpeg', quality: 80, scale: 1, attach: false, screenshot_file_path: a });
   if (typeof fn === 'function') await fn();
   await sleep(o.afterMs === undefined ? 700 : Math.min(Number(o.afterMs) || 0, 30000));
   const b = fileFor(null, 'jpg');
-  await win.screenshot({ format: 'jpeg', quality: 80, scale: 1, attach: false, screenshot_file_path: b });
+  await captureWin(win, { format: 'jpeg', quality: 80, scale: 1, attach: false, screenshot_file_path: b });
   const reply = await pixelCall('diff', { a: a, b: b, box: toImageBox(r, ma), threshold: o.threshold === undefined ? 24 : o.threshold });
   const yes = reply.ratio >= (o.minRatio === undefined ? 0.01 : o.minRatio);
   console.log('changed ' + r.join(',') + ': ' + (yes ? 'yes' : 'no') + ' (' + (reply.ratio * 100).toFixed(2) + '% of the pixels)');
   return yes;
 };
 
+// show takes a file path, a shot() result, or a screenshot result with file_path. The file is sent
+// with the run's images (at most three), and the value shows it as [image: file].
+const SHOW_FILE_KEYS = ['file', 'file_path', 'screenshot_file_path'];
+const describeArg = (x) => {
+  if (x === null) return 'null';
+  if (x === undefined) return 'undefined';
+  if (typeof x === 'function') return 'a function';
+  if (Array.isArray(x)) return 'an array';
+  if (typeof x === 'object') return 'an object with keys ' + (Object.keys(x).slice(0, 8).join(', ') || 'none');
+  return typeof x + ' ' + JSON.stringify(x);
+};
 g.show = (x) => {
-  const file = typeof x === 'string' ? x : x && typeof x.file === 'string' ? x.file : '';
-  if (!file) throw new Error('show needs a file path or a shot result');
+  if (x && typeof x.then === 'function') throw new Error('show got a promise: write await first, as in show(await shot({win}))');
+  let file = '';
+  if (typeof x === 'string') file = x;
+  else if (x && typeof x === 'object') file = SHOW_FILE_KEYS.map((k) => x[k]).find((v) => typeof v === 'string' && v) || '';
+  if (!file) throw new Error('show needs a file path, a shot() result, or a screenshot result with file_path (got ' + describeArg(x) + ')');
+  st.sendFile(file);
   return { __gcShow: file };
 };
+
+// Helpers as methods: desktop.fill is fill, and a window handle's win.fill(values) is fill(win, values).
+// A method is added to a handle once, without enumerable: JSON of the handle does not change. A
+// method the handle already has is left alone. The window and element calls of a shielded (terminal)
+// handle stay refused, because the methods go through the same gated calls.
+const setOwn = (obj, key, value) => {
+  try { Object.defineProperty(obj, key, { value: value, configurable: true, writable: true, enumerable: false }); } catch (e) { /* not extensible: no method */ }
+};
+// A click the REPL refuses for an element's bounds is retried at the element's centre, in tree
+// coordinates (clickTree), when the element has bounds. The log says so.
+const CLICK_FALLBACK = /No clickable bounds|click-equivalent|coordinate mapping failed/;
+const fixEl = (w, el) => {
+  if (!el || typeof el !== 'object' || typeof el.click !== 'function' || el.__gcClick) return el;
+  const click = el.click;
+  setOwn(el, '__gcClick', true);
+  setOwn(el, 'click', async (...args) => {
+    // A push button of a dialog is clicked at its centre with the pointer. The AT-SPI action of such a button
+    // can block the REPL when the action opens or closes a modal dialog. Without bounds, el.click is used.
+    if (args.length === 0 && el.__gcTop && DIALOG_TOP.test(norm(el.__gcTop)) && norm(el.role) === 'push button' && el.bounds) {
+      const pb = el.bounds;
+      console.log('pointer click: ' + String(el.name || ''));
+      return g.clickTree(w, Math.round(pb.x + pb.width / 2), Math.round(pb.y + pb.height / 2));
+    }
+    try {
+      return await click.apply(el, args);
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (!CLICK_FALLBACK.test(msg) || !el.bounds) throw e;
+      const b = el.bounds;
+      const x = Math.round(b.x + b.width / 2);
+      const y = Math.round(b.y + b.height / 2);
+      console.log('click fallback: tree point (' + x + ',' + y + ')');
+      return g.clickTree(w, x, y);
+    }
+  });
+  return el;
+};
+// A node's key: its index when it has one, else its role, name and bounds.
+const keyOf = (n) => (typeof n.index === 'number' ? 'i' + n.index : 'r' + JSON.stringify([n.role, n.name, n.bounds || null]));
+// findAll keeps the matches whose index is in the window's scope. The tree is read twice (the matches, then
+// the tree), so each match is checked against the tree. A tree that changed between the reads is read again.
+const scopedFindAll = async (win, matcher, opts) => {
+  const o = opts || {};
+  const pass = Object.assign({}, o);
+  delete pass.scope;
+  const findAllRaw = rawFinder(win, 'findAll');
+  if (o.scope === false) return ((await findAllRaw.call(win, matcher, pass)) || []).map((el) => fixEl(win, el));
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const hits = (await findAllRaw.call(win, matcher, pass)) || [];
+    const sc = await scopedTree(win);
+    if (!hits.every((h) => sc.all.some((n) => keyOf(n) === keyOf(h) && n.role === h.role && n.name === h.name))) continue;
+    const kept = new Set(sc.nodes.map(keyOf));
+    const out = hits.filter((h) => kept.has(keyOf(h)));
+    if (sc.top) out.forEach((h) => setOwn(h, '__gcTop', String(sc.top.role)));
+    return out.map((h) => fixEl(win, h));
+  }
+  throw new Error('the window tree changed during the lookup; run it again');
+};
+const scopedFind = async (win, matcher, opts) => {
+  const hits = await scopedFindAll(win, matcher, opts);
+  return hits.length ? hits[0] : null;
+};
+// waitFor polls the scoped find until the element shows, or the timeout (timeoutMs, else timeout, else 10 s).
+const scopedWaitFor = async (win, matcher, opts) => {
+  const o = opts || {};
+  const pass = Object.assign({}, o);
+  delete pass.scope;
+  if (o.scope === false) return fixEl(win, await rawFinder(win, 'waitFor').call(win, matcher, pass));
+  const timeout = o.timeoutMs !== undefined ? o.timeoutMs : o.timeout !== undefined ? o.timeout : 10000;
+  const end = Date.now() + timeout;
+  for (;;) {
+    const hit = await scopedFind(win, matcher, pass);
+    if (hit) return hit;
+    if (Date.now() >= end) throw new Error('waitFor element timed out after ' + timeout + 'ms');
+    await sleep(200);
+  }
+};
+// The finders of a handle: find, findAll and waitFor see the window's own nodes, and their elements have the
+// click fallback and the pointer click of dialog buttons.
+const wrapFinders = (w) => {
+  const raw = {};
+  for (const key of ['findAll', 'waitFor']) {
+    if (typeof w[key] === 'function') raw[key] = w[key];
+  }
+  setOwn(w, '__gcRaw', raw);
+  setOwn(w, 'findAll', (matcher, opts) => scopedFindAll(w, matcher, opts));
+  setOwn(w, 'find', (matcher, opts) => scopedFind(w, matcher, opts));
+  setOwn(w, 'waitFor', (matcher, opts) => scopedWaitFor(w, matcher, opts));
+};
+const addHelpers = (w) => {
+  if (!w || typeof w !== 'object' || w.__gcAug) return w;
+  setOwn(w, '__gcAug', true);
+  const extra = {
+    look: (opts) => g.look(w, opts),
+    clickTree: (x, y) => g.clickTree(w, x, y),
+    fill: (values, opts) => g.fill(w, values, opts),
+    menu: (path, opts) => g.menu(w, path, opts),
+    saveAs: (path, opts) => g.saveAs(w, path, opts),
+    clickByName: (name, opts) => g.clickByName(w, name, opts),
+    expectText: (text, opts) => g.expectText(w, text, opts),
+    dolphinRename: (from, to, opts) => g.dolphinRename(w, from, to, opts),
+    dolphinNewFolder: (name, opts) => g.dolphinNewFolder(w, name, opts),
+    focusAndCheck: (opts) => g.focusAndCheck(w, opts),
+    shot: (opts) => g.shot(Object.assign({}, opts || {}, { win: w })),
+  };
+  for (const key of Object.keys(extra)) {
+    if (!(key in w)) setOwn(w, key, extra[key]);
+  }
+  wrapFinders(w);
+  return w;
+};
+if (!d.__gcHandles) {
+  Object.defineProperty(d, '__gcHandles', { value: true });
+  const prevWindow = d.window.bind(d);
+  const prevWindows = d.windows.bind(d);
+  const prevFocused = d.focused.bind(d);
+  d.window = async (q) => addHelpers(await prevWindow(q));
+  d.windows = async () => (await prevWindows()).map((w) => addHelpers(w));
+  d.focused = async () => addHelpers(await prevFocused());
+  for (const key of ['app', 'getWindow']) {
+    if (typeof d[key] !== 'function') continue;
+    const prev = d[key].bind(d);
+    d[key] = async (q) => addHelpers(await prev(q));
+  }
+}
+const HELPER_NAMES = ['waitWindow', 'focusAndCheck', 'dialog', 'clickByName', 'fill', 'menu', 'expectText', 'saveAs', 'dolphinRename', 'dolphinNewFolder', 'shot', 'changed', 'show', 'windowIds', 'look', 'clickTree'];
+for (const name of HELPER_NAMES) setOwn(d, name, g[name]);
 `;
 
 /**

@@ -29,6 +29,8 @@ KEYS_SHOWN = 2.2
 GLIDE = 0.35
 EXIT_AFTER_IDLE = 600.0
 EDGE = 26
+# The top edge strip leaves this much room either side of the island (px), so no glow touches the island.
+EDGE_ISLAND_PAD = 12
 CURSOR_SIZE = 112.0
 BUBBLE_OFFSET = (18.0, 22.0)
 BUBBLE_SIZE = (460, 48)

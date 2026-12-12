@@ -37,6 +37,7 @@ def offscreen_env(runtime: str, pills: str, autostart: bool = False) -> dict[str
     env.update(
         QT_QPA_PLATFORM="offscreen",
         GAME_CONTROL_OVERLAY_OFFSCREEN="1",
+        GAME_CONTROL_ISLAND_TOP="0",
         XDG_RUNTIME_DIR=runtime,
         GAME_CONTROL_PILL_DIR=pills,
         # The writable XDG copies (paths.qt_environment) stay inside the temporary tree.

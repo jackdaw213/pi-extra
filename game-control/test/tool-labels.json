@@ -1,0 +1,1032 @@
+[
+ {
+  "tool": "bash",
+  "args": {
+   "command": "cd /tmp && mkdir folder4"
+  },
+  "label": "Creating folder folder4"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ls -la\nrm -rf x"
+  },
+  "label": "Listing files in this folder"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ls"
+  },
+  "label": "Listing files in this folder"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ls /"
+  },
+  "label": "Listing files in /"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ls ~"
+  },
+  "label": "Listing files in ~"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ls ./src/"
+  },
+  "label": "Listing files in src/"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ls -la /home/a/game-control/overlay/"
+  },
+  "label": "Listing files in overlay/ (game-control/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "cat notes.txt"
+  },
+  "label": "Reading notes.txt"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "cat -n /x/y/z.md | head -20"
+  },
+  "label": "Reading z.md (y/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "head -n 5 notes/a.md"
+  },
+  "label": "Reading a.md (notes/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "tail -c 100 /var/log/x.log"
+  },
+  "label": "Reading x.log (log/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "less README.md"
+  },
+  "label": "Reading README.md"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "grep -rn 'needle here' src/"
+  },
+  "label": "Searching for \"needle here\" in src/"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "grep -e foo -e bar file.txt"
+  },
+  "label": "Searching for \"foo\" in file.txt"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "rg -i \"pattern\" ."
+  },
+  "label": "Searching for \"pattern\" in files"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "rg needle"
+  },
+  "label": "Searching for \"needle\" in files"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "find . -name x"
+  },
+  "label": "Finding files in this folder"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "find ~ -name x"
+  },
+  "label": "Finding files in ~"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "find -name x"
+  },
+  "label": "Finding files in this folder"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "fd -e py . src/"
+  },
+  "label": "Finding files in src/"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "fd needle"
+  },
+  "label": "Finding files in this folder"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "mv a.txt b.txt"
+  },
+  "label": "Renaming a.txt to b.txt"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "mv /x/a.txt /y/b.txt"
+  },
+  "label": "Renaming a.txt (x/) to b.txt (y/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "mv a b c dir/"
+  },
+  "label": "Moving files to dir/"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "cp -r src/ backup/"
+  },
+  "label": "Copying src/ to backup/"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "cp /tmp/a.txt ~/b.txt"
+  },
+  "label": "Copying a.txt (tmp/) to b.txt (~/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "rm x"
+  },
+  "label": "Deleting x"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "rm -rf a b c"
+  },
+  "label": "Deleting 3 items"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "rm -f /tmp/game-control/pill.sock"
+  },
+  "label": "Deleting pill.sock (game-control/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "mkdir -p a/b"
+  },
+  "label": "Creating folder b (a/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "mkdir /tmp/x"
+  },
+  "label": "Creating folder x (tmp/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "touch notes/new.md"
+  },
+  "label": "Creating file new.md (notes/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git status"
+  },
+  "label": "Checking git status"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git -C /x/y log --oneline"
+  },
+  "label": "Reading git history"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git diff HEAD~1"
+  },
+  "label": "Comparing changes"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git show abc"
+  },
+  "label": "Comparing changes"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git add -A"
+  },
+  "label": "Staging changes"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git commit -m 'msg'"
+  },
+  "label": "Committing changes"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git worktree add ../x"
+  },
+  "label": "Managing git worktrees"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git merge gc-island2"
+  },
+  "label": "Merging branches"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git checkout main"
+  },
+  "label": "Running git checkout"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "git"
+  },
+  "label": "Running git"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "npm test"
+  },
+  "label": "Running the tests"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "npm run test:unit"
+  },
+  "label": "Running the tests"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "npm install"
+  },
+  "label": "Installing packages"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "npm ci"
+  },
+  "label": "Installing packages"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "npm run build"
+  },
+  "label": "Running npm run"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "pytest -q"
+  },
+  "label": "Running the tests"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "node --test test/pill.test.mjs"
+  },
+  "label": "Running the tests"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "python3 -m unittest discover -s overlay"
+  },
+  "label": "Running the tests"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "python3 agent/fake_pi.py --x"
+  },
+  "label": "Running fake_pi.py"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "bash scripts/run-all.sh"
+  },
+  "label": "Running run-all.sh"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "node -e 'console.log(1)'"
+  },
+  "label": "Running a script"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "./bin/tool build"
+  },
+  "label": "Running tool build"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "curl -s https://www.example.com/a?b=c"
+  },
+  "label": "Fetching example.com"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "wget http://files.example.org:8080/x.zip"
+  },
+  "label": "Fetching files.example.org"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "curl example.com"
+  },
+  "label": "Fetching example.com"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "curl -sS -o out.html"
+  },
+  "label": "Fetching a page"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ssh -p 2222 pi@box.local"
+  },
+  "label": "Connecting to box.local"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ssh"
+  },
+  "label": "Connecting to a server"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "sleep 5"
+  },
+  "label": "Waiting"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "systemctl --user status pipewire"
+  },
+  "label": "Checking services"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "journalctl -b -p err"
+  },
+  "label": "Reading system logs"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "pgrep -af overlay"
+  },
+  "label": "Checking processes"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ps aux"
+  },
+  "label": "Checking processes"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "df -h"
+  },
+  "label": "Checking disk space"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "du -sh ~/Pictures"
+  },
+  "label": "Checking disk space"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "host-run dolphin /tmp"
+  },
+  "label": "Open Dolphin"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "host-run kcalc"
+  },
+  "label": "Open KCalc"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "host-run gimp"
+  },
+  "label": "Open gimp"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "host-run constructor"
+  },
+  "label": "Open constructor"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "/home/x/bin/host-run zen-browser"
+  },
+  "label": "Open Zen Browser"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "yt-dlp \"ytsearch5:nether portal\" --dump-json"
+  },
+  "label": "Searching videos"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "echo hi"
+  },
+  "label": "Running a command"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "echo hi && ls"
+  },
+  "label": "Listing files in this folder"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "cd /x"
+  },
+  "label": "Running a command"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "VAR=1 OTHER=2 make"
+  },
+  "label": "Running make"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "timeout -s KILL 10s make test"
+  },
+  "label": "Running make test"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "make build"
+  },
+  "label": "Running make build"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "make"
+  },
+  "label": "Running make"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ls #comment"
+  },
+  "label": "Listing files in #comment"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ls 2>&1 | grep x"
+  },
+  "label": "Listing files in this folder"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "ls > out.txt"
+  },
+  "label": "Listing files in this folder"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "make && host-run dolphin"
+  },
+  "label": "Running make"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": ""
+  },
+  "label": "Running a command"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "   "
+  },
+  "label": "Running a command"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "make xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  "label": "Running make xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "mv aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt"
+  },
+  "label": "Renaming aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt to bbb"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "cat /very/long/folder/name/that/goes/on/and/on/file-name-is-long.markdown"
+  },
+  "label": "Reading file-name-is-long.markdown (on/)"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "grep -r \"a pattern that is longer than twenty four\" overlay/scene.py"
+  },
+  "label": "Searching for \"a pattern that is longer\" in scene.py"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "shots/photo.png"
+  },
+  "label": "Looking at image photo.png (shots/)"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "shots/photo.JPEG"
+  },
+  "label": "Looking at image photo.JPEG (shots/)"
+ },
+ {
+  "tool": "write",
+  "args": {
+   "path": "/tmp/out.md"
+  },
+  "label": "Writing out.md (tmp/)"
+ },
+ {
+  "tool": "edit",
+  "args": {
+   "path": "/home/a/config.json"
+  },
+  "label": "Editing config.json (a/)"
+ },
+ {
+  "tool": "edit",
+  "args": {
+   "path": "pill.ts"
+  },
+  "label": "Editing pill.ts"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "."
+  },
+  "label": "Reading a file"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "/"
+  },
+  "label": "Reading /"
+ },
+ {
+  "tool": "read",
+  "args": {},
+  "label": "Reading a file"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "   "
+  },
+  "label": "Reading a file"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "/a/b/c/"
+  },
+  "label": "Reading c/ (b/)"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "x/y.gif"
+  },
+  "label": "Looking at image y.gif (x/)"
+ },
+ {
+  "tool": "grep",
+  "args": {
+   "pattern": "x"
+  },
+  "label": "Searching for \"x\" in files"
+ },
+ {
+  "tool": "grep",
+  "args": {
+   "pattern": "a very long pattern that goes past the limit",
+   "path": "src/"
+  },
+  "label": "Searching for \"a very long pattern that\" in src/"
+ },
+ {
+  "tool": "grep",
+  "args": {
+   "pattern": "x",
+   "path": "/home/a/game-control/overlay/scene.py"
+  },
+  "label": "Searching for \"x\" in scene.py (overlay/)"
+ },
+ {
+  "tool": "grep",
+  "args": {
+   "pattern": "",
+   "path": "src/"
+  },
+  "label": "Searching files"
+ },
+ {
+  "tool": "grep",
+  "args": {
+   "path": "src/"
+  },
+  "label": "Searching files"
+ },
+ {
+  "tool": "find",
+  "args": {
+   "pattern": "*.ts",
+   "path": "dir/"
+  },
+  "label": "Finding files \"*.ts\" in dir/"
+ },
+ {
+  "tool": "find",
+  "args": {
+   "pattern": "*.ts"
+  },
+  "label": "Finding files \"*.ts\" in this folder"
+ },
+ {
+  "tool": "find",
+  "args": {
+   "path": "/tmp/x"
+  },
+  "label": "Finding files in x (tmp/)"
+ },
+ {
+  "tool": "find",
+  "args": {},
+  "label": "Finding files in this folder"
+ },
+ {
+  "tool": "ls",
+  "args": {
+   "path": "dir/"
+  },
+  "label": "Listing dir/"
+ },
+ {
+  "tool": "ls",
+  "args": {
+   "path": "/home/a/x"
+  },
+  "label": "Listing x (a/)"
+ },
+ {
+  "tool": "ls",
+  "args": {},
+  "label": "Listing files"
+ },
+ {
+  "tool": "desktop_script",
+  "args": {
+   "label": "Create folder folder4",
+   "windows": [
+    "KCalc"
+   ]
+  },
+  "label": "Create folder folder4"
+ },
+ {
+  "tool": "desktop_script",
+  "args": {
+   "windows": [
+    "KCalc",
+    "Kate"
+   ]
+  },
+  "label": "Working in KCalc"
+ },
+ {
+  "tool": "desktop_script",
+  "args": {
+   "windows": []
+  },
+  "label": "Using the desktop"
+ },
+ {
+  "tool": "desktop_script",
+  "args": {
+   "label": "   ",
+   "windows": [
+    "Zen"
+   ]
+  },
+  "label": "Working in Zen"
+ },
+ {
+  "tool": "desktop_script",
+  "args": {},
+  "label": "Using the desktop"
+ },
+ {
+  "tool": "Agent",
+  "args": {
+   "description": "Check the logs",
+   "prompt": "x"
+  },
+  "label": "Starting helper: Check the logs"
+ },
+ {
+  "tool": "Agent",
+  "args": {
+   "prompt": "x"
+  },
+  "label": "Starting a helper"
+ },
+ {
+  "tool": "get_subagent_result",
+  "args": {
+   "agent_id": "explore-2"
+  },
+  "label": "Waiting for helper explore-2"
+ },
+ {
+  "tool": "get_subagent_result",
+  "args": {},
+  "label": "Waiting for a helper"
+ },
+ {
+  "tool": "steer_subagent",
+  "args": {
+   "agent_id": "x",
+   "message": "y"
+  },
+  "label": "Steering a helper"
+ },
+ {
+  "tool": "list_subagents",
+  "args": {},
+  "label": "Checking helpers"
+ },
+ {
+  "tool": "SubagentWorkflow",
+  "args": {},
+  "label": "Running a workflow"
+ },
+ {
+  "tool": "codemode",
+  "args": {},
+  "label": "Running a tool script"
+ },
+ {
+  "tool": "mcp__pi__codemode",
+  "args": {},
+  "label": "Running a tool script"
+ },
+ {
+  "tool": "mcp__pi__todo",
+  "args": {},
+  "label": "Updating the task list"
+ },
+ {
+  "tool": "todo",
+  "args": {},
+  "label": "Updating the task list"
+ },
+ {
+  "tool": "ask_user_question",
+  "args": {},
+  "label": "Asking you a question"
+ },
+ {
+  "tool": "web_search",
+  "args": {
+   "query": "nether portal guide"
+  },
+  "label": "Searching the web: nether portal guide"
+ },
+ {
+  "tool": "web_search",
+  "args": {
+   "queries": [
+    "one",
+    "two"
+   ]
+  },
+  "label": "Searching the web: one"
+ },
+ {
+  "tool": "web_search",
+  "args": {},
+  "label": "Searching the web"
+ },
+ {
+  "tool": "fetch_content",
+  "args": {
+   "url": "https://www.reddit.com/r/minecraft"
+  },
+  "label": "Reading reddit.com"
+ },
+ {
+  "tool": "fetch_content",
+  "args": {
+   "urls": [
+    "https://example.com/a"
+   ]
+  },
+  "label": "Reading example.com"
+ },
+ {
+  "tool": "web_extract",
+  "args": {},
+  "label": "Reading a page"
+ },
+ {
+  "tool": "web_fetch",
+  "args": null,
+  "label": "Web fetch"
+ },
+ {
+  "tool": "get_subagent_result",
+  "args": null,
+  "label": "Waiting for a helper"
+ },
+ {
+  "tool": "mcp__bladebro__act",
+  "args": {
+   "url": "https://www.youtube.com/x"
+  },
+  "label": "Opening youtube.com"
+ },
+ {
+  "tool": "mcp__bladebro__act",
+  "args": {
+   "action": "click",
+   "label": "Accept all"
+  },
+  "label": "Clicking Accept all"
+ },
+ {
+  "tool": "mcp__bladebro__act",
+  "args": {
+   "action": "type",
+   "label": "Search"
+  },
+  "label": "Using the browser"
+ },
+ {
+  "tool": "mcp__bladebro__see",
+  "args": {},
+  "label": "Reading the page"
+ },
+ {
+  "tool": "mcp__bladebro__state",
+  "args": null,
+  "label": "Using the browser"
+ },
+ {
+  "tool": "mcp__other__do_thing",
+  "args": {},
+  "label": "Do thing"
+ },
+ {
+  "tool": "SomeCamelTool",
+  "args": {},
+  "label": "Some camel tool"
+ },
+ {
+  "tool": "",
+  "args": {},
+  "label": "Using a tool"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "cd /tmp/x && python3 - <<'EOF'\nimport json\nEOF"
+  },
+  "label": "Running an inline script"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "tail --pid=2324478 -f /dev/null; cat logs/x"
+  },
+  "label": "Waiting for a process"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "curl -s -m 5 127.0.0.1:8081/v1/models"
+  },
+  "label": "Fetching 127.0.0.1"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "strings -n 20 bin | grep foo"
+  },
+  "label": "Running strings bin"
+ }
+]
