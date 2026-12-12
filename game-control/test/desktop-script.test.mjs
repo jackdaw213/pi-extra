@@ -117,8 +117,9 @@ describe("extension wiring", () => {
 	});
 
 	test("description is short and teaches the one-plan, await, title and matcher rules", () => {
-		// The cap grew from 1200 when the top-level input rule was added (takeover pause, WP2).
-		assert.ok(DESCRIPTION.length < 1300, `description is ${DESCRIPTION.length} chars`);
+		// The cap grew from 1200 to 1300 with the top-level input rule (takeover pause, WP2), and
+		// to 2300 with the helper list and the text-first rule (WP4, helpers and region shots).
+		assert.ok(DESCRIPTION.length < 2300, `description is ${DESCRIPTION.length} chars`);
 		assert.match(DESCRIPTION, /check\(cond, msg\)/);
 		assert.match(DESCRIPTION, /return \{/);
 		assert.match(DESCRIPTION, /off limits/);
@@ -136,7 +137,8 @@ describe("extension wiring", () => {
 		assert.ok(start >= 0, "has an Example");
 		const example = lines.slice(start + 1).filter((line) => line.trim() !== "");
 		assert.ok(example.length >= 4 && example.length <= 10, `example is ${example.length} lines`);
-		assert.match(example.join("\n"), /waitUntil\(/);
+		assert.match(example.join("\n"), /waitWindow\(/);
+		assert.match(example.join("\n"), /clickByName\(/);
 		assert.match(example.join("\n"), /waitFor\(/);
 		assert.match(example.join("\n"), /return \{/);
 	});
@@ -1125,7 +1127,7 @@ describe("formatting for the model", () => {
 			90,
 		);
 		assert.match(text, /logs:\none\ntwo/);
-		assert.match(text, /1 screenshot\(s\) attached/);
+		assert.match(text, /1 screenshot\(s\) not sent: return show\(file\)/);
 	});
 });
 

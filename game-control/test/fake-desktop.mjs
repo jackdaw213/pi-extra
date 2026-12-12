@@ -6,6 +6,21 @@
 //   - `cua` is the same object as `desktop`.
 // The guard wraps api.call. Every call that gets past the guard reaches `server`
 // below, which records it in `rpcs`. Nothing here sends input to a desktop.
+//
+// Options (fakeDesktop(windows, options)):
+//   nodes        accessibility nodes per window title (default: NODES)
+//   focusable    false: activate_window never changes the focus
+//   refuseFocus  window ids that activate_window does not focus (a stale duplicate window)
+//   size         {width, height} of a window capture (default 1200 x 800)
+//   deviceScale  image pixels per capture pixel (default 1; 2 for a HiDPI screen)
+//   app          an app model: nodes(win, state) gives the tree of a window, and
+//                onInput({tool, args, state, windows, element}) handles input tools.
+//                It may change `windows` and `state.focused`. It returns the reply.
+// Screenshots with screenshot_file_path write a file (mode 0600, never replacing one),
+// as the computer-use-linux server does. The bytes are a stand-in, not an image.
+
+import { writeFileSync, existsSync } from "node:fs";
+import { extname, isAbsolute } from "node:path";
 
 export const KCALC = { window_id: 6017230868999237, title: "KCalc", app_id: "org.kde.kcalc", wm_class: "org.kde.kcalc" };
 export const ZEN = { window_id: 3518511013205108, title: "Zen Browser", app_id: "zen", wm_class: "zen" };
@@ -125,7 +140,7 @@ function windowHandle(api, win) {
  * the focused one (null for none). `rpcs` lists every call that reached the server.
  */
 export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
-	const state = { focused: options.focused === undefined ? 0 : options.focused, nodes: options.nodes ?? NODES };
+	const state = { focused: options.focused === undefined ? 0 : options.focused, nodes: options.nodes ?? NODES, captures: [], lastTree: {} };
 	const rpcs = [];
 	const listing = (w) => ({
 		window_id: w.window_id,
@@ -137,6 +152,7 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 		hidden: false,
 		backend: "kwin",
 		client_type: "wayland",
+		...(w.bounds ? { bounds: w.bounds } : {}),
 	});
 	const server = async (tool, args) => {
 		switch (tool) {
@@ -149,15 +165,57 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 			case "activate_window": {
 				// Focus moves to the window, unless the fake is told focus cannot be taken.
 				const i = windows.findIndex((x) => x.window_id === args.window_id);
-				if (i >= 0 && options.focusable !== false) state.focused = i;
+				const refused = (options.refuseFocus ?? []).includes(args.window_id);
+				if (i >= 0 && options.focusable !== false && !refused) state.focused = i;
 				return { ok: true, tool };
 			}
 			case "get_app_state": {
 				const w = windows.find((x) => x.window_id === args.window_id);
-				return { snapshot_id: `snap-${w?.window_id ?? "desktop"}`, window_context: { window_id: w?.window_id ?? null }, accessibility_tree: w ? state.nodes[w.title] ?? [] : [] };
+				const tree = !w ? [] : options.app?.nodes ? options.app.nodes(w, state) : state.nodes[w.title] ?? [];
+				if (w) state.lastTree[w.window_id] = tree;
+				return { snapshot_id: `snap-${w?.window_id ?? "desktop"}-${state.captures.length}`, window_context: { window_id: w?.window_id ?? null }, accessibility_tree: tree };
 			}
-			default:
+			case "screenshot": {
+				const w = windows.find((x) => x.window_id === args.window_id) ?? windows[state.focused] ?? null;
+				const scale = args.scale ?? 1;
+				const size = options.size ?? { width: 1200, height: 800 };
+				const coordinateWidth = Math.round(size.width * scale);
+				const coordinateHeight = Math.round(size.height * scale);
+				const dev = options.deviceScale ?? 1;
+				const format = args.format ?? "png";
+				const bytes = Buffer.from(`fake-${state.captures.length + 1}-${format}`);
+				const meta = {
+					format,
+					quality: args.quality ?? null,
+					scale,
+					width: Math.round(coordinateWidth * dev),
+					height: Math.round(coordinateHeight * dev),
+					coordinate_width: coordinateWidth,
+					coordinate_height: coordinateHeight,
+					bytes: bytes.length,
+					cropped_to_window: args.window_id !== undefined,
+					window_title: w?.title ?? null,
+				};
+				if (args.screenshot_file_path !== undefined) {
+					const path = args.screenshot_file_path;
+					const wantExt = format === "jpeg" ? [".jpg", ".jpeg"] : [".png"];
+					if (!isAbsolute(path)) throw new Error("screenshot_file_path must be absolute");
+					if (!wantExt.includes(extname(path).toLowerCase())) throw new Error("the extension must match the format");
+					if (existsSync(path)) throw new Error("screenshot_file_path exists: a file is never replaced");
+					writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+					meta.file_path = path;
+				}
+				state.captures.push({ args: { ...args }, meta });
+				return meta;
+			}
+			default: {
+				if (options.app?.onInput && INPUT_TOOLS.has(tool)) {
+					const element = (a) => (state.lastTree[a.window_id] ?? [])[a.element_index];
+					const reply = await options.app.onInput({ tool, args, state, windows, element });
+					return reply ?? { ok: true, tool };
+				}
 				return { ok: true, tool };
+			}
 		}
 	};
 	const api = {

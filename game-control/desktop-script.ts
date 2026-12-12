@@ -9,11 +9,14 @@
  * - One REPL process per pi session, started on the first call.
  * - Calls are serialized: desktop input is stateful.
  * - A prelude runs before every script: check(), waitUntil(), a window
- *   allow-list and a terminal guard. Every input needs its window on the
- *   script's `windows` list (the titles or app ids the task names). Reads are
- *   not limited. The terminal guard refuses terminal windows (Konsole, kitty,
- *   ...), where pi itself may run. GAME_CONTROL_ALLOW_TERMINAL=1 turns that
- *   guard off; the allow-list still applies.
+ *   allow-list and a terminal guard, then the helper library (desktop-helpers.ts:
+ *   waitWindow, clickByName, fill, menu, saveAs, shot, changed, show, ...). Every
+ *   input, helper or not, needs its window on the script's `windows` list (the
+ *   titles or app ids the task names). Reads are not limited. The terminal guard
+ *   refuses terminal windows (Konsole, kitty, ...), where pi itself may run.
+ *   GAME_CONTROL_ALLOW_TERMINAL=1 turns that guard off; the allow-list still applies.
+ * - Screenshots are files in <state dir>/shots. Only the images a script returns
+ *   with show(file) reach the model; the REPL's own image attachments do not.
  * - Before each input the prelude waits while the operator is using the input
  *   (the takeover pause), focuses the target window and checks the focus, then
  *   sends the input and records its span. See takeover-setup.ts and the README.
@@ -21,10 +24,12 @@
  */
 
 import { spawn } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { extname, join, resolve, sep } from "node:path";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
+import { helperLines } from "./desktop-helpers.ts";
 
 /** The typebox builder, passed in by index.ts so this module imports no runtime deps. */
 type TypeBox = typeof import("typebox").Type;
@@ -51,20 +56,30 @@ export const DESCRIPTION = [
 	"Run ONE JavaScript plan on the KDE desktop: the whole task, one call.",
 	"",
 	"Rules:",
-	"- windows: only the windows the task names. Other windows refuse input. Reads are free.",
-	"- await every desktop call.",
-	"- win.title is a property, not a method.",
-	"- Matchers {role, name, text, state}: case-insensitive substrings (exactName, exactRole: exact). No wildcards.",
-	"- check(cond, msg) throws msg if cond is false. End with return {...}.",
+	"- windows: only the windows the task names, and a dialog it opens by its title. Other windows refuse input. Reads are free.",
+	"- await every desktop call. win.title is a property, not a method.",
+	"- Matchers {role, name, text, state}: case-insensitive substrings (exactName, exactRole: exact). No wildcards. Menu, label and list items need {interactive_only: false}.",
+	"- Find a window with waitWindow(m): desktop.window(/re/) returns the first window, not the match.",
 	"- Top-level input (desktop.click, hotkey) goes to the last window handle used: name one first.",
+	"- check(cond, msg) throws msg if cond is false. End with return {...}.",
 	"",
-	"API: desktop.windows|window(q)|focused(); win.focus|find|findAll|waitFor(m, {timeoutMs}); el.click|setValue(v)|type(t)|press(k); win.type|hotkey(keys). Helpers: check, waitUntil(fn), sleep(ms). More: return desktop.help().",
+	"Helpers (each waits and retries; each reads the tree before it acts):",
+	"- waitWindow(m, {timeout}) -> win. focusAndCheck(win). dialog(m, {since: await windowIds()}) -> win.",
+	"- clickByName(win, name, {role}). fill(win, {Label: 'text' | true/false}) -> ok | unverified per field.",
+	"- menu(win, ['View', 'Show Line Numbers'], {set: true}) -> checked. expectText(win, text) throws unless the title or tree has it.",
+	"- saveAs(win, path). dolphinRename(win, from, to). dolphinNewFolder(win, name).",
+	"- shot({win, region: [x, y, w, h] or element, scale, afterMs}) -> {file}: a JPEG file, not sent to you.",
+	"- changed(win, region, fn, {afterMs}) -> true/false: did those pixels change? No image is sent.",
+	"- show(file): return it (return show(f)) to send that image. Only returned images reach you.",
+	"Verify with text first: expectText, window titles, names and states. Use shot and changed only when text cannot tell.",
 	"Terminal windows are off limits. Runs stop at 120 s.",
+	"",
+	"API: desktop.windows()|focused(); win.focus|find|findAll|waitFor(m, {timeoutMs}); el.click|setValue(v)|type(t)|press(k); win.type|hotkey(keys). Helpers: check, waitUntil(fn), sleep(ms). More: return desktop.help().",
 	"",
 	"Example (windows: [\"KCalc\"]):",
 	"// bash first: host-run kcalc",
-	"const win = await waitUntil(async () => (await desktop.windows()).find((w) => /KCalc/.test(w.title)));",
-	"for (const n of ['Two', 'Multiply', 'Three', 'Equals']) await (await win.waitFor({ role: 'push button', exactName: n })).click();",
+	"const win = await waitWindow('KCalc');",
+	"for (const n of ['Two', 'Multiply', 'Three', 'Equals']) await clickByName(win, n, { role: 'push button' });",
 	"const shown = await win.waitFor({ role: 'label', exactName: '6' }, { interactive_only: false });",
 	"check(shown, 'no 6 on display');",
 	"return { result: shown.name };",
@@ -164,9 +179,13 @@ function guardLines(guardTerminals: boolean, windows: string[], limitMs: number)
  * The prelude as one line of JavaScript, ready to put in front of a script.
  * `windows` is the allow-list for this call: titles or app ids, already validated.
  * `limitMs` is the REPL timeout of this call: the takeover pause must leave room for the script.
+ * `shotDir` is where shot and changed write their files (the extension makes it per run).
+ * The helper library (desktop-helpers.ts) comes after the guard lines, so its input goes
+ * through the same allow-list and takeover gate.
  */
-export function buildPrelude(guardTerminals: boolean, windows: string[], limitMs: number = REPL_MAX_MS): string {
-	return ";" + [...PRELUDE_CORE, ...guardLines(guardTerminals, windows, limitMs)].join(" ") + " })();";
+export function buildPrelude(guardTerminals: boolean, windows: string[], limitMs: number = REPL_MAX_MS, shotDir: string = shotDirFor()): string {
+	const shots = [`const SHOT_DIR = ${JSON.stringify(shotDir)};`];
+	return ";" + [...PRELUDE_CORE, ...guardLines(guardTerminals, windows, limitMs), ...shots, ...helperLines()].join(" ") + " })();";
 }
 
 // ---------------------------------------------------------------------------
@@ -493,13 +512,16 @@ export function hintFor(error: string, logs: string[]): string | undefined {
 	return undefined;
 }
 
-/** The text the model reads: the error first, then value, logs and a screenshot count. */
-export function formatOutcome(outcome: ReplOutcome, timeoutS: number, prelude = ""): string {
+/**
+ * The text the model reads: the error first, then value, logs and a count of screenshots the
+ * REPL attached (those are not sent; see readShown). `notes` are the lines readShown adds.
+ */
+export function formatOutcome(outcome: ReplOutcome, timeoutS: number, prelude = "", notes: string[] = []): string {
 	const lines: string[] = [];
 	let error = "";
 	if (outcome.ok) {
 		lines.push(outcome.elapsedMs === undefined ? "ok" : `ok (${outcome.elapsedMs} ms)`);
-		if (outcome.value !== undefined) lines.push(`value: ${clip(JSON.stringify(outcome.value) ?? "null", VALUE_CHARS)}`);
+		if (outcome.value !== undefined) lines.push(`value: ${clip(JSON.stringify(outcome.value, showReplacer) ?? "null", VALUE_CHARS)}`);
 	} else {
 		error = tidyError(outcome.error ?? "script failed", prelude);
 		const shown = outcome.timedOut && !error.startsWith("timeout") ? `timeout (${timeoutS} s): ${error}` : error;
@@ -509,8 +531,109 @@ export function formatOutcome(outcome: ReplOutcome, timeoutS: number, prelude = 
 	const hint = hintFor(error, outcome.logs);
 	if (hint) lines.push(hint);
 	if (outcome.logs.length > 0) lines.push(`logs:\n${clip(outcome.logs.join("\n"), LOG_CHARS)}`);
-	if (outcome.images.length > 0) lines.push(`${outcome.images.length} screenshot(s) attached`);
+	if (outcome.images.length > 0) lines.push(`${outcome.images.length} screenshot(s) not sent: return show(file) to send an image`);
+	lines.push(...notes);
 	return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot files (shot, changed) and the images a run sends back (show).
+// ---------------------------------------------------------------------------
+
+/** The marker show(file) returns; the key is never a page value. */
+const SHOW_KEY = "__gcShow";
+/** Images one run may send. The rest are named in a note. */
+const MAX_SHOWN = MAX_IMAGES;
+/** Largest image show() sends. A shot at scale 1 of a big window can pass this: use scale. */
+export const MAX_SHOWN_BYTES = 3 * 1024 * 1024;
+/** Screenshot files older than this are removed when a run starts. */
+export const SHOT_KEEP_MS = 30 * 60 * 1000;
+const SHOW_MIME: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png" };
+
+/** The folder for screenshot files: <state dir>/shots, the same folder the pixel watcher may read. */
+export function shotDirFor(stateDir: string = PAUSE_FLAG_DIR): string {
+	return join(stateDir, "shots");
+}
+
+/** Make the folder (mode 0700) and remove old screenshot files from it. Best effort. */
+export function prepareShotDir(dir: string, now: number = Date.now(), maxAgeMs: number = SHOT_KEEP_MS): void {
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	for (const name of readdirSync(dir)) {
+		const path = join(dir, name);
+		try {
+			const info = lstatSync(path);
+			if (info.isFile() && now - info.mtimeMs > maxAgeMs) rmSync(path, { force: true });
+		} catch {
+			// gone already, or not ours to touch: leave it
+		}
+	}
+}
+
+/** The files show() asked for in a script's value, in order, found up to depth 4. */
+export function shownFiles(value: unknown, depth = 0): string[] {
+	if (depth > 4 || value === null || typeof value !== "object") return [];
+	if (!Array.isArray(value)) {
+		const file = (value as Record<string, unknown>)[SHOW_KEY];
+		if (typeof file === "string") return [file];
+	}
+	const items = Array.isArray(value) ? value : Object.values(value as Record<string, unknown>);
+	return items.flatMap((item) => shownFiles(item, depth + 1));
+}
+
+/** JSON replacer: a show() marker reads as "[image: file]" in the value text. */
+function showReplacer(_key: string, value: unknown): unknown {
+	if (value && typeof value === "object" && !Array.isArray(value) && typeof (value as Record<string, unknown>)[SHOW_KEY] === "string") {
+		return `[image: ${(value as Record<string, string>)[SHOW_KEY]}]`;
+	}
+	return value;
+}
+
+function isUnder(path: string, root: string): boolean {
+	return path === root || path.startsWith(root + sep);
+}
+
+/**
+ * The images to send back: the files show() named, read from the shots folder only. Any other
+ * path, a missing file, a file over MAX_SHOWN_BYTES, or more than MAX_SHOWN files becomes a note.
+ */
+export function readShown(files: string[], dir: string): { images: ReplImage[]; notes: string[] } {
+	const images: ReplImage[] = [];
+	const notes: string[] = [];
+	let root: string;
+	try {
+		root = realpathSync(dir);
+	} catch {
+		return { images, notes: files.length > 0 ? [`not sent: the shots folder ${dir} does not exist`] : [] };
+	}
+	for (const file of files) {
+		const mime = SHOW_MIME[extname(file).toLowerCase()];
+		if (!mime) {
+			notes.push(`not sent: ${file} is not a .jpg or .png file`);
+			continue;
+		}
+		let real: string;
+		try {
+			real = realpathSync(resolve(file));
+		} catch {
+			notes.push(`not sent: ${file} does not exist`);
+			continue;
+		}
+		if (!isUnder(real, root)) {
+			notes.push(`not sent: ${file} is outside the shots folder`);
+			continue;
+		}
+		const info = statSync(real);
+		if (!info.isFile() || info.size > MAX_SHOWN_BYTES) {
+			notes.push(`not sent: ${file} is not a file under ${MAX_SHOWN_BYTES} bytes`);
+			continue;
+		}
+		if (images.length >= MAX_SHOWN) {
+			notes.push(`not sent: ${file} (at most ${MAX_SHOWN} images per run)`);
+			continue;
+		}
+		images.push({ data: readFileSync(real).toString("base64"), mimeType: mime });
+	}
+	return { images, notes };
 }
 
 export function clampTimeoutS(value: unknown): number {
@@ -683,21 +806,29 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: 
 			}
 			const timeoutS = clampTimeoutS(params.timeout_s);
 			const replMs = replTimeoutMs(timeoutS);
-			const prelude = buildPrelude(guardTerminals, allowed.windows, replMs);
+			const shotDir = shotDirFor();
+			try {
+				prepareShotDir(shotDir);
+			} catch {
+				// shot and changed then fail with the REPL's own error; the script still runs
+			}
+			const prelude = buildPrelude(guardTerminals, allowed.windows, replMs, shotDir);
 			const watch: WatchStatus = options.ensureWatch ? await options.ensureWatch() : { ok: true };
 			const client = repl ?? (repl = new DesktopRepl({ command: resolveCommand }));
 			hooks.onStep?.(`desktop_script: ${allowed.windows.join(", ")}`);
 			const outcome = await client.run(prelude + code, replMs, signal);
 			hooks.onStep?.(stepText(outcome));
+			// Only the images show() named go back to the model; the REPL's own attachments do not.
+			const shown = readShown(shownFiles(outcome.value), shotDir);
 			// The REPL stops every run at 120 s, so that is the limit the model must hear about.
 			const effectiveS = Math.min(timeoutS, REPL_MAX_MS / 1000);
 			const watchNote = watch.ok ? "" : `takeover watch: ${watch.error ?? "not running"}\n`;
 			return {
 				content: [
-					{ type: "text" as const, text: watchNote + formatOutcome(outcome, effectiveS, prelude) },
-					...outcome.images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })),
+					{ type: "text" as const, text: watchNote + formatOutcome(outcome, effectiveS, prelude, shown.notes) },
+					...shown.images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })),
 				],
-				details: { ok: outcome.ok, timedOut: outcome.timedOut, elapsedMs: outcome.elapsedMs, timeoutS },
+				details: { ok: outcome.ok, timedOut: outcome.timedOut, elapsedMs: outcome.elapsedMs, timeoutS, shown: shown.images.length },
 				isError: !outcome.ok,
 			};
 		},

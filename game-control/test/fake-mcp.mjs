@@ -6,6 +6,8 @@
 //   HANG     never reply
 //   EXIT     exit the process without a reply
 //   TIMEOUT  reply with the REPL's own timeout text (isError, plain text)
+//   SHOWFILE:<path>  reply with value {__gcShow: path}, and attach an image block as the
+//            REPL does for a screenshot the script did not return (it must not be sent)
 //   other    reply with {ok:true, value: {code, concurrent}}
 // `concurrent` is true when a call arrives while another is still unanswered.
 
@@ -27,6 +29,13 @@ function handleCall(id, code) {
 	};
 	if (code.includes("TIMEOUT")) {
 		reply("JavaScript REPL execution timed out after 1000ms; worker was reset.", true);
+		return;
+	}
+	const shown = /SHOWFILE:(\S+)/.exec(code);
+	if (shown) {
+		const text = JSON.stringify({ ok: true, value: { __gcShow: shown[1] }, logs: [], error: null, elapsed_ms: 1 });
+		pending--;
+		send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }, { type: "image", data: "UkVQTA==", mimeType: "image/png" }], isError: false } });
 		return;
 	}
 	if (code.includes("PID")) {

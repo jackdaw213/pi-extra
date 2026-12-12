@@ -51,7 +51,9 @@ Parameters:
   Default 90, maximum 600. The REPL stops every run at 120 s.
 
 The result shows `ok` or `ERROR:` first. Then it shows `value`, `logs` and
-the number of screenshots. Up to two screenshots come back as images.
+the number of screenshots the REPL attached. Those are not sent. Up to two images
+come back only when the script returns `show(file)`. See "Helpers and region
+screenshots".
 
 ### Window allow-list
 
@@ -150,6 +152,9 @@ Prelude helpers. Each script gets these before its own code:
 - `check(cond, msg)`: throws `msg` when `cond` is false.
 - `waitUntil(fn, {timeout = 10000, interval = 250})`: calls `fn` until it
   returns a truthy value. It throws on timeout. An error from `fn` stops the wait.
+- The helper library (`waitWindow`, `clickByName`, `fill`, `menu`, `saveAs`,
+  `dolphinRename`, `dolphinNewFolder`, `expectText`, `shot`, `changed`, `show`, ...).
+  See "Helpers and region screenshots".
 
 Tests (from this folder): `npm test`: the Node and Python suites (see "Takeover pause" for the takeover ones).
 Node 22 does not accept a folder as the `--test` argument. The real-REPL tests
@@ -281,6 +286,122 @@ that would leave less than 10 s of that limit ends the script with
 tests in `test/desktop-script.test.mjs`) and the Python tests (`input/test_takeover.py`,
 and the journal marks in `input/test_eis.py`). The tests use fakes: a fake
 idlewatch, a fake channel, a fake desktop. Nothing sends input.
+
+## Helpers and region screenshots
+
+The prelude of every `desktop_script` run carries a helper library
+(`desktop-helpers.ts`). The helpers replace the steps the model rewrote in
+every benchmark task (the sl set, 2026-12-12): a Save dialog, a menu path, a
+form, a rename. Each helper waits and retries inside itself, and each reads the
+accessibility tree again before it acts. They run after the guard lines, so their
+input goes through the window allow-list and the takeover gate like any other input.
+Each is documented in one line in the tool description.
+
+### The helpers
+
+| Helper | What it does | Why (benchmark evidence, `/tmp/cul-test/logs/sl*.jsonl`) |
+|---|---|---|
+| `waitWindow(m, {timeout})` | the first window that matches (title, app id, RegExp or function), polled | `desktop.window(/re/)` returned the first window: sl01 #2–3 read Zen's tree for KCalc. Five waitFor or waitUntil timeouts in the set |
+| `windowIds()` | the ids of all windows, to take a "since" snapshot | sl02/sl03: a second "Save File" or "Create New Folder" window was picked up |
+| `dialog(m, {since, timeout})` | a new window that matches; the one that takes focus wins | sl02: two copies of "Save File — Kate", one of them stale |
+| `focusAndCheck(win, {tries})` | focus and verify with `desktop.focused()`, retried | sl03 #3, sl05 #4: focus not on the exact window |
+| `clickByName(win, name, {role})` | the visible node with that name, re-read before the click; retries once on a stale snapshot | sl05 #4: "snapshot_id is not the cached snapshot"; sl07 #8 and sl08 #10: "KWin element coordinate mapping failed" |
+| `fill(win, {Label: 'text' or true/false})` | fields and check boxes; each value is written, read back, and retried by click, select-all and type; returns `ok` or `unverified` per field | sl07 #6: `setValue` returned success but the text did not match; sl07 needed 22 calls for one form, with 6 screenshots |
+| `expectText(win, text)` | the text in the window title or in any tree node, else an error with the title | sl07 #21 read the result by a regex over the whole tree; sl06 checked the title and a heading |
+| `menu(win, ['View', 'Show Line Numbers'], {set})` | the path of menu names; with `set`, the check state is read back and the item is clicked only when it must change | sl05: 7 calls; #2 a waitFor timeout, #4 a stale snapshot; #5 ran 13 s and returned `{}` (the states were lost) |
+| `saveAs(win, path)` | Ctrl+S, the dialog of the same app, type the path, read it back, Return, overwrite if asked, check the title | sl02: 22 calls, 380 s, a 120 s timeout in the Save dialog |
+| `dolphinRename(win, from, to)` | select, F2, replace the name, Return; checks that the old name is gone | sl04: 14 calls, 2 errors, a `waitFor` that timed out |
+| `dolphinNewFolder(win, name)` | Ctrl+Shift+N, the New Folder dialog, the name, OK; checks that the dialog closed | sl03 #3: `focus not verified`; sl03 #4 needed the dialog's title in `windows` |
+| `shot`, `changed`, `show` | screenshot files and pixel checks (below) | sl04/sl07/sl08: 18 images went into the model |
+
+`clickByName` matches a name exactly first, then ignoring case, and only then as a
+substring for names of 4 or more characters. So `OK` does not match `Book`.
+`saveAs` takes a dialog only from the same app as the document.
+
+A helper that cannot finish throws an error that names what it did not find, and
+lists the open window titles when a window is missing. A dialog opened by an
+allowed window is not allowed by that window: name the dialog's title in `windows`
+too (sl03 #4 added `Create New Folder`).
+
+### Region screenshots: shot, changed, show
+
+The computer-use-linux REPL cannot decode an image: its JavaScript has no file,
+no zlib and no image library, and the `screenshot` tool attaches the image to the
+result. So the work runs in two places:
+
+- **The host** (the extension) passes a `screenshot_file_path` in a new folder
+  `<state dir>/shots` (mode 0700). Old files (over 30 minutes) are removed at the
+  start of each run. The image never goes through the REPL. The REPL's own image
+  attachments are not sent to the model either: the result says how many were
+  dropped.
+- **The takeover watcher** (`input/regions.py`, reached over the REPL channel)
+  does the two pixel operations, with Pillow:
+  - `crop`: a box of a capture, scaled (at most 1), to a new JPEG or PNG file.
+  - `diff`: the share of the pixels in a box whose grey level differs by more than
+    a threshold (0 to 255, default 24). It answers a number, not an image.
+
+Both ops accept only files inside the shots folder (symlinks followed), never
+replace a file, and create files with mode 0600. Without Pillow they answer
+`ok: false` with a reason; nothing else in the watcher changes.
+
+Why the watcher and not the REPL or the extension: the REPL has no image code and
+no file access. The extension would need a native image library. The watcher is
+already a Python process that the REPL reaches over a socket, and Pillow is
+installed on this machine. The diff runs on the host, so the model never sees it.
+
+- `shot({win, region, scale, afterMs, file})`: `region` is `[x, y, w, h]` in window
+  pixels, or an element (its `bounds`). Desktop-coordinate bounds are made
+  window-relative when the window's rectangle holds them. Bounds that fit neither
+  frame are refused, so the script passes the box instead. Without a `region`, it
+  saves the window at `scale` (default 0.6), JPEG. With a region, it captures the
+  full window, then crops it. Returns `{file, width, height, cropped, ...}`. If the
+  crop fails, the full-window file is returned with `cropped: false` and the reason.
+- `changed(win, region, fn, {afterMs, threshold, minRatio})`: captures the region,
+  runs `fn` (a key press, a click), waits `afterMs` (default 700 ms), captures it
+  again, and asks for the diff. True when at least `minRatio` (default 1%) of the
+  pixels changed. Logs one line with the percentage. Needs the watcher: it throws
+  before any input when there is none.
+- `show(file)`: marks a file for the model. Only a value returned with `show` is
+  sent as an image, at most two per run, `.jpg` or `.png`, under 3 MB, inside the
+  shots folder. A file the script did not name is never sent, and the result says
+  why. Example: `return show(await shot({win, region: [0, 0, 400, 200]}))`.
+
+Text first: `expectText`, window titles, names and states answer most checks.
+Use `changed` when no text shows the result (a canvas, a game, a visual toggle).
+Use `shot` plus `show` when the model must look at something.
+
+### Limits
+
+- The pixel ops need the takeover watcher (`GAME_CONTROL_TAKEOVER` not `off`, and
+  the launcher on). Without it, `changed` throws and `shot` returns the full window.
+- The watcher and the REPL channel use `/tmp/game-control`. The shots folder follows
+  `GAME_CONTROL_STATE_DIR`, the same variable as the pause flag. With that variable
+  set to another folder, the watcher refuses the files (`must be inside the shots
+  folder`). Keep the variable unset, as the live setup does.
+- A diff of two 2880x1800 captures takes about 110 ms, and a crop with scale and JPEG
+  about 100 ms (measured with Pillow 13 on this machine, not in the desktop run). The
+  channel gives up after 1 s (`QUERY_TIMEOUT_MS`), so a much larger capture would
+  time out. The watcher answers one query at a time, so the operator's takeover checks
+  wait while it works.
+- `changed` compares two captures taken through the window: a window that is hidden
+  or covered gives a capture of what is on top. Keep the target focused.
+- Element bounds from the AT-SPI tree are not always in one frame (the logs show
+  "KWin element coordinate mapping failed" for some elements). The rule above refuses a
+  box that fits neither frame, but a box that fits the window by chance is taken as
+  window coordinates. Check the first result by looking at it once.
+
+### Tests
+
+`test/helpers.test.mjs` (56 tests) runs the real prelude, with the helper library,
+in a VM context over the fake desktop (`test/fake-desktop.mjs`). The fake has app
+models for a Kate-style save dialog, a View menu with a check item, a form with
+entries, a combo box and a check box, and Dolphin's rename and new-folder dialogs.
+It also has screenshot files (written with the same no-replace rule), a
+`screenshot_file_path` check, and focus that some windows refuse. A fake pixel
+channel answers `diff` and `crop`. `input/test_regions.py` (21 tests) runs the
+pixel ops on real Pillow images in a temporary shots folder: a diff in a box, a
+symlink out of the folder, a crop that refuses to replace a file, and the watcher's
+dispatch. No test sends input or captures the real desktop.
 
 ## host-run: start apps in the normal session
 

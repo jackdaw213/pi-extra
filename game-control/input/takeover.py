@@ -34,6 +34,10 @@ Protocol on takeover.sock: one JSON object per line, one JSON reply per line.
      remaining is seconds until the REPL may send input (0 = go). wait=true is a
      heartbeat from a REPL that is waiting; the countdown shows only while it is fresh.
   {"op":"status"}                       -> the check answer plus the watcher's details
+  {"op":"diff","a":P,"b":P,"box":[x,y,w,h],"threshold":N}   -> {"ok":true,"ratio":R,...}
+  {"op":"crop","src":P,"dst":P,"box":[x,y,w,h],"scale":S,"quality":Q}  -> {"ok":true,"dst":P,...}
+     Pixel checks for desktop_script's shot and changed (input/regions.py). P must lie in
+     STATE_DIR/shots; a new file is never replaced. Needs Pillow; otherwise {"ok":false}.
 """
 
 from __future__ import annotations
@@ -55,6 +59,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
+import regions  # pixel checks for desktop_script (diff, crop); same folder
+
 STATE_DIR = "/tmp/game-control"
 SOCKET_NAME = "takeover.sock"
 JOURNAL_NAME = "takeover.journal"
@@ -62,6 +68,7 @@ LOG_NAME = "takeover.log"
 LOCK_NAME = "takeover.lock"
 PILL_NAME = "pill.sock"
 PAUSE_NAME = "pause"
+SHOTS_NAME = "shots"  # the screenshot files of desktop_script runs (made by the extension)
 IDLEWATCH_ENV = "GAME_CONTROL_IDLEWATCH"
 
 # The named constants of the takeover pause. The REPL channel and the EIS daemon meet this
@@ -103,6 +110,7 @@ class Paths:
         self.lock = os.path.join(self.state_dir, LOCK_NAME)
         self.pill = os.path.join(self.state_dir, PILL_NAME)
         self.pause = os.path.join(self.state_dir, PAUSE_NAME)
+        self.shots = os.path.join(self.state_dir, SHOTS_NAME)
 
 
 def _log(message: str) -> None:
@@ -464,7 +472,9 @@ class Watcher:
             self.poll_idlewatch(now)
             self.refresh(now)
             return {**self.answer(now), "pid": os.getpid(), "idlewatch": self.idlewatch, "spans": len(self.spans), "events": len(self.events)}
-        return {"ok": False, "error": f"unknown op {op!r}; ops: ping, check, status"}
+        if op in regions.IMAGE_OPS:
+            return regions.handle(request, self.paths.shots)
+        return {"ok": False, "error": f"unknown op {op!r}; ops: ping, check, status, diff, crop"}
 
     def tick(self, now: float) -> None:
         self.poll_idlewatch(now)
