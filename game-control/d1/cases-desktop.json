@@ -1,0 +1,39 @@
+{
+  "description": "Desktop screen-check cases from existing screenshots (3440x1440). Expected answers were set by reading each image. No new screenshots were taken.",
+  "cases": [
+    {"id": "t01-kcalc-visible", "image": "/tmp/cul-test/check-t01.png", "question": "Is a KCalc window visible?", "expected": "yes"},
+    {"id": "t01-kcalc-shows-5535", "image": "/tmp/cul-test/check-t01.png", "question": "Does the KCalc display show 5535?", "expected": "yes"},
+    {"id": "t01-dolphin-absent", "image": "/tmp/cul-test/check-t01.png", "question": "Is a Dolphin window visible?", "expected": "no"},
+    {"id": "t01-top-window", "image": "/tmp/cul-test/check-t01.png", "question": "Which app window is on top of the other windows?", "options": ["Kate", "KCalc", "Dolphin", "Konsole"], "expected": "KCalc"},
+
+    {"id": "t02-kate-visible", "image": "/tmp/cul-test/check-t02.png", "question": "Is a Kate window visible?", "expected": "yes"},
+    {"id": "t02-kate-text", "image": "/tmp/cul-test/check-t02.png", "question": "Does the Kate editor show the text 'hello from strata'?", "expected": "yes"},
+    {"id": "t02-top-window", "image": "/tmp/cul-test/check-t02.png", "question": "Which app window is on top of the other windows?", "options": ["Kate", "KCalc", "Dolphin", "Konsole"], "expected": "Kate"},
+
+    {"id": "t03-dolphin-visible", "image": "/tmp/cul-test/check-t03.png", "question": "Is a Dolphin window visible?", "expected": "yes"},
+    {"id": "t03-kcalc-absent", "image": "/tmp/cul-test/check-t03.png", "question": "Is a KCalc window visible?", "expected": "no"},
+    {"id": "t03-top-window", "image": "/tmp/cul-test/check-t03.png", "question": "Which app window is on top of the other windows?", "options": ["Kate", "KCalc", "Dolphin", "Konsole"], "expected": "Dolphin"},
+
+    {"id": "t05-kcalc-absent", "image": "/tmp/cul-test/check-t05.png", "question": "Is a KCalc window visible?", "expected": "no"},
+    {"id": "t05-kate-text", "image": "/tmp/cul-test/check-t05.png", "question": "Does the Kate editor show the text 'hello from strata'?", "expected": "yes"},
+
+    {"id": "t06-doc-page", "image": "/tmp/cul-test/check-t06.png", "question": "Does the page say this domain is for use in documentation examples?", "expected": "yes"},
+    {"id": "t06-modal-absent", "image": "/tmp/cul-test/check-t06.png", "question": "Is a modal dialog open?", "expected": "no"},
+
+    {"id": "t07-submitted", "image": "/tmp/cul-test/check-t07.png", "question": "Does the page show the word SUBMITTED?", "expected": "yes"},
+
+    {"id": "t08-system-settings", "image": "/tmp/cul-test/check-t08.png", "question": "Is a System Settings window visible?", "expected": "yes"},
+    {"id": "t08-checkbox-checked", "image": "/tmp/cul-test/check-t08.png", "question": "Is the 'I agree' checkbox checked?", "expected": "yes"},
+
+    {"id": "t09-top-window", "image": "/tmp/cul-test/check-t09.png", "question": "Which app window is on top of the other windows?", "options": ["Dolphin", "Konsole", "Kate", "KCalc"], "expected": "Dolphin"},
+
+    {"id": "step0-kcalc-visible", "image": "/tmp/cul-test/check-step0.png", "question": "Is a KCalc window visible?", "expected": "yes"},
+    {"id": "step0-kcalc-display-blank", "image": "/tmp/cul-test/check-step0.png", "question": "Does the KCalc display show 5535?", "expected": "no"},
+
+    {"id": "cleanup1-kcalc-absent", "image": "/tmp/cul-test/check-cleanup1.png", "question": "Is a KCalc window visible?", "expected": "no"},
+
+    {"id": "o01-screenshots-folder", "image": "/tmp/cul-test/check-o01.png", "question": "Does the Dolphin window show a folder named Screenshots?", "expected": "yes"},
+
+    {"id": "c1-kcalc-shows-5535", "image": "/tmp/cul/c1.png", "question": "Does the KCalc display show 5535?", "expected": "yes"}
+  ]
+}
