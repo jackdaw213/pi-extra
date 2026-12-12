@@ -30,6 +30,21 @@ Opt-outs: `GAME_CONTROL_LAUNCHER=off`, `GAME_CONTROL_SCREENSHOT=portal`. A
 `COMPUTER_USE_LINUX_BIN` or `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND` that is
 already set wins.
 
+## kde-run: start KDE apps in the sandbox
+
+`~/.config` and `~/.local` are read-only in the sandbox. KDE programs
+(`kcalc`, `kreadconfig6`, `spectacle --help`, ...) then open a modal
+"Configuration file ... not writable" dialog and block until someone clicks OK.
+That looked like a hung command.
+
+    bin/kde-run <program> [args...]
+
+It sends config, data and state writes to `/tmp/game-control/kde-xdg/`
+(`GAME_CONTROL_KDE_DIR`) and keeps the real dirs readable as lower-priority
+`XDG_CONFIG_DIRS` / `XDG_DATA_DIRS`, so theme and settings still apply. Only
+dirs that are not writable get redirected. Start GUI apps with
+`setsid -f bin/kde-run <app>`.
+
 ## Install
 
     ln -sfn ~/GitHub/pi-extra/game-control ~/.pi/agent/extensions/game-control
@@ -42,5 +57,5 @@ Then `/reload`. Compiled Pi-Bolt: recompile after a change.
   `allowScripts`. Run `node npm/install.js` in
   `~/.pi/agent/npm/node_modules/@avifen/computer-use-linux` once.
 - AT-SPI must be on: `busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true`.
-- Inside the sandbox, KDE CLI programs (`kreadconfig6`, `spectacle --help`)
-  can hang. Always call them with `timeout`.
+- Inside the sandbox, start KDE programs with `bin/kde-run` (see above), and
+  give CLI calls a `timeout`.
