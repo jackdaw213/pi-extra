@@ -30,6 +30,15 @@ Opt-outs: `GAME_CONTROL_LAUNCHER=off`, `GAME_CONTROL_SCREENSHOT=portal`. A
 `COMPUTER_USE_LINUX_BIN` or `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND` that is
 already set wins.
 
+## host-run: start apps in the normal session
+
+    bin/host-run <program> [args...]
+
+Starts the program as `app-<name>@<id>.service` in the user's Plasma session
+(`systemd-run --user`), outside the sandbox. It gets the real config, theme and
+KIO. Use it for every GUI app the agent opens. Note: that `systemd-run --user`
+works from the sandbox at all is a sandbox gap (open decision).
+
 ## kde-run: start KDE apps in the sandbox
 
 `~/.config` and `~/.local` are read-only in the sandbox. KDE programs
@@ -45,7 +54,9 @@ It sends config, data and state writes to `/tmp/game-control/kde-xdg/`
 config dir (Kvantum, GTK, qt5ct/qt6ct, fontconfig) get symlinks to the real
 dirs in the temp config. Only
 dirs that are not writable get redirected. Start GUI apps with
-`setsid -f bin/kde-run <app>`.
+`setsid -f bin/kde-run <app>`. Prefer `host-run` for GUI apps: KIO
+workers (Dolphin) still fail under kde-run, because they need a socket in
+`/run/user`.
 
 ## Install
 

@@ -28,6 +28,10 @@
  *    The launcher execs the binary through bin/kde-run, so every KDE program
  *    it starts writes config to /tmp/game-control/kde-xdg instead.
  *
+ * 4. Portal dialogs. Every new computer-use-linux process asked "Allow remote
+ *    control?" again. The launcher sets COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP=1
+ *    and keeps the restore token in ~/.cache/game-control/state.
+ *
  * Opt-outs: GAME_CONTROL_LAUNCHER=off (no launcher at all),
  * GAME_CONTROL_SCREENSHOT=portal (keep the portal route). A
  * COMPUTER_USE_LINUX_BIN or COMPUTER_USE_LINUX_SCREENSHOT_BACKEND that is
@@ -44,6 +48,7 @@ const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), 
 const BIN_DIR = join(CACHE_DIR, "bin");
 const SHIM_DIR = join(CACHE_DIR, "shim");
 const RUNTIME_DIR = join(CACHE_DIR, "runtime");
+const STATE_DIR = join(CACHE_DIR, "state");
 const SPECTACLE_CONFIG_DIR = join(CACHE_DIR, "spectacle-config");
 
 const AGENT_DIR = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
@@ -90,6 +95,13 @@ function launcherScript(spectacleShim: boolean, kdeRun: string | null): string {
 pkg="${PACKAGE_BIN_DIR}"
 [ -n "$COMPUTER_USE_LINUX_INDICATOR_BIN" ] || [ ! -x "$pkg/computer-use-linux-indicator" ] || export COMPUTER_USE_LINUX_INDICATOR_BIN="$pkg/computer-use-linux-indicator"
 [ -n "$COMPUTER_USE_LINUX_COSMIC_HELPER" ] || [ ! -x "$pkg/computer-use-linux-cosmic" ] || export COMPUTER_USE_LINUX_COSMIC_HELPER="$pkg/computer-use-linux-cosmic"
+# Remember the RemoteDesktop portal grant across processes (one dialog, not
+# one per pi session). The restore token lives in $XDG_STATE_HOME, mode 0600.
+export COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP="\${COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP:-1}"
+if [ ! -w "\${XDG_STATE_HOME:-$HOME/.local/state}" ]; then
+  mkdir -p -m 700 "${STATE_DIR}"
+  export XDG_STATE_HOME="${STATE_DIR}"
+fi
 if [ -z "$XDG_RUNTIME_DIR" ] || [ ! -w "$XDG_RUNTIME_DIR" ]; then
   case "$WAYLAND_DISPLAY" in
     /*|"") ;;
