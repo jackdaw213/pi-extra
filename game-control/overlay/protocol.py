@@ -14,6 +14,11 @@ Pill (shared contract, game-control/PLAN-desktop-agent.md):
    "state": ..., "text": ..., "seconds": ..., "source": ...}
 - out, to $GAME_CONTROL_PILL_DIR/pill-events.sock: {"event": "stop" | "pause" | "resume"}
   A missing listener is not an error.
+
+KDE agent (game-control/agent): one more kind, "ask", for the ask panel under the pill:
+  {"kind": "ask", "state": "open" | "answer" | "close", "text": <question>}
+  and the answer text in {"kind": "text"} messages. Out, to pill-events.sock:
+  {"event": "ask", "text": <question>} (Enter) and {"event": "ask_hide"} (Esc).
 """
 
 from __future__ import annotations
@@ -47,9 +52,12 @@ PILL_SOCKET_NAME = "pill.sock"
 PILL_EVENTS_SOCKET_NAME = "pill-events.sock"
 
 MAX_DATAGRAM = 16_384
-PILL_KINDS = ("status", "thinking", "text", "step", "takeover", "clear")
+PILL_KINDS = ("status", "thinking", "text", "step", "takeover", "clear", "ask")
 PILL_STATES = ("idle", "thinking", "acting", "paused", "done", "error", "stopped")
 PILL_EVENTS = ("stop", "pause", "resume")
+ASK_STATES = ("open", "answer", "close")
+ASK_EVENTS = ("ask", "ask_hide")
+ASK_TEXT_LIMIT = 4_000
 PILL_TEXT_LIMIT = 4_000
 PILL_SOURCE_LIMIT = 40
 TAKEOVER_MAX_SECONDS = 3_600
@@ -180,6 +188,8 @@ def parse_pill(data: bytes) -> Optional[PillMessage]:
     state = raw.get("state", "")
     if kind == "status" and state not in PILL_STATES:
         return None
+    if kind == "ask" and state not in ASK_STATES:
+        return None
     text = raw.get("text", "")
     if not isinstance(text, str):
         text = ""
@@ -202,3 +212,13 @@ def encode_event(name: str) -> bytes:
     if name not in PILL_EVENTS:
         raise ValueError(f"unknown pill event {name!r}")
     return json.dumps({"event": name}).encode("utf-8")
+
+
+def encode_ask(text: str) -> bytes:
+    """The ask event: the question typed in the panel (clipped to ASK_TEXT_LIMIT characters)."""
+    return json.dumps({"event": "ask", "text": text[:ASK_TEXT_LIMIT]}).encode("utf-8")
+
+
+def encode_ask_hide() -> bytes:
+    """The ask_hide event: the operator closed the panel with Esc."""
+    return json.dumps({"event": "ask_hide"}).encode("utf-8")

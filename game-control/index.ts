@@ -60,6 +60,11 @@
  * See takeover-setup.ts and the README section "Takeover pause".
  * Part 4: the status pill (pill.ts). Pi's thinking, tool steps and the desktop
  * script log feed the overlay's pill; its Stop and Pause buttons come back here.
+ *
+ * Part 5: the KDE agent (GAME_CONTROL_AGENT=1, set by game-control/agent/agentd.py). The daemon
+ * owns the pill then: it feeds pill.sock from the RPC events and takes the clicks and the ask
+ * field on pill-events.sock. So this extension starts no pill bridge (a second bridge would take
+ * pill-events.sock over). Everything else is the same. See README "KDE agent".
  */
 
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -332,6 +337,19 @@ export function setupTakeover(): TakeoverSetup {
 	return { nodeRepl, ensureWatch };
 }
 
+/** True in the KDE agent: the agent daemon sets GAME_CONTROL_AGENT=1 for its Pi process. */
+export function agentMode(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.GAME_CONTROL_AGENT === "1";
+}
+
+/**
+ * Whether this extension starts the pill bridge. Off with the overlay off, and in the KDE agent,
+ * where the daemon feeds the pill (see Part 5 above).
+ */
+export function pillEnabled(env: NodeJS.ProcessEnv, overlay: string | null): boolean {
+	return overlay !== null && !agentMode(env);
+}
+
 export default function (pi: ExtensionAPI) {
 	// computer-use-linux reads COMPUTER_USE_LINUX_BIN when its first tool call
 	// starts the desktop process, so setting it at load time is early enough.
@@ -339,7 +357,7 @@ export default function (pi: ExtensionAPI) {
 	setupLauncher(takeover.nodeRepl);
 	const pill = registerPill(pi, {
 		bridge: findGameControlFile("overlay/pill_bridge.py", isFile),
-		enabled: overlayIndicator() !== null,
+		enabled: pillEnabled(process.env, overlayIndicator()),
 		host: {
 			// Stop: end the turn, restart the desktop REPL.
 			resetDesktop: (reason) => control.reset(reason),

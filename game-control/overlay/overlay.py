@@ -41,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+from ask import AskPanel  # noqa: E402
 from capture import CaptureGate  # noqa: E402
 from paths import (  # noqa: E402
     capture_lock,
@@ -60,6 +61,8 @@ from protocol import (  # noqa: E402
     USAGE_EXIT,
     UsageError,
     agent_color,
+    encode_ask,
+    encode_ask_hide,
     encode_event,
     parse_indicator,
     parse_invocation,
@@ -275,13 +278,34 @@ def make_sprite_provider():
 class Bridge:
     """The QObject that QML calls: the pill's buttons send their events through here."""
 
-    def __init__(self, send: Callable[[str], None]) -> None:
+    def __init__(
+        self,
+        send: Callable[[str], None],
+        ask_submit: Optional[Callable[[str], None]] = None,
+        ask_hide: Optional[Callable[[], None]] = None,
+        ask_touch: Optional[Callable[[], None]] = None,
+    ) -> None:
         from PySide6.QtCore import QObject, Slot
 
         class _Bridge(QObject):
             @Slot(str)
             def pillEvent(self, name: str) -> None:  # noqa: N802 (QML name)
                 send(name)
+
+            @Slot(str)
+            def askSubmit(self, text: str) -> None:  # noqa: N802 (QML name)
+                if ask_submit is not None:
+                    ask_submit(text)
+
+            @Slot()
+            def askHide(self) -> None:  # noqa: N802 (QML name)
+                if ask_hide is not None:
+                    ask_hide()
+
+            @Slot()
+            def askTouch(self) -> None:  # noqa: N802 (QML name)
+                if ask_touch is not None:
+                    ask_touch()
 
         self.qobject = _Bridge()
 
@@ -297,6 +321,7 @@ class Overlay:
         self.clock = time.monotonic
         self.indicator = Indicator(self.clock)
         self.pill = Pill(self.clock)
+        self.ask = AskPanel(self.clock)
         self.lock_fd = lock_fd
         self.gate = CaptureGate(lock_path=capture_lock(runtime))
         self.last_activity = self.clock()
@@ -313,13 +338,13 @@ class Overlay:
         self.events_sock.setblocking(False)
 
         self.engine = QQmlEngine()
-        self.bridge = Bridge(self.send_pill_event)
+        self.bridge = Bridge(self.send_pill_event, self.ask_submit, self.ask_dismiss, self.ask_touch)
         self.engine.rootContext().setContextProperty("overlay", self.bridge.qobject)
         self.sprites = make_sprite_provider()
         self.engine.addImageProvider("sprite", self.sprites)
         here = os.path.join(HERE, "qml")
         self.components = {}
-        for name in ("Edge", "Cursor", "Bubble", "Pill"):
+        for name in ("Edge", "Cursor", "Bubble", "Pill", "AskPanel"):
             component = QQmlComponent(self.engine, QUrl.fromLocalFile(os.path.join(here, f"{name}.qml")))
             if component.isError():
                 raise RuntimeError(f"{name}.qml: " + "; ".join(e.toString() for e in component.errors()))
@@ -354,10 +379,29 @@ class Overlay:
         self.last_activity = self.clock()
 
     def send_pill_event(self, name: str) -> None:
+        self._send_event(encode_event(name))
+
+    def _send_event(self, data: bytes) -> None:
         try:
-            self.events_sock.sendto(encode_event(name), self.events_path)
+            self.events_sock.sendto(data, self.events_path)
         except OSError:
             pass  # no listener (the Pi extension is not running): not an error
+
+    def ask_submit(self, text: str) -> None:
+        """Enter in the ask field: the keyboard goes back at once, the question goes to the agent."""
+        self.ask.submitted(text, self.clock())
+        self._send_event(encode_ask(text))
+        self.kick()
+
+    def ask_touch(self) -> None:
+        """A key in the ask field: the field's idle timer starts again."""
+        self.ask.touch(self.clock())
+
+    def ask_dismiss(self) -> None:
+        """Esc in the ask field: hide it and tell the agent it is closed."""
+        self.ask.dismissed()
+        self._send_event(encode_ask_hide())
+        self.kick()
 
     def on_indicator_readable(self) -> None:
         while True:
@@ -398,6 +442,7 @@ class Overlay:
                 continue
             self.touch()
             self.pill.apply(message, self.clock())
+            self.ask.apply(message, self.clock())
             self.kick()
 
     def poll_capture(self) -> None:
@@ -434,6 +479,8 @@ class Overlay:
         now = self.clock()
         self.indicator.tick(now)
         self.pill.tick(now, now - self.last_render)
+        if self.ask.tick(now, self.pill_busy()) == "edit-expired":
+            self._send_event(encode_ask_hide())
         self.last_render = now
         if self.gate.suspended:
             if self.surfaces.clear():
@@ -450,8 +497,12 @@ class Overlay:
             self.surfaces.clear()
             self.app.exit(1)
             return
-        busy = self.indicator.busy(now) or self.pill.busy(now)
+        busy = self.indicator.busy(now) or self.pill.busy(now) or self.ask.visible
         self.kick(FRAME_BUSY_MS if busy else FRAME_REST_MS)
+
+    def pill_busy(self) -> bool:
+        """The agent works (the pill shows thinking, acting or paused): the answer panel stays up."""
+        return self.pill.effective_state(self.clock()) in ("thinking", "acting", "paused")
 
     def build_specs(self, now: float, outs: list[tuple[object, Rect]]) -> dict[tuple, Spec]:
         specs: dict[tuple, Spec] = {}
@@ -537,6 +588,28 @@ class Overlay:
                     "blink": frame.blink,
                 },
             )
+        if self.ask.visible and outs:
+            # The ask panel sits under the pill, on the same output, with the pill's margins.
+            index = output_index(frame.cursor, rects) if frame.cursor is not None else 0
+            screen, rect = outs[index]
+            panel_width = PILL_CONTENT[0] + 2 * PILL_SHADOW
+            left = round((rect.w - panel_width) / 2)
+            top = PILL_TOP + PILL_SHADOW + PILL_CONTENT[1]
+            ask = self.ask.frame(self.pill_busy())
+            specs[("ask", screen.name())] = Spec(
+                "AskPanel.qml",
+                screen,
+                initial={"marginTop": top, "marginLeft": left},
+                props={
+                    "marginTop": top,
+                    "marginLeft": left,
+                    "editing": ask.editing,
+                    "question": ask.question,
+                    "answer": ask.answer,
+                    "busy": ask.busy,
+                    "tint": _hex(PILL_PINK),
+                },
+            )
         pill = self.pill.frame(now)
         if pill.presence > 0.001 and outs:
             # The pill sits on the output the agent works on, else the first output.
@@ -573,6 +646,7 @@ class Overlay:
             self.surfaces.count() == 0
             and not self.indicator.active
             and self.pill.presence <= 0.001
+            and not self.ask.visible
             and not self.gate.suspended
             and now - self.last_activity >= EXIT_AFTER_IDLE
         ):

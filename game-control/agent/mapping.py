@@ -1,0 +1,152 @@
+"""Pi's RPC events as pill messages, and the agent's own state. Pure: no sockets, no processes.
+
+The pill messages follow the shared contract (PLAN-desktop-agent.md). The rules copy pill.ts (the
+terminal Pi's pill) so both show the same things: thinking, acting, step lines, the last log line of
+a desktop_script run, done, stopped and error.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+STEP_CHARS = 200
+TEXT_CHARS = 2_000
+RESULT_LINE_CHARS = 160
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+# Dialogs an extension may open. The agent has no UI, so they are answered with "cancelled".
+DIALOG_METHODS = ("select", "confirm", "input", "editor")
+
+
+def clip_text(text: str, limit: int) -> str:
+    """The last `limit` characters, without carriage returns or control characters (as pill.ts)."""
+    clean = _CONTROL.sub("", text.replace("\r", ""))
+    return clean if len(clean) <= limit else clean[len(clean) - limit :]
+
+
+def tool_summary(name: str, args: Any) -> str:
+    """One line for the pill's step: the tool and its main argument (as pill.ts toolSummary)."""
+    a = args if isinstance(args, dict) else {}
+    text = name
+    windows = a.get("windows")
+    if name == "desktop_script" and isinstance(windows, list):
+        text = "desktop_script: " + ", ".join(str(w) for w in windows)
+    elif name == "bash" and isinstance(a.get("command"), str):
+        text = "bash: " + a["command"].split("\n")[0]
+    elif isinstance(a.get("path"), str):
+        text = f"{name}: {a['path']}"
+    return clip_text(text, STEP_CHARS)
+
+
+def result_text(result: Any) -> str:
+    """The text blocks of a tool result, joined. An empty string when there are none."""
+    if not isinstance(result, dict):
+        return ""
+    blocks = result.get("content")
+    if not isinstance(blocks, list):
+        return ""
+    parts = [str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+    return "\n".join(parts)
+
+
+def desktop_step(text: str, is_error: bool) -> str:
+    """The step line of a desktop_script run: its error, or its last log line (as pill.ts stepText)."""
+    if is_error:
+        first = next((line for line in text.splitlines() if line.strip()), "error")
+        return clip_text(f"desktop_script failed: {first}", RESULT_LINE_CHARS)
+    lines = text.splitlines()
+    if "logs:" in lines:
+        logs = [line for line in lines[lines.index("logs:") + 1 :] if line.strip()]
+        if logs:
+            return clip_text(logs[-1], RESULT_LINE_CHARS)
+    return "desktop_script done"
+
+
+def tool_end_step(name: str, args: Any, result: Any, is_error: bool) -> str:
+    """The step line when a tool call ends."""
+    if name == "desktop_script":
+        return desktop_step(result_text(result), is_error)
+    return f"{name} {'failed' if is_error else 'done'}"
+
+
+def assistant_error(messages: Any) -> Optional[str]:
+    """The error text of the last assistant message when it ended with an error, else None."""
+    if not isinstance(messages, list):
+        return None
+    for message in reversed(messages):
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            if message.get("stopReason") == "error":
+                return str(message.get("errorMessage") or "the model returned an error")
+            return None
+    return None
+
+
+@dataclass
+class Run:
+    """One question and its answer, as the agent sees it while it runs."""
+
+    question: str
+    source: str
+    answer_parts: list[str] = field(default_factory=list)
+    tools: list[str] = field(default_factory=list)
+    error: Optional[str] = None
+
+    @property
+    def answer(self) -> str:
+        return "".join(self.answer_parts)
+
+
+def pill_for_event(event: dict, run: Optional[Run], paused: bool) -> tuple[list[dict], dict]:
+    """Map one Pi event to pill messages and the run's changes.
+
+    Returns (messages, notes). `messages` are pill datagrams without `source` (the sender adds it).
+    `notes` holds what the caller must record: {"tool": name} on a tool start, {"error": text} on an
+    error, {"aborted": bool} at the settle. Unknown events give no messages.
+    """
+    kind = event.get("type")
+    messages: list[dict] = []
+    notes: dict = {}
+    if kind == "agent_start":
+        messages.append({"kind": "status", "state": "thinking"})
+    elif kind == "message_update":
+        update = event.get("assistantMessageEvent")
+        update = update if isinstance(update, dict) else {}
+        delta = update.get("delta")
+        if isinstance(delta, str) and delta:
+            if update.get("type") == "thinking_delta":
+                messages.append({"kind": "thinking", "text": clip_text(delta, TEXT_CHARS)})
+            elif update.get("type") == "text_delta":
+                messages.append({"kind": "text", "text": clip_text(delta, TEXT_CHARS)})
+                if run is not None:
+                    run.answer_parts.append(delta)
+    elif kind == "tool_execution_start":
+        name = str(event.get("toolName", ""))
+        notes["tool"] = name
+        if not paused:
+            messages.append({"kind": "status", "state": "acting"})
+        messages.append({"kind": "step", "text": tool_summary(name, event.get("args"))})
+    elif kind == "tool_execution_end":
+        name = str(event.get("toolName", ""))
+        is_error = event.get("isError") is True
+        messages.append({"kind": "step", "text": tool_end_step(name, event.get("args"), event.get("result"), is_error)})
+        if not paused:
+            messages.append({"kind": "status", "state": "thinking"})
+    elif kind == "agent_end":
+        error = assistant_error(event.get("messages"))
+        if error:
+            notes["error"] = error
+    elif kind == "auto_retry_start":
+        attempt = event.get("attempt")
+        messages.append({"kind": "step", "text": f"model retry {attempt}: {clip_text(str(event.get('errorMessage', '')), 120)}"})
+    elif kind == "agent_settled":
+        notes["aborted"] = event.get("aborted") is True
+    return messages, notes
+
+
+def settle_state(aborted: bool, error: Optional[str]) -> str:
+    """The pill status when a run settles."""
+    if error and not aborted:
+        return "error"
+    return "stopped" if aborted else "done"

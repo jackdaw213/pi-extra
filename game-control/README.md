@@ -505,6 +505,8 @@ already set wins.
 - `GAME_CONTROL_PILL_DIR`: the directory of the pill sockets (default `/tmp/game-control`).
 - `GAME_CONTROL_PILL_AUTOSTART=1`: the pill bridge starts the overlay when a message finds none.
 - `GAME_CONTROL_OVERLAY_OFFSCREEN=1`: tests only. The offscreen Qt platform, no Wayland.
+- `GAME_CONTROL_AGENT=1`: set by the KDE agent for its Pi process. This extension then starts no
+  pill bridge; the agent daemon owns the pill (see "KDE agent").
 - `GAME_CONTROL_KDE_DIR`: where the writable XDG copies go (default `/tmp/game-control/kde-xdg`).
 - The Qt platform theme is always `generic`, whatever the session sets. The KDE theme blocks on
   D-Bus at startup and writes a KConfig file, which showed "Configuration file ... not writable"
@@ -541,6 +543,114 @@ files (`test_environment.py`), the overlay in-process on the offscreen Qt platfo
 for five seconds, the sprite loaded by QML, the button hover), and the processes (the command line,
 one instance, the capture reply over a real socket, startup datagrams, SIGTERM cleanup, the wrapper's
 environment, the bridge). They run in temporary directories and never touch a live overlay.
+
+## KDE agent: a desktop Pi with an ask field
+
+`agent/` runs a second, small Pi for the desktop: the strata local model at thinking low, six shell
+and file tools, bladebro's browser tools, `desktop_script`, and one skill. The operator asks from
+the pill (an ask field under it), or from a terminal with `kde-agent ask`. The terminal Pi and its
+full tool set are not changed.
+
+### Bind the hotkey
+
+1. System Settings > Shortcuts > Custom Shortcuts > Edit > New > Global Shortcut > Command/URL.
+2. Command: the launcher in your checkout, for example
+   `/home/jackdaw/GitHub/pi-extra/game-control/agent/bin/kde-agent toggle`
+3. Trigger: the key you want (for example Meta+Space).
+
+Pressing the key opens the ask field at the top centre, under the pill, with the keyboard. Type a
+question, press Enter: the keyboard goes back to the window you were in, and the answer shows under
+the pill. Esc hides the field. Pressing the key again also hides it. The answer panel hides 60 s
+after the last message. If you type nothing for 120 s, the field closes.
+
+`toggle`, `ask` and `start` start the daemon (`agentd.py`) when it is not running. The other commands
+only talk to a running daemon. The Pi process starts with the first question. The conversation lasts
+until `kde-agent new`.
+
+### Commands
+
+    kde-agent toggle              show or hide the ask field
+    kde-agent ask "question"      ask and print the answer (--json: all fields; - reads stdin)
+    kde-agent stop                stop the answer that runs (the pill's Stop does the same)
+    kde-agent new                 start a new conversation
+    kde-agent status              the daemon's state, as JSON
+    kde-agent quit                stop the daemon and its Pi process
+    kde-agent print-command       the pi-bolt command line the daemon starts
+
+`ask` prints the names of the tools it used on stderr (for example `tools: bash`). It exits 1
+when the answer did not finish (error, stop).
+
+### Tools, skill and extensions
+
+Tools (the allow-list, in this order): `read`, `write`, `edit`, `bash`, `grep`, `find`;
+`mcp__bladebro__act`, `mcp__bladebro__see`, `mcp__bladebro__state`, `mcp__bladebro__run`,
+`mcp__bladebro__vision`; `desktop_script`. Everything else is off: other built-in tools (`ls`),
+web search, `ask_user_question`, todo, codemode, subagents, computer-use-linux's own tools.
+
+Skill: `web-fetch-fallback` only. Extensions: `builtin:mcp` (bladebro registers its server
+through it), pi-localllm-provider (the strata provider), pi-prefix-cache-compaction, patch-guard,
+game-control (with `GAME_CONTROL_AGENT=1`), and bladebro's extension. No other package loads
+(`--no-extensions`, then each one with `-e`). The full command is in `agent/pi_command.py`.
+
+The prompt is `agent/SYSTEM.md`: who the agent is, the tool order (shell and file tools first,
+bladebro second, `desktop_script` last), the safety rules (no terminal, only the windows the task
+names, facts only), and the quick-question recipe (a read-only screenshot of the focused window).
+
+### Stop
+
+- Pill: Stop. The answer ends (aborted), the conversation stays.
+- `kde-agent stop`: the same.
+- `kde-agent new`: refused while an answer runs. Stop first.
+- `kde-agent quit`: stops the daemon and its Pi process. The next command starts them again.
+
+### Files and environment
+
+Everything is in `GAME_CONTROL_PILL_DIR` (default `/tmp/game-control`, mode 0700): `agent.sock`
+(the CLI), `pill-events.sock` (the pill's clicks and asks), `agentd.lock`, `agentd.log` (the
+daemon), `pi.log` (the Pi process's stderr). The overlay's `pill.sock` is the shared contract
+(PLAN-desktop-agent.md).
+
+- `KDE_AGENT_PI`: the pi-bolt program (default: `pi-bolt` on PATH).
+- `GAME_CONTROL_AGENT_HOME`: the Pi project folder of the agent (default
+  `~/.cache/game-control/agent-home`). It holds `.pi/mcp.json`, which turns off the user's MCP
+  servers (the `rea` server is not started for the desktop agent), and an empty
+  `.pi/APPEND_SYSTEM.md`, which hides the terminal rules in `~/.pi/agent/APPEND_SYSTEM.md`. The
+  folder is trusted for the Pi process only (`--approve`). Nothing under `~/.pi` is written.
+- `GAME_CONTROL_OVERLAY=off`: no overlay, so no pill and no ask field.
+- `GAME_CONTROL_STATE_DIR`: the takeover flag file (`pause`). The pill's Pause writes it.
+
+### Measured (2026-12-12, strata local model)
+
+| | terminal Pi | KDE agent |
+|---|---|---|
+| system prompt | 20,553 characters | 2,400 characters (`SYSTEM.md` is 1,554) |
+| tools active at the start of a turn | 34 | 12 |
+| prompt tokens, first request | 19,746 (5,770 new, 13,976 cached) | 6,801 (627 new, 6,156 cached) |
+
+Answers from the live run: "What is 2+2? Answer in one word." gave `Four` with no tool.
+"How many files are in /tmp/cul-test? Use a shell command." used `bash` only and gave 56 entries,
+49 of them regular files.
+
+### Limits
+
+- The keyboard focus after Enter and Esc is not yet checked on the live desktop. The panel
+  takes the keyboard only while the field is open (`KeyboardInteractivityExclusive`).
+- One pill owns `pill-events.sock`. A terminal Pi with the overlay, or another daemon, takes
+  the clicks over when it starts. Start only one of them.
+- The takeover countdown is written by the watcher to `/tmp/game-control/pill.sock`, whatever
+  `GAME_CONTROL_PILL_DIR` says.
+- Pause, in the KDE agent: the flag file makes a running `desktop_script` wait before its next
+  input. A new run is not refused; it waits at its first input.
+- The screenshot recipe of the prompt is tested with a fake desktop only (no live run yet).
+- A question while another runs is refused (one conversation at a time, one local model).
+
+### Tests
+
+`agent/`: `test_mapping.py` (events to pill messages), `test_pi_command.py` (the command line, the
+override), `test_agentd.py` (the daemon with `fake_pi.py` and real sockets), `test_cli.py` (the
+CLI starts a real daemon process). `overlay/test_ask.py` and `test_ask_qt.py` (the panel, offscreen
+Qt). `test/agent-mode.test.mjs` (no bridge in agent mode). None of them reaches the desktop or the
+model.
 
 ## Install
 

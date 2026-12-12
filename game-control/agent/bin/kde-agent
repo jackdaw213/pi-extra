@@ -1,0 +1,5 @@
+#!/bin/sh
+# kde-agent: the KDE desktop agent's command line (game-control/agent). Bind `kde-agent toggle`
+# to a shortcut in System Settings. See the README section "KDE agent".
+here=$(cd "$(dirname "$0")" && pwd)
+exec python3 "$here/../kde_agent.py" "$@"
