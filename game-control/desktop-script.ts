@@ -85,7 +85,7 @@ export const DESCRIPTION = [
 	"- clickByName(win, name, {role}). fill(win, {Label: 'text' | true/false}) -> ok | unverified.",
 	"- menu(win, path, {set}) -> true|false (check item's state after). expectText(win, text) throws unless the title or tree has it.",
 	"- shot({win, region, scale, afterMs}) -> {file}. show(file or shot result) sends an image. changed(win, region, fn) -> true/false.",
-	"- look(win, {role, max}) -> text outline. clickTree(win, x, y): a tree point.",
+	"- look(win or el, {role, max}) -> text outline. clickTree(win, x, y): a tree point.",
 	"Verify with text first (expectText, titles, names, states); shot, changed only when text cannot tell.",
 	"",
 	"API: desktop.windows()|focused(); win.focus|find|findAll|waitFor(m, {timeoutMs}); el.click|setValue(v)|type(t)|press(k); win.type|hotkey(keys). Helpers: check, waitUntil(fn), sleep(ms). More: desktop.help().",

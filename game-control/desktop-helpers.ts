@@ -634,8 +634,16 @@ g.look = async (win, opts) => {
   const o = opts || {};
   const max = o.max === undefined ? 120 : o.max;
   const want = norm(o.role);
+  // An element (from find): the outline of its window, kept to the nodes inside the element's box.
+  const found = win && typeof win === 'object' && win.__gcFind ? win.__gcFind : null;
+  const box = found ? win.bounds : null;
+  const within = found ? ' inside ' + String(win.role) + (win.name ? ' "' + String(win.name) + '"' : '') : '';
+  if (found && !box) throw new Error('look: the element "' + String(win.name || win.role) + '" has no bounds; call look(win) on its window');
+  if (found) win = found.win;
   const sc = await scopedTree(win, o);
-  const nodes = sc.nodes;
+  const inside = (n) => !box || (n.bounds && n.bounds.x >= box.x && n.bounds.y >= box.y &&
+    n.bounds.x + n.bounds.width <= box.x + box.width && n.bounds.y + n.bounds.height <= box.y + box.height);
+  const nodes = sc.nodes.filter(inside);
   const rows = [];
   let chars = 0;
   let left = 0;
@@ -660,7 +668,7 @@ g.look = async (win, opts) => {
     chars += line.length + 1;
   }
   const scoped = sc.top ? 'scoped to ' + String(sc.top.role) + ' "' + String(sc.top.name) + '"' : 'not scoped';
-  const head = '# ' + String(win.title) + (win.app_id ? ' (' + win.app_id + ')' : '') + ' ' + scoped;
+  const head = '# ' + String(win.title) + (win.app_id ? ' (' + win.app_id + ')' : '') + ' ' + scoped + within;
   const tail = left > 0 ? ['... ' + left + ' more node(s) (use max or role)'] : [];
   return [head].concat(rows, tail).join(String.fromCharCode(10));
 };

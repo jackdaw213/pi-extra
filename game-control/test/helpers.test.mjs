@@ -1380,6 +1380,25 @@ describe("look", () => {
 		);
 	});
 
+	test("look(element) keeps the nodes inside the element's box; an element without bounds gets a clear error", async () => {
+		const app = {
+			nodes: () => numbered([
+				{ role: "frame", name: "KCalc", states: ["active"], bounds: { x: 0, y: 0, width: 640, height: 480 } },
+				{ role: "panel", name: "Keys", states: [], bounds: { x: 0, y: 100, width: 300, height: 300 } },
+				{ role: "push button", name: "Two", actions: ["click"], states: ["enabled"], bounds: { x: 10, y: 110, width: 40, height: 40 } },
+				{ role: "push button", name: "Help", actions: ["click"], states: ["enabled"], bounds: { x: 400, y: 10, width: 40, height: 40 } },
+				{ role: "label", name: "nobox", states: [] },
+			]),
+			onInput: ({ tool }) => ok(tool),
+		};
+		const { run } = runtime(fakeDesktop([KCALC], { app }).desktop, { windows: ["KCalc"] });
+		const text = await run("const w = await desktop.window('KCalc'); const p = await w.find({ role: 'panel', name: 'Keys' }); return look(p);");
+		const [head, ...rows] = text.split("\n");
+		assert.match(head, /inside panel "Keys"$/);
+		assert.deepEqual(rows.map((r) => r.replace(/^\[\d+\] /, "")), ['panel "Keys" (0,100,300,300)', 'push button "Two" (10,110,40,40)']);
+		await assert.rejects(run("const w = await desktop.window('KCalc'); const l = await w.find({ role: 'label', name: 'nobox' }, { interactive_only: false }); return look(l);"), /has no bounds/);
+	});
+
 	test("win.look and desktop.look are the same helper; look is read-only (no input)", async () => {
 		const fake = fakeDesktop([KCALC], { app: { nodes: calcNodes, onInput: ({ tool }) => ok(tool) } });
 		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
