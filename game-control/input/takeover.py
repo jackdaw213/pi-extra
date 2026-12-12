@@ -30,9 +30,11 @@ The manual pause flag is STATE_DIR/pause: the REPL checks it, not this watcher.
 
 Protocol on takeover.sock: one JSON object per line, one JSON reply per line.
   {"op":"ping"}                         -> {"ok":true,"pong":true,...}
-  {"op":"check","wait":B,"manual":B}    -> {"ok":true,"state":S,"last_user":T|null,"remaining":R,...}
+  {"op":"check","wait":B,"manual":B,"pill":B}  -> {"ok":true,"state":S,"last_user":T|null,"remaining":R,...}
      remaining is seconds until the REPL may send input (0 = go). wait=true is a
      heartbeat from a REPL that is waiting; the countdown shows only while it is fresh.
+     pill=true: this REPL's run shows its countdown on the island (a KDE agent run, or a
+     terminal session with GAME_CONTROL_PILL=on). Other runs send no pill message.
   {"op":"status"}                       -> the check answer plus the watcher's details
   {"op":"diff","a":P,"b":P,"box":[x,y,w,h],"threshold":N}   -> {"ok":true,"ratio":R,...}
   {"op":"crop","src":P,"dst":P,"box":[x,y,w,h],"scale":S,"quality":Q}  -> {"ok":true,"dst":P,...}
@@ -338,6 +340,7 @@ class Watcher:
         self.next_start = 0.0
         self.wait_at: float | None = None
         self.wait_manual = False
+        self.wait_pill = False
 
     # -- idlewatch ----------------------------------------------------------
 
@@ -467,6 +470,7 @@ class Watcher:
             if request.get("wait"):
                 self.wait_at = now
                 self.wait_manual = bool(request.get("manual"))
+                self.wait_pill = request.get("pill") is True
             return self.answer(now)
         if op == "status":
             self.poll_idlewatch(now)
@@ -482,7 +486,8 @@ class Watcher:
         waiting = self.wait_at is not None and now - self.wait_at < WAIT_FRESH_S
         current = self.answer(now)
         remaining = current["remaining"] if current.get("ok") else 0.0
-        for message in self.pill_tracker.step(remaining=remaining, waiting=waiting, manual=self.wait_manual):
+        # A run that does not show on the island (a terminal session's, by default) gets no countdown.
+        for message in self.pill_tracker.step(remaining=remaining, waiting=waiting and self.wait_pill, manual=self.wait_manual):
             self.pill(message)
 
 

@@ -17,6 +17,8 @@
  * format ffmpeg reads, resampled to 16 kHz). Recording ends at the first pause after the speech
  * (Silero VAD: `--silence-ms` of quiet), at `--max-ms`, when nothing is said for `--no-speech-ms`,
  * or when the process gets SIGUSR1 (`kde-agent talk` pressed again). Then the whole take is transcribed.
+ * The microphone opens before the models load, and the frames wait in a queue: "listening" means the
+ * microphone is recording, and nothing said while the models load is lost.
  *
  * Output: one JSON object per line on stdout:
  *   {"event":"loading"} {"event":"listening"} {"event":"speech"} {"event":"transcribing"}
@@ -243,84 +245,92 @@ async function runWav(options, state) {
   return { pcm: pcm.subarray(0, Math.min(pcm.length, index * FRAME)), end };
 }
 
-async function runMicrophone(options, state, npmRoot) {
+/**
+ * The microphone, open and recording. It opens before the models load: the frames wait in the queue
+ * until the take reads them, so the start of a sentence is not lost while the models load.
+ */
+async function openMicrophone(npmRoot) {
   const recorderModule = await importPiVoiceModule(npmRoot, "@handy-computer", "recorder", "index.js");
-  const queued = [];
-  let failure = null;
-  const recorder = await recorderModule.Recorder.open({
+  const mic = { queued: [], failure: null, recorder: null };
+  mic.recorder = await recorderModule.Recorder.open({
     sampleRate: SAMPLE_RATE,
     channels: "mono",
     framesPerChunk: FRAME,
-    onChunk: ({ samples }) => queued.push(samples),
+    onChunk: ({ samples }) => mic.queued.push(samples),
     onFailure: (error) => {
-      failure = error;
+      mic.failure = error;
     },
   });
-  try {
-    recorder.start();
-    emit({ event: "listening" });
-    const nextFrame = async () => {
-      for (;;) {
-        if (failure) throw failure;
-        if (queued.length > 0) return queued.shift();
-        if (control.stopRequested) return null;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-    };
-    const end = await listenToFrames(state.vad, state.endpointer, nextFrame, () => control.stopRequested);
-    const recording = await recorder.stop();
-    return { pcm: recording.samples, end };
-  } finally {
-    await recorder.close().catch(() => undefined);
-  }
+  mic.recorder.start();
+  return mic;
+}
+
+/** The take from an open microphone: frames to the VAD until the pause (or SIGUSR1), then the whole recording. */
+async function takeFromMicrophone(mic, state) {
+  const nextFrame = async () => {
+    for (;;) {
+      if (mic.failure) throw mic.failure;
+      if (mic.queued.length > 0) return mic.queued.shift();
+      if (control.stopRequested) return null;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  const end = await listenToFrames(state.vad, state.endpointer, nextFrame, () => control.stopRequested);
+  const recording = await mic.recorder.stop();
+  return { pcm: recording.samples, end };
 }
 
 export async function main(argv = process.argv.slice(2)) {
   const options = parseArgs(argv);
   emit({ event: "loading" });
-  const tc = await importPiVoiceModule(options.npmRoot, "transcribe-cpp", "dist", "index.js");
-  tc.setLogHandler?.((level, message) => {
-    if (level >= 2) process.stderr.write(`transcribe-cpp: ${message}\n`);
-  });
-  const cpu = tc.getAvailableBackends().find((device) => device.deviceType === "cpu");
-  if (!cpu) throw new Error("no CPU backend is available for transcribe-cpp");
-  const asr = await tc.TranscribeModel.load(options.model, { device: cpu });
-  const vadModel = await tc.TranscribeModel.load(options.vad, { device: cpu });
-  const vad = vadModel.createVadSession({ nThreads: 1 });
-  const supported = options.languages.filter((code) => asr.capabilities.languages.includes(code));
-  const policy = languagePolicy({
-    language: options.language,
-    supportsNativeDetection: options.nativeDetect,
-    supported,
-    hasDetector: options.langid !== "",
-  });
-  if (policy.kind === "fixed" && !asr.capabilities.languages.includes(policy.language)) {
-    throw new Error(`language ${policy.language} is not supported by this model`);
-  }
-  const langid = policy.kind === "detect" ? await tc.TranscribeModel.load(options.langid, { device: cpu }) : null;
+  // The microphone opens first, so "listening" is true at once. The models load while it records.
+  const mic = options.wav ? null : await openMicrophone(options.npmRoot);
+  if (mic) emit({ event: "listening" });
+  try {
+    const tc = await importPiVoiceModule(options.npmRoot, "transcribe-cpp", "dist", "index.js");
+    tc.setLogHandler?.((level, message) => {
+      if (level >= 2) process.stderr.write(`transcribe-cpp: ${message}\n`);
+    });
+    const cpu = tc.getAvailableBackends().find((device) => device.deviceType === "cpu");
+    if (!cpu) throw new Error("no CPU backend is available for transcribe-cpp");
+    const asr = await tc.TranscribeModel.load(options.model, { device: cpu });
+    const vadModel = await tc.TranscribeModel.load(options.vad, { device: cpu });
+    const vad = vadModel.createVadSession({ nThreads: 1 });
+    const supported = options.languages.filter((code) => asr.capabilities.languages.includes(code));
+    const policy = languagePolicy({
+      language: options.language,
+      supportsNativeDetection: options.nativeDetect,
+      supported,
+      hasDetector: options.langid !== "",
+    });
+    if (policy.kind === "fixed" && !asr.capabilities.languages.includes(policy.language)) {
+      throw new Error(`language ${policy.language} is not supported by this model`);
+    }
+    const langid = policy.kind === "detect" ? await tc.TranscribeModel.load(options.langid, { device: cpu }) : null;
 
-  const state = {
-    vad,
-    endpointer: new Endpointer({ silenceMs: options.silenceMs, noSpeechMs: options.noSpeechMs, maxMs: options.maxMs }),
-  };
+    const state = {
+      vad,
+      endpointer: new Endpointer({ silenceMs: options.silenceMs, noSpeechMs: options.noSpeechMs, maxMs: options.maxMs }),
+    };
 
-  const taken = options.wav
-    ? await runWav(options, state)
-    : await runMicrophone(options, state, options.npmRoot);
-  const seconds = taken.pcm.length / SAMPLE_RATE;
-  if (taken.end === "no-speech" || taken.pcm.length === 0) {
-    emit({ event: "done", text: "", language: "", seconds, end: taken.end });
+    const taken = mic ? await takeFromMicrophone(mic, state) : await runWav(options, state);
+    const seconds = taken.pcm.length / SAMPLE_RATE;
+    if (taken.end === "no-speech" || taken.pcm.length === 0) {
+      emit({ event: "done", text: "", language: "", seconds, end: taken.end });
+      vad.dispose();
+      return 0;
+    }
+    let language;
+    if (policy.kind === "fixed") language = policy.language;
+    else if (policy.kind === "detect") language = await detectLanguage(langid, taken.pcm, policy.languages, "the take");
+    emit({ event: "transcribing" });
+    const { text, language: spoken } = await transcribe(asr, taken.pcm, language, options.threads);
+    emit({ event: "done", text, language: language ?? spoken, seconds, end: taken.end });
     vad.dispose();
     return 0;
+  } finally {
+    if (mic) await mic.recorder.close().catch(() => undefined);
   }
-  let language;
-  if (policy.kind === "fixed") language = policy.language;
-  else if (policy.kind === "detect") language = await detectLanguage(langid, taken.pcm, policy.languages, "the take");
-  emit({ event: "transcribing" });
-  const { text, language: spoken } = await transcribe(asr, taken.pcm, language, options.threads);
-  emit({ event: "done", text, language: language ?? spoken, seconds, end: taken.end });
-  vad.dispose();
-  return 0;
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

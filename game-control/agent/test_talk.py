@@ -138,6 +138,19 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(events[-1]["end"], "stopped")
         session.close()
 
+    def test_a_stop_before_the_first_event_is_held_and_sent_with_it(self):
+        # A quick second press: the engine has not installed its signal handler yet. The stop waits for its first event.
+        session = self.session("hang", text="2+2")
+        session.start(time.monotonic())
+        self.assertFalse(session.ready)
+        self.assertTrue(session.stop())
+        self.assertFalse(session.stop(), "a second stop is not sent again")
+        events = self.read_until(session, {"done"})
+        self.assertEqual(events[-1]["text"], "2+2")
+        self.assertEqual(events[-1]["end"], "stopped")
+        self.assertTrue(session.ready)
+        session.close()
+
     def test_the_engine_gets_its_argv_and_the_log_keeps_its_errors(self):
         argv_log = os.path.join(self.root, "argv.log")
         env = dict(os.environ, FAKE_TALK_MODE="text", FAKE_TALK_LOG=argv_log)

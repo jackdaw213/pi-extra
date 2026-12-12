@@ -427,7 +427,7 @@ describe("desktop_script on the real REPL", { skip: realReady ? false : "compute
  * script; `prelude(windows)` runs the prelude again, as a later call does, with
  * a new allow-list.
  */
-function runtime(api, { guard = true, windows = ["KCalc"], limitMs, channel, logs = [] } = {}) {
+function runtime(api, { guard = true, windows = ["KCalc"], limitMs, channel, logs = [], pillShown } = {}) {
 	const sandbox = createContext({
 		desktop: api,
 		cua: api,
@@ -437,11 +437,11 @@ function runtime(api, { guard = true, windows = ["KCalc"], limitMs, channel, log
 		...(channel ? { __gcChannel: channel } : {}),
 	});
 	const limit = limitMs ?? undefined;
-	runInContext(buildPrelude(guard, windows, limit, SHOTS), sandbox);
+	runInContext(buildPrelude(guard, windows, limit, SHOTS, pillShown), sandbox);
 	return {
 		logs,
 		run: (code) => runInContext(`(async () => { ${code} })()`, sandbox),
-		prelude: (next, withGuard = guard) => runInContext(buildPrelude(withGuard, next, limit, SHOTS), sandbox),
+		prelude: (next, withGuard = guard) => runInContext(buildPrelude(withGuard, next, limit, SHOTS, pillShown), sandbox),
 	};
 }
 
@@ -812,6 +812,17 @@ describe("prelude: takeover pause, focus and spans", () => {
 	}
 
 	const KC_TARGET = `await desktop.call('get_app_state', { window_id: ${KCALC.window_id} });`;
+
+	test("the countdown reaches the island only for an agent run or GAME_CONTROL_PILL=on (terminal runs: never)", async () => {
+		const terminal = fakeChannel();
+		const fakeT = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		await runtime(fakeT.desktop, { windows: LIST, channel: terminal, pillShown: false }).run(`${KC_TARGET} await desktop.hotkey(['Shift']);`);
+		assert.equal(terminal.calls.queries[0].pill, false, "a terminal run sends no countdown to the pill");
+		const agent = fakeChannel();
+		const fakeA = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		await runtime(fakeA.desktop, { windows: LIST, channel: agent, pillShown: true }).run(`${KC_TARGET} await desktop.hotkey(['Shift']);`);
+		assert.equal(agent.calls.queries[0].pill, true, "the agent's run shows its countdown on the pill");
+	});
 
 	test("with nothing to wait for: one check (no heartbeat), the input, then one span", async () => {
 		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });

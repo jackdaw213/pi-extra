@@ -22,10 +22,12 @@ def card(n, **extra):
 
 
 class ProtocolTests(unittest.TestCase):
-    def test_the_pill_kinds_include_the_guide_and_listening_is_not_a_state(self):
+    def test_the_pill_kinds_include_the_guide_and_the_voice_states(self):
         self.assertIn("cards", PILL_KINDS)
         self.assertIn("pip", PILL_KINDS)
-        self.assertNotIn("listening", PILL_STATES, "the pill's scene is not changed for the voice input")
+        # kde-agent talk has its own states (listening, hearing, transcribing): the island shows them.
+        for state in ("listening", "hearing", "transcribing"):
+            self.assertIn(state, PILL_STATES)
 
     def test_cards_show_keeps_the_numbered_items(self):
         message = parse_pill(datagram({"kind": "cards", "state": "show", "items": [card(1), card(2)]}))

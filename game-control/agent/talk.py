@@ -172,6 +172,8 @@ class TalkSession:
         self.eof = False
         self.ended = False
         self.stop_sent = False
+        # The engine's first event means its signal handler is in place. A stop before that is sent with the event.
+        self.ready = False
         self.started_at = 0.0
 
     def start(self, now: float) -> None:
@@ -230,13 +232,26 @@ class TalkSession:
                 continue
             if isinstance(value, dict):
                 events.append(value)
+        if events and not self.ready:
+            self.ready = True
+            if self.stop_sent:
+                self._signal()
         return events
 
     def stop(self) -> bool:
-        """End the take now (SIGUSR1): the engine transcribes what it has. False when it is not running."""
+        """End the take now (SIGUSR1): the engine transcribes what it has. False when it is not running.
+
+        A press before the engine's first event is held and sent with that event: a signal that comes
+        earlier would reach a process without the handler (the default action ends it).
+        """
         if not self.running() or self.stop_sent:
             return False
         self.stop_sent = True
+        if not self.ready:
+            return True
+        return self._signal()
+
+    def _signal(self) -> bool:
         try:
             os.kill(self.proc.pid, signal.SIGUSR1)
         except OSError:

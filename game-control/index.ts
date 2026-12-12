@@ -60,6 +60,9 @@
  * See takeover-setup.ts and the README section "Takeover pause".
  * Part 4: the status pill (pill.ts). Pi's thinking, tool steps and the desktop
  * script log feed the overlay's pill; its Stop and Pause buttons come back here.
+ * Off by default in a terminal session: a terminal Pi does not drive the island or
+ * take pill-events.sock over. Set GAME_CONTROL_PILL=on to turn it on for one session.
+ * The overlay still runs as the computer-use-linux indicator (cursor and halo).
  *
  * Part 5: the KDE agent (GAME_CONTROL_AGENT=1, set by game-control/agent/agentd.py). The daemon
  * owns the pill then: it feeds pill.sock from the RPC events and takes the clicks and the ask
@@ -76,7 +79,7 @@ import { Type } from "typebox";
 import { registerDesktopScript, setOperatorPause } from "./desktop-script.ts";
 import type { WatchStatus } from "./desktop-script.ts";
 import { buildIdlewatch, ensureTakeoverWatch, findNode, isExecutable, nodeReplScript, writeNodeRepl } from "./takeover-setup.ts";
-import { registerPill } from "./pill.ts";
+import { agentMode, registerPill } from "./pill.ts";
 
 const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "game-control");
 const BIN_DIR = join(CACHE_DIR, "bin");
@@ -337,17 +340,15 @@ export function setupTakeover(): TakeoverSetup {
 	return { nodeRepl, ensureWatch };
 }
 
-/** True in the KDE agent: the agent daemon sets GAME_CONTROL_AGENT=1 for its Pi process. */
-export function agentMode(env: NodeJS.ProcessEnv = process.env): boolean {
-	return env.GAME_CONTROL_AGENT === "1";
-}
+export { agentMode };
 
 /**
- * Whether this extension starts the pill bridge. Off with the overlay off, and in the KDE agent,
- * where the daemon feeds the pill (see Part 5 above).
+ * Whether this extension starts the pill bridge. Off by default: a terminal session needs
+ * GAME_CONTROL_PILL=on. Never in the KDE agent, where the daemon feeds the pill (Part 5 above),
+ * and never with the overlay off.
  */
 export function pillEnabled(env: NodeJS.ProcessEnv, overlay: string | null): boolean {
-	return overlay !== null && !agentMode(env);
+	return overlay !== null && env.GAME_CONTROL_PILL === "on" && !agentMode(env);
 }
 
 export default function (pi: ExtensionAPI) {

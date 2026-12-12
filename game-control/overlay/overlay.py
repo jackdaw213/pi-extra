@@ -16,7 +16,11 @@ ten idle minutes. One instance runs per session (lock file).
 
 Run it with no arguments. It needs a Wayland session with wlr-layer-shell (KDE Plasma, sway,
 wlroots). The launcher sets COMPUTER_USE_LINUX_INDICATOR_BIN to bin/computer-use-linux-indicator
-(this folder), and the Pi extension starts it for the pill (pill_bridge.py).
+(this folder). The pill comes from the KDE agent's daemon, or from a terminal Pi session with
+GAME_CONTROL_PILL=on (pill_bridge.py).
+
+The ask field under the island (ask.py) opens when the pointer is on the island, and it takes the
+keyboard only after a click on it.
 
 The sockets are bound first, before Qt loads, so a sender never waits for the windows. SIGTERM,
 SIGINT and SIGHUP end the loop cleanly and remove the socket files. The Qt platform theme is
@@ -45,7 +49,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from ask import AskPanel  # noqa: E402
+from ask import FIELD, ISLAND, AskPanel  # noqa: E402
 from capture import CaptureGate  # noqa: E402
 from panel import TopOffset, config_home, island_top  # noqa: E402
 from paths import (  # noqa: E402
@@ -309,6 +313,9 @@ class Bridge:
         island_close: Optional[Callable[[], None]] = None,
         island_toggle: Optional[Callable[[], None]] = None,
         island_stop: Optional[Callable[[], None]] = None,
+        ask_hover: Optional[Callable[[bool], None]] = None,
+        ask_focus: Optional[Callable[[], None]] = None,
+        ask_has_text: Optional[Callable[[bool], None]] = None,
     ) -> None:
         from PySide6.QtCore import QObject, Slot
 
@@ -352,6 +359,21 @@ class Bridge:
                 if ask_touch is not None:
                     ask_touch()
 
+            @Slot(bool)
+            def askHover(self, hovered: bool) -> None:  # noqa: N802 (QML name)
+                if ask_hover is not None:
+                    ask_hover(hovered)
+
+            @Slot()
+            def askFocus(self) -> None:  # noqa: N802 (QML name)
+                if ask_focus is not None:
+                    ask_focus()
+
+            @Slot(bool)
+            def askHasText(self, has_text: bool) -> None:  # noqa: N802 (QML name)
+                if ask_has_text is not None:
+                    ask_has_text(has_text)
+
         self.qobject = _Bridge()
 
 
@@ -379,6 +401,9 @@ class Overlay:
         self.top = TopOffset(lambda: island_top(os.environ, self.config))
         self.top.refresh(self.clock())
         self.ask = AskPanel(self.clock)
+        # Whether the pointer is on the island (QML reports it). The island's open state follows it: see _hold_island.
+        self._island_pointer = False
+        self._island_want = False
         self.blur = BlurBehind(self.log, session_ok=self.blur_session_ok)
         self.blur.check()
         # The windows' input and blur regions (rounded outlines in window coordinates), set per frame.
@@ -415,6 +440,9 @@ class Overlay:
             self.island_close,
             self.island_toggle,
             self.island_stop,
+            ask_hover=self.ask_hover,
+            ask_focus=self.ask_focus,
+            ask_has_text=self.ask_has_text,
         )
         self.engine.rootContext().setContextProperty("overlay", self.bridge.qobject)
         self.sprites = make_sprite_provider()
@@ -474,6 +502,21 @@ class Overlay:
         """A key in the ask field: the field's idle timer starts again."""
         self.ask.touch(self.clock())
 
+    def ask_hover(self, hovered: bool) -> None:
+        """The pointer entered or left the field. Leaving it closes the field unless it has text or the keyboard."""
+        self.ask.hover(FIELD, hovered, self.clock())
+        self._hold_island(self.clock())
+        self.kick()
+
+    def ask_focus(self) -> None:
+        """The operator clicked the field: it takes the keyboard (Enter, Esc or the idle timeout gives it back)."""
+        self.ask.focus(self.clock())
+        self.kick()
+
+    def ask_has_text(self, has_text: bool) -> None:
+        self.ask.set_text(has_text, self.clock())
+        self.kick()
+
     def ask_dismiss(self) -> None:
         """Esc in the ask field: hide it and tell the agent it is closed."""
         self.ask.dismissed()
@@ -481,9 +524,31 @@ class Overlay:
         self.kick()
 
     def island_hover(self, hovered: bool) -> None:
-        """The pointer entered or left the island (its rectangle only)."""
-        self.island.set_hover(hovered, self.clock())
+        """The pointer entered or left the island (its rectangle only).
+
+        Entering it opens the field under it, unless the agent works. The island stays open while a field the
+        pointer opened is up, so the field does not move away from the pointer.
+        """
+        now = self.clock()
+        self._island_pointer = hovered
+        self.ask.hover(ISLAND, hovered, now, may_open=hovered and not self.island.working)
+        self._hold_island(now)
         self.kick()
+
+    def _hold_island(self, now: float) -> None:
+        """The island is open while the pointer is on it, or the pointer opened its field. Applied only when
+        that changes, so a close mark (close_answer) is not undone every frame."""
+        want = self._island_pointer or (self.ask.visible and self.ask.opened_by_hover)
+        if want != self._island_want:
+            self._island_want = want
+            self.island.set_hover(want, now)
+
+    def _forget_island_pointer(self, now: float) -> None:
+        """The island's window is gone: no leave event will come, so the pointer is not on it any more."""
+        if self._island_pointer:
+            self._island_pointer = False
+            self.ask.hover(ISLAND, False, now)
+        self._hold_island(now)
 
     def island_close(self) -> None:
         """The close mark: the answer closes into the idle line."""
@@ -581,9 +646,13 @@ class Overlay:
         now = self.clock()
         self.top.refresh(now)
         self.indicator.tick(now)
+        if self._island_pointer and not any(key[0] == "island" for key in self.surfaces.live):
+            self._forget_island_pointer(now)
         self.island.tick(now, now - self.last_render)
-        if self.ask.tick(now) == "edit-expired":
+        if self.ask.tick(now) is not None:
+            # The field closed itself (idle, or nothing holds it): the agent is told it is closed.
             self._send_event(encode_ask_hide())
+        self._hold_island(now)
         self.cards.tick(now)
         self.last_render = now
         if self.gate.suspended:

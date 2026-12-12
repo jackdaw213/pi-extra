@@ -10,7 +10,7 @@ What it does:
   It also opens the ask panel with the question and the answer.
 - Takes asks and clicks from the pill (pill-events.sock): ask, ask_hide, stop, pause, resume.
 - Takes commands from the CLI (kde-agent, on agent.sock, one JSON line per request):
-  ask, toggle, stop, new, status, ping, quit.
+  talk (the one shortcut), ask, toggle (for scripts), stop, new, status, ping, quit.
 
 Files in the pill directory (GAME_CONTROL_PILL_DIR, default /tmp/game-control, mode 0700):
 agent.sock (commands), pill-events.sock (clicks), pill.sock (the overlay listens here, not us),
@@ -68,6 +68,9 @@ ANSWER_CHARS = 20_000
 BIN_DIR = os.path.normpath(os.path.join(HERE, "bin"))
 TALK_WAIT_S = 120.0
 TALK_KILL_S = 10.0
+# The island's hints (one line each). The pill shows them as a step, so the operator sees why nothing started.
+STILL_WORKING = "Still working. Click Stop to cancel."
+STILL_LISTENING = "Still listening. Press talk again to end the take."
 
 STATE_DIR_ENV = "GAME_CONTROL_STATE_DIR"
 PILL_DIR_ENV = "GAME_CONTROL_PILL_DIR"
@@ -260,6 +263,13 @@ class Agent:
             if reply:
                 reply.reply({"ok": False, "error": "the question is empty"})
             return
+        if self.talk is not None:
+            # A typed question while the microphone records: the take is the question, so this one waits.
+            if reply:
+                reply.reply({"ok": False, "error": "the take is still on: wait, or run kde-agent talk to end it"})
+            else:
+                self.note(STILL_LISTENING)
+            return
         if self.run is not None:
             message = "the agent is still answering: wait, or run kde-agent stop"
             if reply:
@@ -433,12 +443,17 @@ class Agent:
     # -- voice, speech, cards, picture-in-picture ----------------------------
 
     def handle_talk_command(self, request: dict[str, Any], conn: Conn) -> None:
-        """`kde-agent talk`: start a take, or end the one running (a second press)."""
+        """`kde-agent talk` (the one shortcut): start a take, end the one running (a second press), or say why not.
+
+        Idle: the take starts at once and the island says Listening. Recording: the take ends now and is
+        kept (it is transcribed and asked). Answering: nothing new starts; the island says so.
+        """
         if self.talk is not None:
             ended = self.talk.stop()
             conn.reply({"ok": True, "talk": "stopping" if ended else "already stopping"})
             return
         if self.run is not None:
+            self.note(STILL_WORKING)
             conn.reply({"ok": False, "error": "the agent is still answering: wait, or run kde-agent stop"})
             return
         wav = request.get("wav")
@@ -448,7 +463,9 @@ class Agent:
         if wav is None:
             problems = self.talk_check(self.env)
             if problems:
-                conn.reply({"ok": False, "error": "; ".join(problems)})
+                message = "; ".join(problems)
+                self.pill_send("status", state="error", text=message)
+                conn.reply({"ok": False, "error": message})
                 return
         elif not os.path.isfile(wav):
             conn.reply({"ok": False, "error": f"no such file: {wav}"})
@@ -465,8 +482,10 @@ class Agent:
         self.talk_deadline = time.monotonic() + TALK_WAIT_S
         self.talk_kill_deadline = None
         self.log(f"talk started, pid {session.pid}{' (wav ' + wav + ')' if wav else ''}")
-        self.pill_send("status", state="acting")
-        self.pill_send("step", text="Listening. Pause when you are done, or run kde-agent talk again.")
+        # The take is the question now: an open ask field would only refuse typing, so it closes.
+        self.field_open = False
+        self.pill_send("ask", state="close")
+        self.pill_send("status", state="listening")
 
     def read_talk(self) -> None:
         """The talk engine's events: speech heard, the take's text (then the question goes to the agent), or an error."""
@@ -483,9 +502,9 @@ class Agent:
     def handle_talk_event(self, event: dict[str, Any]) -> None:
         name = event.get("event")
         if name == "speech":
-            self.pill_send("step", text="Hearing you")
+            self.pill_send("status", state="hearing")
         elif name == "transcribing":
-            self.pill_send("step", text="Transcribing")
+            self.pill_send("status", state="transcribing")
         elif name == "done":
             text = event.get("text") if isinstance(event.get("text"), str) else ""
             self.finish_talk()

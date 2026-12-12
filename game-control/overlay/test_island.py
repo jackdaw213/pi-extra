@@ -333,6 +333,55 @@ class ExpandedTests(IslandTestCase):
         self.assertFalse(self.frame().active)
 
 
+class VoiceStateTests(IslandTestCase):
+    """kde-agent talk's states: Listening, Hearing you, Munching. They are not run states: no buttons."""
+
+    def test_listening_shows_listening_at_once_and_is_busy(self) -> None:
+        self.status("listening")
+        self.run_frames(FADE_IN)
+        frame = self.frame()
+        self.assertEqual(frame.mode, LINE)
+        self.assertEqual(frame.headline, "Listening\u2026")
+        self.assertTrue(frame.bold)
+        self.assertTrue(self.island.working)
+        self.assertFalse(frame.active, "a take has no stop or pause button")
+
+    def test_hearing_and_munching_replace_the_listening_word(self) -> None:
+        self.status("listening")
+        self.status("hearing")
+        self.assertEqual(self.frame().headline, "Hearing you\u2026")
+        self.status("transcribing")
+        self.assertEqual(self.frame().headline, "Munching\u2026")
+        self.assertTrue(self.island.working)
+
+    def test_a_take_ignores_the_steps_of_the_line(self) -> None:
+        self.status("listening")
+        self.step("Open Dolphin")
+        self.status("transcribing")
+        self.assertEqual(self.frame().headline, "Munching\u2026", "the state word is the headline while a take is on")
+
+    def test_a_take_after_an_answer_starts_clean(self) -> None:
+        self.status("thinking")
+        self.step("Open Dolphin")
+        self.send("text", text="Four.")
+        self.status("done")
+        self.assertEqual(self.island._mode(), ANSWER)
+        self.status("listening")
+        self.assertEqual(self.island.phase, LINE)
+        self.assertEqual(self.island.answer, "", "the last answer is gone with the new take")
+        self.assertEqual(self.island.steps, [])
+
+    def test_a_take_that_stops_claiming_work_goes_idle(self) -> None:
+        self.status("listening")
+        self.clock.advance(PILL_STALE + 1)
+        self.run_frames(0.1)
+        self.assertFalse(self.island.working)
+
+    def test_the_wire_accepts_the_voice_states(self) -> None:
+        for state in ("listening", "hearing", "transcribing"):
+            self.assertEqual(parse_pill(json.dumps({"kind": "status", "state": state}).encode()).state, state)
+
+
 class ShapeTests(IslandTestCase):
     def test_a_shape_change_animates_in_about_200_ms_with_ease_out(self) -> None:
         shape = Shape(640.0, 36.0)

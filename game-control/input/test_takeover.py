@@ -317,10 +317,10 @@ class WatcherLogicTests(TempState):
         self.feed(w, "1000.5 input", 1000.5)
         self.feed(w, "1000.7 idle", 1000.7)  # the operator stops at 1000.5
         clock.now = 1001.0
-        w.handle({"op": "check", "wait": True}, 1001.0)
+        w.handle({"op": "check", "wait": True, "pill": True}, 1001.0)
         w.tick(1001.0)
         self.assertEqual(sent, [takeover_message(5)])  # 4.5 s left: 5 on the pill
-        w.handle({"op": "check", "wait": True}, 1002.0)
+        w.handle({"op": "check", "wait": True, "pill": True}, 1002.0)
         w.tick(1002.0)
         self.assertEqual(sent[-1], takeover_message(4))  # 3.5 s left
 
@@ -329,11 +329,22 @@ class WatcherLogicTests(TempState):
         self.feed(w, "1000.5 input", 1000.5)
         self.feed(w, "1000.7 idle", 1000.7)  # last input 1000.5, no more
         for t in [1001.0, 1002.0, 1003.0, 1004.0, 1005.6, 1005.7]:
-            w.handle({"op": "check", "wait": True}, t)
+            w.handle({"op": "check", "wait": True, "pill": True}, t)
             w.tick(t)
         self.assertEqual(sent[-1], ACTING_MESSAGE)
         self.assertEqual([m["seconds"] for m in sent if m.get("kind") == "takeover"], [5, 4, 3, 2])
         self.assertEqual(sent.count(ACTING_MESSAGE), 1)
+
+    def test_a_run_that_does_not_show_on_the_island_sends_no_countdown(self) -> None:
+        # A terminal session's run (no pill flag): the watcher still pauses the run, but tells the island nothing.
+        w, _clock, sent = self.make()
+        self.feed(w, "1000.5 input", 1000.5)
+        self.feed(w, "1000.7 idle", 1000.7)
+        for t in [1001.0, 1002.0, 1005.6, 1005.7]:
+            w.handle({"op": "check", "wait": True}, t)
+            w.tick(t)
+        self.assertEqual(sent, [])
+        self.assertEqual(w.answer(1001.0)["remaining"] > 0, True, "the pause itself still holds the run")
 
     def test_manual_pause_sends_no_countdown(self) -> None:
         w, _clock, sent = self.make()

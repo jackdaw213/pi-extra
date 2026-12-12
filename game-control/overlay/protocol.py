@@ -18,8 +18,10 @@ Pill (shared contract, game-control/PLAN-desktop-agent.md):
 KDE agent (game-control/agent): one more kind, "ask", for the ask panel under the pill:
   {"kind": "ask", "state": "open" | "answer" | "close", "text": <question>}
   and the answer text in {"kind": "text"} messages. Out, to pill-events.sock:
-  {"event": "ask", "text": <question>} (Enter) and {"event": "ask_hide"} (Esc).
-  Voice input (kde-agent talk) shows as status "acting" with a step line "Listening ...".
+  {"event": "ask", "text": <question>} (Enter) and {"event": "ask_hide"} (Esc, or the field closed by
+  itself: idle, or the pointer left it with nothing in it).
+  Voice input (kde-agent talk) shows its own states: "listening" (the microphone records), "hearing"
+  (speech is heard) and "transcribing" (the take is transcribed). They are not run states: no buttons.
 
 Guide (WP3b): the result cards and the picture-in-picture player.
   {"kind": "cards", "state": "show", "items": [{"n", "title", "channel", "duration", "thumb"}, ...]}
@@ -61,7 +63,7 @@ PILL_EVENTS_SOCKET_NAME = "pill-events.sock"
 
 MAX_DATAGRAM = 16_384
 PILL_KINDS = ("status", "thinking", "text", "step", "takeover", "clear", "ask", "cards", "pip")
-PILL_STATES = ("idle", "thinking", "acting", "paused", "done", "error", "stopped")
+PILL_STATES = ("idle", "thinking", "acting", "paused", "done", "error", "stopped", "listening", "hearing", "transcribing")
 CARDS_STATES = ("show", "hide")
 PIP_STATES = ("play", "pause", "resume", "close", "corner")
 CORNERS = ("tl", "tr", "bl", "br")

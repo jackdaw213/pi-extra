@@ -592,6 +592,53 @@ describe("one pill per process: a subagent's session never owns it", () => {
 	});
 });
 
+describe("the pill is off by default in a terminal session (GAME_CONTROL_PILL)", () => {
+	test("with GAME_CONTROL_PILL unset, a terminal session starts no bridge and does not take the pill over", async () => {
+		const { pillEnabled } = await import("../index.ts");
+		const enabled = pillEnabled({}, "/opt/gc/overlay/overlay-indicator");
+		assert.equal(enabled, false);
+		freePillSlot();
+		const { children, spawnFn } = recordingSpawn();
+		const pi = fakePi();
+		const controller = registerPill(pi, {
+			bridge: BRIDGE,
+			enabled,
+			python: "python3",
+			spawnFn,
+			host: { resetDesktop: () => undefined, setPause: () => undefined },
+		});
+		await pi.emit("session_start", {}, sessionCtx("terminal"));
+		await pi.emit("agent_start", {}, sessionCtx("terminal"));
+		await pi.emit("tool_execution_start", { toolName: "bash", args: { command: "ls" } }, sessionCtx("terminal"));
+		await pi.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "hi" } });
+		controller.step("desktop_script: KCalc: 6");
+		controller.takeover(3);
+		assert.equal(children.length, 0, "no bridge: pill-events.sock is not taken over and nothing reaches the island");
+		assert.equal(globalThis[PILL_OWNER_KEY], undefined, "the slot stays free for the KDE agent's daemon");
+		controller.dispose();
+	});
+
+	test("with GAME_CONTROL_PILL=on the terminal session drives the pill", async () => {
+		const { pillEnabled } = await import("../index.ts");
+		const enabled = pillEnabled({ GAME_CONTROL_PILL: "on" }, "/opt/gc/overlay/overlay-indicator");
+		assert.equal(enabled, true);
+		freePillSlot();
+		const { children, spawnFn } = recordingSpawn();
+		const pi = fakePi();
+		const controller = registerPill(pi, {
+			bridge: BRIDGE,
+			enabled,
+			python: "python3",
+			spawnFn,
+			host: { resetDesktop: () => undefined, setPause: () => undefined },
+		});
+		await pi.emit("agent_start", {}, sessionCtx("terminal"));
+		assert.equal(children.length, 1);
+		assert.equal(sentLines(children).at(0).kind, "clear");
+		controller.dispose();
+	});
+});
+
 describe("operator pause (the Pause button) refuses desktop_script before any REPL starts", () => {
 	test("paused: the run is refused; resumed: the pause is gone", async () => {
 		const pi = fakePi();

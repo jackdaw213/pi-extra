@@ -32,6 +32,7 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { helperLines } from "./desktop-helpers.ts";
+import { islandWanted } from "./pill.ts";
 
 /** The typebox builder, passed in by index.ts so this module imports no runtime deps. */
 type TypeBox = typeof import("typebox").Type;
@@ -141,7 +142,7 @@ const GATE_LINES = [
 	"const judgeId = async (wid) => { const res = await st.origCall('list_windows', {}); const w = ((res && res.windows) || []).find((x) => x.window_id === wid); if (!w) throw notListed('window ' + wid + ' is not on the desktop'); judge(w); return w; };",
 	"const gate = async (tool, args) => { const a = args && typeof args === 'object' ? args : {}; const has = a.window_id !== undefined && a.window_id !== null; if (READ.has(tool)) { if (has) st.lastTarget = a.window_id; return; } if (!INPUT.has(tool)) throw new Error('tool not allowed in desktop_script: ' + String(tool)); if (!Array.isArray(st.allow) || st.allow.length === 0) throw notListed(String(tool)); if (has) { await judgeId(a.window_id); st.lastTarget = a.window_id; return; } if (TARGET.some((k) => a[k] !== undefined && a[k] !== null)) throw notListed(String(tool) + ' needs a window_id'); if (st.lastTarget === null || st.lastTarget === undefined) throw new Error(" + JSON.stringify(TOP_HINT) + "); await judgeId(st.lastTarget); };",
 	"const gcNote = (msg) => { if (!st.noted) { st.noted = true; console.log(msg); } };",
-	"st.gcPause = async () => { const ch = st.channel; if (!ch) { gcNote(" + JSON.stringify(NO_CHANNEL_NOTE) + "); return; } let heartbeat = false; for (;;) { const manual = ch.paused(); let reply; try { reply = await ch.query({ op: 'check', wait: heartbeat, manual }); } catch (err) { reply = { ok: false, error: String((err && err.message) || err) }; } if (!reply || typeof reply !== 'object') reply = { ok: false, error: 'bad reply' }; if (reply.ok === false) gcNote('takeover pause unavailable: ' + String(reply.error || 'no answer')); const takeover = reply.ok !== false && reply.remaining > 0; if (!manual && !takeover) return; if (Date.now() >= st.deadline) throw new Error('paused by the user; run the script again'); heartbeat = true; await sleep(200); } };",
+	"st.gcPause = async () => { const ch = st.channel; if (!ch) { gcNote(" + JSON.stringify(NO_CHANNEL_NOTE) + "); return; } let heartbeat = false; for (;;) { const manual = ch.paused(); let reply; try { reply = await ch.query({ op: 'check', wait: heartbeat, manual, pill: !!st.pillShown }); } catch (err) { reply = { ok: false, error: String((err && err.message) || err) }; } if (!reply || typeof reply !== 'object') reply = { ok: false, error: 'bad reply' }; if (reply.ok === false) gcNote('takeover pause unavailable: ' + String(reply.error || 'no answer')); const takeover = reply.ok !== false && reply.remaining > 0; if (!manual && !takeover) return; if (Date.now() >= st.deadline) throw new Error('paused by the user; run the script again'); heartbeat = true; await sleep(200); } };",
 	"st.gcFocus = async (wid) => { const cur = await st.origCall('focused_window', {}); if (cur && cur.focused_window && cur.focused_window.window_id === wid) return; await st.origCall('activate_window', { window_id: wid }); const after = await st.origCall('focused_window', {}); if (!(after && after.focused_window && after.focused_window.window_id === wid)) throw new Error('could not focus the window the script targets (focus not verified); no input sent'); };",
 	"st.inputCall = async (tool, args, options) => { const a = args && typeof args === 'object' ? args : {}; const target = (a.window_id !== undefined && a.window_id !== null) ? a.window_id : st.lastTarget; await st.gcPause(); const began = Date.now() / 1000; try { await st.gcFocus(target); return await st.origCall(tool, args, options); } finally { if (st.channel) st.channel.span(began, Date.now() / 1000); } };",
 	"d.call = async (tool, args, options) => { await gate(tool, args); if (READ.has(tool)) return tool === 'screenshot' ? st.rawShot(args, options) : st.origCall(tool, args, options); return st.inputCall(tool, args, options); };",
@@ -159,7 +160,7 @@ const TERMINAL_LINES = [
 	"d.focused = async () => shield(await origFocused());",
 ];
 
-function guardLines(guardTerminals: boolean, windows: string[], limitMs: number): string[] {
+function guardLines(guardTerminals: boolean, windows: string[], limitMs: number, pillShown: boolean): string[] {
 	return [
 		"const d = g.desktop;",
 		"if (!d || typeof d.window !== 'function' || typeof d.windows !== 'function' || typeof d.focused !== 'function' || typeof d.call !== 'function') throw new Error('desktop API missing: guard not installed');",
@@ -169,6 +170,8 @@ function guardLines(guardTerminals: boolean, windows: string[], limitMs: number)
 		"st.lastTarget = null; st.noted = false;",
 		"st.sent = []; st.sendFile = (file) => { const f = String(file); st.sent.push(f); console.log(" + JSON.stringify(SEND_MARK) + " + f); };",
 		`st.deadline = Date.now() + ${Math.max(0, Math.round(limitMs) - PAUSE_BUDGET_RESERVE_MS)};`,
+		// The takeover countdown goes to the island only for an agent run (or a terminal session with GAME_CONTROL_PILL=on).
+		`st.pillShown = ${pillShown ? "true" : "false"};`,
 		"if (!st.channel && typeof __gcChannel !== 'undefined') st.channel = __gcChannel;",
 		"try { delete globalThis.__gcChannel; } catch (e) { }",
 		`const GUARD_TERM = ${guardTerminals ? "true" : "false"};`,
@@ -194,9 +197,15 @@ function guardLines(guardTerminals: boolean, windows: string[], limitMs: number)
  * The helper library (desktop-helpers.ts) comes after the guard lines, so its input goes
  * through the same allow-list and takeover gate.
  */
-export function buildPrelude(guardTerminals: boolean, windows: string[], limitMs: number = REPL_MAX_MS, shotDir: string = shotDirFor()): string {
+export function buildPrelude(
+	guardTerminals: boolean,
+	windows: string[],
+	limitMs: number = REPL_MAX_MS,
+	shotDir: string = shotDirFor(),
+	pillShown: boolean = islandWanted(),
+): string {
 	const shots = [`const SHOT_DIR = ${JSON.stringify(shotDir)};`];
-	return ";" + [...PRELUDE_CORE, ...guardLines(guardTerminals, windows, limitMs), ...shots, ...helperLines()].join(" ") + " })();";
+	return ";" + [...PRELUDE_CORE, ...guardLines(guardTerminals, windows, limitMs, pillShown), ...shots, ...helperLines()].join(" ") + " })();";
 }
 
 // ---------------------------------------------------------------------------

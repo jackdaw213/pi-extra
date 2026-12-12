@@ -26,7 +26,10 @@ os.environ["GAME_CONTROL_ISLAND_TOP"] = "0"
 os.environ.pop("WAYLAND_DISPLAY", None)
 
 import overlay as ov  # noqa: E402
+from ask import HOVER_LEAVE_S, ISLAND  # noqa: E402
 from scene import ISLAND_GAP  # noqa: E402
+
+QML_ASK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qml", "AskPanel.qml")
 
 
 def pump(app, seconds: float) -> None:
@@ -63,6 +66,7 @@ class AskPanelQtTest(unittest.TestCase):
         self.overlay.ask = ov.AskPanel(self.overlay.clock)
         self.overlay.island = ov.Island(measure=ov.make_measure())
         self.overlay.surfaces.clear()
+        self.overlay.island_hover(False)  # the pointer is not on the island (the offscreen pointer may rest there)
         self.overlay.island.set_hover(False, self.overlay.clock())
         pump(self.app, 0.05)
         self.listener.setblocking(False)
@@ -156,6 +160,117 @@ class AskPanelQtTest(unittest.TestCase):
         self.send_pill({"kind": "ask", "state": "open"})
         self.send_pill({"kind": "ask", "state": "close"})
         self.assertEqual(self.ask_keys(), [])
+
+    # -- the pointer: hover opens the field, a click gives it the keyboard -------------------
+
+    def show_island(self) -> None:
+        """An island that is not working (the answer is done), so a hover may open the field."""
+        self.send_pill({"kind": "status", "state": "done"})
+        self.assertIsNotNone(self.overlay.surfaces.live.get(("island", self.overlay.app.screens()[0].name())))
+
+    def hover_island(self) -> None:
+        self.overlay.island_hover(True)
+        pump(self.app, 0.05)
+        self.overlay.render()
+        pump(self.app, 0.05)
+
+    def wait_past_grace(self) -> None:
+        pump(self.app, HOVER_LEAVE_S + 0.1)
+        self.overlay.render()
+        pump(self.app, 0.05)
+
+    def test_hovering_the_island_opens_the_field_without_the_keyboard(self):
+        self.show_island()
+        self.hover_island()
+        window = self.ask_window()
+        self.assertIsNotNone(window, "the pointer on the island opens the field")
+        self.assertFalse(window.property("editing"), "a hover never takes the keyboard")
+        self.assertTrue(self.overlay.island.hovered, "the island stays open over its field")
+
+    def test_no_field_opens_while_the_agent_works(self):
+        self.send_pill({"kind": "status", "state": "thinking"})
+        self.hover_island()
+        self.assertEqual(self.ask_keys(), [])
+
+    def test_a_click_on_the_field_gives_it_the_keyboard(self):
+        self.show_island()
+        self.hover_island()
+        self.overlay.bridge.qobject.askFocus()
+        pump(self.app, 0.05)
+        self.overlay.render()
+        self.assertTrue(self.ask_window().property("editing"))
+
+    def test_the_field_stays_while_the_pointer_moves_from_the_island_to_it(self):
+        self.show_island()
+        self.hover_island()
+        self.overlay.island_hover(False)
+        self.overlay.bridge.qobject.askHover(True)
+        self.wait_past_grace()
+        self.assertEqual(len(self.ask_keys()), 1, "the field is held by the pointer on it")
+        self.assertTrue(self.overlay.island.hovered, "the island does not collapse under the field")
+
+    def test_leaving_both_closes_the_field_and_tells_the_agent(self):
+        self.show_island()
+        self.hover_island()
+        self.overlay.island_hover(False)
+        self.overlay.ask_hover(False)  # the offscreen pointer may rest over the field: its leave is reported here
+        self.wait_past_grace()
+        self.assertEqual(self.ask_keys(), [])
+        self.assertEqual(self.received_event(), {"event": "ask_hide"})
+        self.assertFalse(self.overlay.island.hovered, "the island closes with its field")
+
+    def test_a_destroyed_island_window_does_not_keep_the_pointer_on_it(self):
+        # The island's window goes (a capture, a relayout) with the pointer on it: no leave event will come,
+        # so the next frame forgets the pointer. The event loop is not run here: the offscreen pointer
+        # may rest over the new window, and its hover would be reported then.
+        self.show_island()
+        self.hover_island()
+        self.assertTrue(self.overlay._island_pointer)
+        self.overlay.surfaces.clear()
+        self.overlay.render()
+        self.assertFalse(self.overlay._island_pointer)
+        self.assertFalse(self.overlay.ask.hovered[ISLAND])
+
+    def test_typed_text_keeps_the_field_after_the_pointer_leaves(self):
+        self.show_island()
+        self.hover_island()
+        self.overlay.bridge.qobject.askHasText(True)
+        self.overlay.island_hover(False)
+        self.overlay.ask_hover(False)
+        self.wait_past_grace()
+        self.assertEqual(len(self.ask_keys()), 1)
+
+    def test_enter_in_a_hover_field_sends_the_question(self):
+        self.show_island()
+        self.hover_island()
+        self.overlay.bridge.qobject.askFocus()
+        self.overlay.bridge.qobject.askSubmit("2+2")
+        pump(self.app, 0.05)
+        self.overlay.render()
+        self.assertEqual(self.received_event(), {"event": "ask", "text": "2+2"})
+        self.assertEqual(self.ask_keys(), [])
+
+    def test_esc_hides_the_hover_field(self):
+        self.show_island()
+        self.hover_island()
+        self.overlay.bridge.qobject.askHide()
+        pump(self.app, 0.05)
+        self.overlay.render()
+        self.assertEqual(self.received_event(), {"event": "ask_hide"})
+        self.assertEqual(self.ask_keys(), [])
+
+    def test_the_keyboard_is_taken_only_while_editing(self):
+        """A game keeps the keyboard: the field asks for it only when it is open with the keyboard (editing).
+        The QML maps every other state to OnDemand, never to Exclusive."""
+        with open(QML_ASK, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn(
+            "LayerShell.Window.keyboardInteractivity: win.editing\n"
+            "        ? LayerShell.Window.KeyboardInteractivityExclusive\n"
+            "        : LayerShell.Window.KeyboardInteractivityOnDemand",
+            source,
+        )
+        self.assertNotIn("KeyboardInteractivityNone", source)
 
     def test_the_field_has_the_panel_size_and_its_outline_is_the_region(self):
         self.send_pill({"kind": "ask", "state": "open"})

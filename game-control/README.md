@@ -732,11 +732,31 @@ the state and the size; `qml/Island.qml` draws it.
 - **Idle line** (after the answer closes): the last result's title, dim. Hover shows the last answer
   again.
 - **Error**: a red dot and the short error line for 15 s, then the idle line with "Failed: …".
+- **Voice** (`kde-agent talk`): "Listening…" while the microphone records, "Hearing you…" once speech is
+  heard, and "Munching…" while the take is transcribed. A take has no pause or stop button. Then the
+  answer comes as usual ("Thinking…", the steps, the answer).
 - Shape changes animate about 200 ms (ease-out). Opacity changes only on show and hide, and on the
   step list's fade (the older steps fade).
 - Pointer: only the island's rounded outline takes the pointer (the window's input region, set again
-  on every shape change). Everything else is click-through. Nothing takes the keyboard: the ask field
-  (`overlay/ask.py`, `qml/AskPanel.qml`) is the only window that does, while it is open.
+  on every shape change). Everything else is click-through.
+- Keyboard: nothing takes it except the ask field (`overlay/ask.py`, `qml/AskPanel.qml`). A hover
+  never does. The field takes it after a click on it, or when `kde-agent toggle` opens it.
+
+#### Typing: the ask field under the island
+
+- Move the pointer onto the island while the agent is not working. A field opens under the island.
+  The island stays open while the field is up, so the field does not move under the pointer.
+- The field takes no keyboard on hover, so a game keeps its keys. Click the field: it takes the
+  keyboard until Enter, Esc, or 120 s without typing.
+- Type a question and press Enter. The question goes to the agent, and the keyboard goes back. Esc
+  hides the field.
+- Move the pointer off the island and the field. The field closes after about 0.35 s, unless it has
+  text or the keyboard.
+- While the agent works, hovering the island shows the steps and the Stop and Pause buttons, not the field.
+- A question typed while the microphone records waits. The island says "Still listening. Press talk
+  again to end the take."
+- The field needs the island. Before the first question the island is hidden, so hover it after the
+  first `kde-agent talk` or question.
 - Blur: KWin's blur behind the island, through `KWindowEffects::enableBlurBehind` (`blur.py`, ctypes on
   `/usr/lib/libKF6WindowSystem.so.6`), with a 55 % black tint and a hairline border. The same call is
   made for the ask field. Outside a KDE session (or without the library) the island uses a darker,
@@ -773,6 +793,8 @@ a running script works the same), `{"kind": "text", "text": ...}` (collected, no
 `{"kind": "takeover", "seconds": N}` (0 ends it), `{"kind": "clear"}`, and `{"kind": "ask", ...}` for the
 question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go back as
 `{"event": "stop" | "pause" | "resume"}` to `pill-events.sock`. With no listener the click is dropped.
+The voice input sends `{"kind": "status", "state": "listening" | "hearing" | "transcribing"}`. The KDE agent's
+field sends `ask` and `ask_hide` to the daemon (see "KDE agent").
 
 #### Position: under the top panel
 
@@ -799,6 +821,11 @@ question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go 
 - Stop aborts the turn (`ctx.abort()`) and restarts the desktop REPL. Pause sets the operator
   pause: `desktop_script` refuses new runs with `PAUSED_MESSAGE` until Resume, and the flag file
   `/tmp/game-control/pause` makes a running script wait before its next input.
+- **Off by default.** A terminal Pi session starts no pill bridge and drives no island, and it does not
+  take `pill-events.sock` over. Set `GAME_CONTROL_PILL=on` to turn the pill on for that session: its
+  turns, steps, Stop and Pause then show on the island. The overlay still runs as the computer-use-linux
+  indicator (cursor, halo, keycaps) for `desktop_script`. The takeover countdown of a terminal run stays
+  off the island too (`input/takeover.py`, the `pill` flag of the wait heartbeat).
 - Node cannot send unix datagrams, so `overlay/pill_bridge.py` runs as a child process: JSON lines
   in (messages), JSON lines out (clicks). The bridge starts an overlay only with
   `GAME_CONTROL_PILL_AUTOSTART=1`. Otherwise the overlay runs when the launcher starts it on the
@@ -812,6 +839,7 @@ question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go 
 
 - `GAME_CONTROL_OVERLAY=off`: no overlay, so the upstream indicator and no pill.
 - `GAME_CONTROL_PILL_DIR`: the directory of the pill sockets (default `/tmp/game-control`).
+- `GAME_CONTROL_PILL=on`: a terminal Pi session drives the island (default: off). The KDE agent ignores it.
 - `GAME_CONTROL_PILL_AUTOSTART=1`: the pill bridge starts the overlay when a message finds none.
 - `GAME_CONTROL_ISLAND_TOP=<px>`: the island's top offset (0 = flush with the top edge). Default: the
   top panel's thickness (see "Position: under the top panel").
@@ -846,7 +874,8 @@ question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go 
 - Pause holds a running script before its next input. Only Stop ends it.
 - `~/.cache/game-control/bin/computer-use-linux` is shared by all checkouts. The extension that
   loads last writes it.
-- Only one bridge can listen on `pill-events.sock`. A second bridge takes it over.
+- Only one owner listens on `pill-events.sock`: the KDE agent's daemon, or one terminal session with
+  `GAME_CONTROL_PILL=on`. A second owner takes it over.
 
 ### Tests
 
@@ -866,45 +895,52 @@ wrapper's environment, the bridge). They run in temporary directories and never 
 ## KDE agent: a desktop Pi with an ask field
 
 `agent/` runs a second, small Pi for the desktop: the strata local model at thinking low, six shell
-and file tools, bladebro's browser tools, `desktop_script`, and one skill. The operator asks from
-the pill (an ask field under it), or from a terminal with `kde-agent ask`. The terminal Pi and its
-full tool set are not changed.
+and file tools, bladebro's browser tools, `desktop_script`, and one skill. The operator talks to it
+with one shortcut (`kde-agent talk`), or types under the island (hover it, see "Typing" in the
+overlay section). A terminal can ask with `kde-agent ask`. The terminal Pi and its full tool set are
+not changed.
 
 ### Bind the hotkey
 
-This is for Plasma 6. The old "Custom Shortcuts" page is gone. Add a command shortcut like this:
+One shortcut does everything: `kde-agent talk`. Bind only that one. This is for Plasma 6. The old
+"Custom Shortcuts" page is gone. Add a command shortcut like this:
 
 1. Open System Settings > Keyboard > Shortcuts.
 2. Click "Add New" at the bottom. Choose "Command or Script…".
-3. Name: "KDE agent: ask".
+3. Name: "KDE agent: talk".
 4. Command: the launcher in your checkout, for example
-   `/home/jackdaw/GitHub/pi-extra/game-control/agent/bin/kde-agent toggle`
+   `/home/jackdaw/GitHub/pi-extra/game-control/agent/bin/kde-agent talk`
 5. Click the new entry. Click "Add custom shortcut" (or the "+ Add" field for the key). Press the
-   key you want, for example Meta+Space.
+   key you want, for example Meta+Shift+T (Meta+V is taken: it opens the clipboard history). When a
+   key is already in use, System Settings shows a conflict message: choose another key.
 6. Click "Apply".
 
-Add a second entry for talking. Name: "KDE agent: talk". Command:
-`/home/jackdaw/GitHub/pi-extra/game-control/agent/bin/kde-agent talk`. Use a free key, for example
-Meta+Shift+T (Meta+V is taken: it opens the clipboard history). When a key is already in use, System
-Settings shows a conflict message: choose another key. The names of the menu items can change in other Plasma versions.
+The names of the menu items can change in other Plasma versions. The steps do not use a command line
+tool to set the shortcut. `~/.config` is read-only in the agent's sandbox, so a script cannot write
+the shortcut file. Set it in System Settings.
 
-The steps do not use a command line tool to set the shortcut. `~/.config` is read-only in the
-agent's sandbox, so a script cannot write the shortcut file. Set it in System Settings.
+What a press does:
 
-Pressing the key opens the ask field at the top centre, under the pill, with the keyboard. Type a
-question, press Enter: the keyboard goes back to the window you were in, and the answer shows under
-the pill. Esc hides the field. Pressing the key again also hides it. The answer panel hides 60 s
-after the last message. If you type nothing for 120 s, the field closes.
+- **Idle, or after a finished answer:** the daemon starts if it is not running, the island shows
+  "Listening…", and the microphone opens at once. An open ask field closes. Speak. The take ends at the first pause ("Hearing
+  you…" while you speak). Then "Munching…" while the take is transcribed, then the answer. After a
+  finished answer, the press starts a follow-up in the same conversation.
+- **While the microphone records:** a press ends the take now. What was said is kept: it is
+  transcribed and asked.
+- **While an answer runs:** nothing new starts. The island says "Still working. Click Stop to cancel."
+- **While the take is transcribed:** a press changes nothing. The take is already ending.
 
-`toggle`, `ask` and `start` start the daemon (`agentd.py`) when it is not running. The other commands
-only talk to a running daemon. The Pi process starts with the first question. The conversation lasts
-until `kde-agent new`.
+`kde-agent toggle` still shows or hides the ask field for scripts. No shortcut needs it.
+
+`talk`, `toggle`, `ask` and `start` start the daemon (`agentd.py`) when it is not running. The other
+commands only talk to a running daemon. The Pi process starts with the first question. The conversation
+lasts until `kde-agent new`.
 
 ### Commands
 
-    kde-agent toggle              show or hide the ask field
+    kde-agent talk [--wav FILE]   the shortcut: one spoken question (voice in, see "Guide helper")
     kde-agent ask "question"      ask and print the answer (--json: all fields; - reads stdin)
-    kde-agent talk [--wav FILE]   one spoken question (voice in, see "Guide helper")
+    kde-agent toggle              show or hide the ask field (for scripts; not a shortcut)
     kde-agent search "query" [-n 5] [--show]   find videos; --show puts them on the pill as cards
     kde-agent cards [--clear] [JSON|-]         show cards, or hide them
     kde-agent pip choose N [--corner C]        play card N in a corner (picture-in-picture)
@@ -976,10 +1012,10 @@ Answers from the live run: "What is 2+2? Answer in one word." gave `Four` with n
 
 ### Limits
 
-- The keyboard focus after Enter and Esc is not yet checked on the live desktop. The panel
-  takes the keyboard only while the field is open (`KeyboardInteractivityExclusive`).
-- One pill owns `pill-events.sock`. A terminal Pi with the overlay, or another daemon, takes
-  the clicks over when it starts. Start only one of them.
+- The keyboard focus of the field (a hover, a click, Enter, Esc) is checked offscreen only. The
+  field takes the keyboard only when it is open with it (`KeyboardInteractivityExclusive`, after a
+  click or `toggle`). A hover uses `KeyboardInteractivityOnDemand`. See "Checking it live".
+- The daemon owns `pill-events.sock`. A terminal Pi takes it over only with `GAME_CONTROL_PILL=on`.
 - The takeover countdown is written by the watcher to `/tmp/game-control/pill.sock`, whatever
   `GAME_CONTROL_PILL_DIR` says.
 - Pause, in the KDE agent: the flag file makes a running `desktop_script` wait before its next
@@ -1016,11 +1052,13 @@ Answers are text only: nothing is spoken.
   recorder (`@handy-computer/recorder`, the default microphone at 16 kHz). Nothing of Pi Voice runs.
 - The take ends at the first pause after the speech (Silero, 1.0 s of quiet), after 8 s with no
   speech, after 30 s, or when `kde-agent talk` runs again (SIGUSR1). Then the whole take is
-  transcribed (4 threads) and sent to the agent as a question. The pill shows "Listening", "Hearing
-  you", "Transcribing", then the usual thinking and answer.
-- The hotkey: bind `kde-agent talk` in System Settings ("Bind the hotkey" above, the second entry). Pressing it
-  again stops the take. True hold-to-talk needs key-release events, which KDE global shortcuts do not
-  give, so the operator presses once to start and once to stop (or waits for the pause).
+  transcribed (4 threads) and sent to the agent as a question. The island shows "Listening…", "Hearing
+  you…", "Munching…", then the usual thinking and answer.
+- The microphone opens before the models load. The models load while it records, so nothing said at
+  the start is lost, and "Listening…" is true from the press on.
+- The hotkey: bind `kde-agent talk` in System Settings ("Bind the hotkey" above). Pressing it again stops
+  the take. True hold-to-talk needs key-release events, which KDE global shortcuts do not give, so the
+  operator presses once to start and once to stop (or waits for the pause).
 - Check input: a WAV made with Piper (a test fixture, not speech output) of "find a guide for building
   a nether portal in minecraft" comes out as "Find a guide for building a nether portal in Minecraft."
   (English detected at 100 %, 0.4 s).
@@ -1073,12 +1111,12 @@ The pill keeps its own kinds and states. The guide adds:
 
 | Kind | Fields | Who sends it |
 |---|---|---|
-| `step` | `text` | the daemon and the tool steps: "Searching videos for ...", "Found 5 videos. ...", "Opening picture-in-picture: <title>", "Listening. Pause when you are done.", "Transcribing" |
+| `step` | `text` | the daemon and the tool steps: "Searching videos for ...", "Found 5 videos. ...", "Opening picture-in-picture: <title>", "Still working. Click Stop to cancel." |
 | `cards` | `state` show or hide, `items` | the daemon (`kde-agent cards`, `search --show`) |
 | `pip` | `state` play, pause, resume, close, corner; `url`, `text`, `corner` | the daemon (`kde-agent pip`) |
 
-The voice input shows as status `acting` with the steps above. A new pill state for listening was
-not added: the pill's scene logic is not changed for WP3b (another package redesigns the pill).
+The voice input has its own status states: `listening`, `hearing` and `transcribing` (the island shows
+Listening…, Hearing you…, Munching…). They are not run states: no pause or stop button.
 The agent's thinking stream is not sent to the pill any more; the pill shows steps (`mapping.py`
 turns a `kde-agent` bash call into a human step, and a successful call adds no end line).
 
@@ -1090,7 +1128,8 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
 - `kde_agent.py`: the commands above. `search`, `remember`, `forget` and `memory` read or write files
   and need no daemon; the others start it when it is not running.
 - `talk.py`: the settings (from pi-voice.json and the catalog), the engine's command line, and the
-  event reader (a non-blocking pipe).
+  event reader (a non-blocking pipe). A second press before the engine's first event is sent with that
+  event, so a quick double press is not lost.
 
 ### Environment
 
@@ -1113,7 +1152,7 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
 ### Checking it live (main agent)
 
 1. Bind `kde-agent talk` to a shortcut. Press it, say "find a guide for building a nether portal",
-   pause. The pill shows Listening, Transcribing, then the five cards and the answer.
+   pause. The island shows Listening…, Munching…, then the five cards and the answer.
 2. Say "video three". The picture-in-picture plays bottom right. Check that the game keeps its focus
    and its input (type in the game during playback).
 3. `kde-agent pip corner tl`, `pip pause`, `pip resume`, `pip close`.

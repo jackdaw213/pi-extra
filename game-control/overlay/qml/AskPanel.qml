@@ -1,13 +1,17 @@
 // The KDE agent's ask field: under the island, top centre. Only the field: the question and the
 // answer are shown by the island (Island.qml), so this window exists only while the field is open.
 //
-// Keyboard: Exclusive only while the field is open (editing), so the operator can type at once.
-// After Enter, or on Esc, the keyboard goes back to the window below (KeyboardInteractivityNone).
+// Keyboard: a game keeps it. The field asks for the keyboard only when it is open with the keyboard
+// (editing): opened by `kde-agent toggle`, or after the operator clicked it. Hover opens it without
+// the keyboard (OnDemand: the compositor gives focus on a click only). After Enter, or on Esc, the
+// keyboard goes back to the window below.
+// Hover: the field reports the pointer (overlay.askHover), so the island and the field stay open
+// together while the pointer moves between them. A click (overlay.askFocus) gives it the keyboard.
 // Clicks: the whole panel takes them (it has no transparent margin). Its blur (KWin, the same as the
 // island's) is set by overlay.py, with the panel's rounded outline.
 //
-// overlay.py sets the properties every frame and handles the two calls: overlay.askSubmit(text) on
-// Enter and overlay.askHide() on Esc.
+// overlay.py sets the properties every frame and handles the calls: overlay.askSubmit(text) on Enter,
+// overlay.askHide() on Esc, overlay.askTouch() and overlay.askHasText(bool) on each edit.
 import QtQuick
 import QtQuick.Window
 import org.kde.layershell as LayerShell
@@ -43,7 +47,7 @@ Window {
     LayerShell.Window.activateOnShow: win.editing
     LayerShell.Window.keyboardInteractivity: win.editing
         ? LayerShell.Window.KeyboardInteractivityExclusive
-        : LayerShell.Window.KeyboardInteractivityNone
+        : LayerShell.Window.KeyboardInteractivityOnDemand
     LayerShell.Window.scope: "game-control-ask"
 
     onEditingChanged: {
@@ -63,6 +67,15 @@ Window {
         color: win.blurred ? Qt.rgba(0, 0, 0, 0.55) : Qt.rgba(0.06, 0.06, 0.08, 0.94)
         border.width: 1
         border.color: Qt.rgba(1, 1, 1, 0.14)
+
+        // The pointer on the field (passive: the text field below still gets its clicks).
+        HoverHandler {
+            onHoveredChanged: overlay.askHover(hovered)
+        }
+        // A click gives the field the keyboard, whatever the compositor did with OnDemand.
+        TapHandler {
+            onTapped: overlay.askFocus()
+        }
 
         // The field.
         Rectangle {
@@ -85,7 +98,10 @@ Window {
                 selectByMouse: true
                 clip: true
                 focus: win.editing
-                onTextChanged: overlay.askTouch()
+                onTextChanged: {
+                    overlay.askTouch();
+                    overlay.askHasText(text.length > 0);
+                }
                 onAccepted: {
                     const typed = text.trim();
                     if (typed !== "") {

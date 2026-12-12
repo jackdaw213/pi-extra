@@ -98,6 +98,14 @@ class GuideDaemonCase(unittest.TestCase):
     def send(self, payload, timeout=20):
         return kde_agent.request(self.control, payload, timeout=timeout)
 
+    def wait_until(self, predicate, timeout=5.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return predicate()
+
     def pill_kinds(self, kind, state=None):
         self.capture.drain()
         return [m for m in self.capture.messages if m.get("kind") == kind and (state is None or m.get("state") == state)]
@@ -196,8 +204,8 @@ class TalkTests(GuideDaemonCase):
         self.assertEqual(result["ok"], True)
         self.assertEqual(result["question"], "2+2")
         self.assertEqual(result["answer"], "4")
-        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text", "").startswith("Listening") for m in ms)))
-        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text") == "Transcribing" for m in ms)))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "status" and m.get("state") == "listening" for m in ms)))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "status" and m.get("state") == "transcribing" for m in ms)))
         self.assertTrue(any(m.get("kind") == "ask" and m.get("state") == "answer" and m.get("text") == "2+2" for m in self.capture.messages))
 
     def test_the_talk_command_passes_a_wav_to_the_engine(self):
@@ -240,19 +248,94 @@ class TalkTests(GuideDaemonCase):
         worker = threading.Thread(target=first)
         worker.start()
         # The engine says "speech" once its signal handler is in place: only then does a second press count.
-        self.assertTrue(self.wait_until(lambda: any(m.get("kind") == "step" and m.get("text") == "Hearing you" for m in self.capture.drain())))
+        self.assertTrue(self.wait_until(lambda: any(m.get("kind") == "status" and m.get("state") == "hearing" for m in self.capture.drain())))
         second = self.send({"cmd": "talk", "wav": None}, timeout=10)
         self.assertEqual(second, {"ok": True, "talk": "stopping"})
         worker.join(40)
         self.assertEqual(holder["result"]["answer"], "4")
 
-    def wait_until(self, predicate, timeout=5.0):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            if predicate():
-                return True
-            time.sleep(0.02)
-        return predicate()
+
+class TalkKeyTests(GuideDaemonCase):
+    """The one shortcut (`kde-agent talk`) in each state: idle, recording, answering, answered."""
+
+    def talk_in_background(self, holder, timeout=40):
+        worker = threading.Thread(target=lambda: holder.update(result=self.send({"cmd": "talk", "wav": None}, timeout=timeout)))
+        worker.start()
+        return worker
+
+    def test_idle_press_shows_listening_at_once(self):
+        # The time from the CLI call to the island's Listening state: the take starts and the pill hears of it.
+        self.talk_mode = "hang"
+        holder = {}
+        started = time.monotonic()
+        worker = self.talk_in_background(holder)
+        listening = None
+        end = time.monotonic() + 5.0
+        while listening is None and time.monotonic() < end:
+            self.capture.drain()
+            found = [m for m in self.capture.messages if m.get("kind") == "status" and m.get("state") == "listening"]
+            if found:
+                listening = time.monotonic()
+            else:
+                time.sleep(0.005)
+        self.assertIsNotNone(listening, "the island is told of the take")
+        elapsed = listening - started
+        self.assertLess(elapsed, 1.0, f"Listening came {elapsed:.3f} s after the press")
+        self.send({"cmd": "talk", "wav": None})
+        worker.join(40)
+        self.assertEqual(holder["result"]["answer"], "4")
+
+    def test_a_press_while_answering_hints_and_starts_nothing(self):
+        self.talk_mode = "text"
+        first = {}
+        worker = threading.Thread(target=lambda: first.update(self.send({"cmd": "ask", "text": "slow"}, timeout=20)), daemon=True)
+        worker.start()
+        self.assertTrue(self.wait_until(lambda: any(m.get("text") == "working on it " for m in self.capture.drain())))
+        result = self.send({"cmd": "talk", "wav": None}, timeout=5)
+        self.assertEqual(result["ok"], False)
+        self.assertIn("still answering", result["error"])
+        self.assertTrue(self.wait_until(lambda: any(m.get("kind") == "step" and m.get("text") == "Still working. Click Stop to cancel." for m in self.capture.drain())))
+        self.assertIsNone(self.agent.talk, "no take started")
+        self.send({"cmd": "stop"})
+        worker.join(10)
+
+    def test_a_press_after_an_answer_starts_a_follow_up_take(self):
+        self.talk_text = "2+2"
+        first = self.send({"cmd": "talk", "wav": None}, timeout=30)
+        self.assertEqual(first["answer"], "4")
+        self.talk_text = "bash"
+        second = self.send({"cmd": "talk", "wav": None}, timeout=30)
+        self.assertEqual(second["question"], "bash", "the second take is a new question in the same conversation")
+        self.assertEqual(second["tools"], ["bash"])
+        self.assertEqual(len([r for r in self.fake_pi_log() if r.get("type") == "prompt"]), 2)
+
+    def test_a_typed_question_waits_while_a_take_is_on(self):
+        self.talk_mode = "hang"
+        holder = {}
+        worker = self.talk_in_background(holder)
+        self.assertTrue(self.wait_until(lambda: any(m.get("kind") == "status" and m.get("state") == "hearing" for m in self.capture.drain())))
+        typed = self.send({"cmd": "ask", "text": "2+2"}, timeout=5)
+        self.assertEqual(typed["ok"], False)
+        self.assertIn("take is still on", typed["error"])
+        self.send({"cmd": "talk", "wav": None})
+        worker.join(40)
+        self.assertEqual(holder["result"]["answer"], "4")
+
+    def test_a_take_closes_the_ask_field(self):
+        self.talk_mode = "hang"
+        holder = {}
+        worker = self.talk_in_background(holder)
+        self.assertTrue(self.wait_until(lambda: any(m.get("kind") == "status" and m.get("state") == "listening" for m in self.capture.drain())))
+        self.assertTrue(any(m.get("kind") == "ask" and m.get("state") == "close" for m in self.capture.messages), "the field closes when the take starts")
+        self.send({"cmd": "talk", "wav": None})
+        worker.join(40)
+        self.assertEqual(holder["result"]["answer"], "4")
+
+    def test_a_refused_take_says_why_on_the_island(self):
+        self.agent.talk_check = lambda env: ["the transcription model is not found: /x.gguf"]
+        result = self.send({"cmd": "talk", "wav": None}, timeout=5)
+        self.assertEqual(result["ok"], False)
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "status" and m.get("state") == "error" and "transcription model" in m.get("text", "") for m in ms)))
 
 
 class MemoryInPromptTests(GuideDaemonCase):

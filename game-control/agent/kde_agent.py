@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """kde-agent: the command line of the KDE agent (bin/kde-agent runs this file).
 
-    kde-agent toggle            show or hide the ask field on the pill (bind this to a shortcut)
-    kde-agent talk [--wav F]    one spoken question: record until the pause, transcribe, ask (bind to a shortcut)
+    kde-agent talk [--wav F]    the shortcut (bind only this one): one spoken question. Idle: listen at once,
+                                the take ends at the pause. Recording: end the take now (keep it). Answering:
+                                nothing new starts, the island says so. After an answer: a follow-up question.
+    kde-agent toggle            show or hide the ask field (for scripts; no shortcut needs it)
     kde-agent ask "question"    ask the agent; prints the answer (--json for all fields)
     kde-agent search "query" [-n 5] [--show]   find videos (yt-dlp); --show puts them on the pill as cards
     kde-agent cards [--clear] [JSON|-]         show cards (the agent's list), or hide them
@@ -135,13 +137,22 @@ def read_question(words: list[str]) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="kde-agent", description="The KDE desktop agent: ask, talk, guide, remember.")
+    parser = argparse.ArgumentParser(
+        prog="kde-agent",
+        description="The KDE desktop agent: ask, talk, guide, remember.",
+        epilog="Bind only `kde-agent talk` to a shortcut. `toggle` and the other commands are for scripts.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     ask = sub.add_parser("ask", help="ask the agent and print the answer")
     ask.add_argument("--json", action="store_true", help="print all fields as JSON")
     ask.add_argument("--timeout", type=float, default=None, help="give up after this many seconds (the answer keeps running)")
     ask.add_argument("question", nargs="+", help="the question, or - to read it from stdin")
-    talk_parser = sub.add_parser("talk", help="record one spoken question, transcribe it and ask")
+    talk_parser = sub.add_parser(
+        "talk",
+        help="the shortcut: listen for one spoken question (press again to end the take), transcribe it and ask",
+        description="The one shortcut. Idle: start listening at once. Recording: a press ends the take now and keeps it. "
+        "Answering: nothing new starts; the island says so. After an answer: a press asks a follow-up.",
+    )
     talk_parser.add_argument("--json", action="store_true", help="print all fields as JSON")
     talk_parser.add_argument("--wav", metavar="FILE", help="use this audio file instead of the microphone (tests, checks)")
     search = sub.add_parser("search", help="search YouTube for videos")
@@ -170,7 +181,8 @@ def build_parser() -> argparse.ArgumentParser:
     forget = sub.add_parser("forget", help="forget a fact by its id or some of its words")
     forget.add_argument("key", nargs="+")
     sub.add_parser("memory", help="list the remembered facts")
-    for name in ("toggle", "stop", "new", "status", "start", "quit", "print-command", "daemon"):
+    sub.add_parser("toggle", help="show or hide the ask field (for scripts; the shortcut is talk)")
+    for name in ("stop", "new", "status", "start", "quit", "print-command", "daemon"):
         sub.add_parser(name)
     return parser
 

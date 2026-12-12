@@ -115,6 +115,7 @@ class OverlayQtTest(unittest.TestCase):
         clock = self.overlay.clock
         self.overlay.indicator = ov.Indicator(clock)
         self.overlay.island = ov.Island(measure=ov.make_measure())
+        self.overlay.ask = ov.AskPanel(clock)  # a field opened by hover in an earlier test must not show here
         self.overlay.surfaces.clear()
         self.overlay.gate.suspended = False
         pump(self.app, 0.3)
@@ -317,8 +318,12 @@ class OverlayQtTest(unittest.TestCase):
         return window
 
     def settle_hover(self) -> None:
-        """Reset the hover (the offscreen pointer may rest over the island) and wait until the shape has settled."""
+        """Reset the hover (the offscreen pointer may rest over the island) and wait until the shape has settled.
+
+        The hover opens the ask field (test_ask_qt.py covers it), so the field is closed here as well.
+        """
         self.overlay.island_hover(False)
+        self.overlay.ask = ov.AskPanel(self.overlay.clock)
         for _ in range(200):
             self.overlay.render()
             pump(self.app, 0.02)

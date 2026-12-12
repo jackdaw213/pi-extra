@@ -10,8 +10,10 @@
  * Clicks: Stop aborts the current turn (ctx.abort, as Esc does) and restarts the desktop REPL.
  * Pause and Resume set the operator pause that desktop_script checks before each run.
  *
- * Opt-out: GAME_CONTROL_OVERLAY=off (no bridge, no overlay, no pill). Without the bridge file or
- * python3 the controller does nothing.
+ * Off by default in a terminal session. Set GAME_CONTROL_PILL=on to turn it on there (index.ts
+ * pillEnabled). The KDE agent's daemon owns the pill, so the agent never starts a bridge either.
+ * GAME_CONTROL_OVERLAY=off means no overlay, so no pill. Without the bridge file or python3 the
+ * controller does nothing.
  *
  * One pill per process: subagents run in this process as child sessions, and each one loads this
  * extension again. The first session that starts owns the pill (a process-wide slot, PILL_OWNER_KEY).
@@ -21,6 +23,19 @@
 
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+/** The KDE agent (GAME_CONTROL_AGENT=1, set by game-control/agent/agentd.py for its Pi process). Its daemon owns the pill. */
+export function agentMode(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.GAME_CONTROL_AGENT === "1";
+}
+
+/**
+ * Whether this process's messages reach the island: the KDE agent, or a terminal session that set
+ * GAME_CONTROL_PILL=on. A terminal session shows nothing on the island by default.
+ */
+export function islandWanted(env: NodeJS.ProcessEnv = process.env): boolean {
+	return agentMode(env) || env.GAME_CONTROL_PILL === "on";
+}
 
 export const PILL_TEXT_CHARS = 500;
 export const PILL_STEP_CHARS = 200;

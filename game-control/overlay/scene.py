@@ -332,6 +332,9 @@ ISLAND_HOLD_MAX = 30.0
 ISLAND_LINE_PX = 22.0
 ISLAND_CHAR_PX = 9.0
 ISLAND_ACTIVE = ("thinking", "acting", "paused")
+# The voice states of kde-agent talk: the take is listening, hearing speech, or transcribing.
+ISLAND_TALK = ("listening", "hearing", "transcribing")
+ISLAND_TALK_WORDS = {"listening": "Listening\u2026", "hearing": "Hearing you\u2026", "transcribing": "Munching\u2026"}
 ISLAND_LIST_OPACITY = (0.15, 0.35, 0.60, 1.00)
 
 Measure = Callable[[str, float], tuple[float, float]]
@@ -516,18 +519,23 @@ class Island:
         self.status = "paused"
         return "pause"
 
+    @property
+    def working(self) -> bool:
+        """A run or a take is on: the island shows work (the field does not open over it)."""
+        return self.status in ISLAND_ACTIVE or self.status in ISLAND_TALK
+
     def set_cap(self, height: float) -> None:
         """The answer cap: 35 % of the screen height of the output the island is on."""
         self.cap_h = max(ISLAND_LINE_H * 3, float(height))
 
     def _status(self, state: str, text: str, now: float) -> None:
-        if state in ISLAND_ACTIVE:
+        if state in ISLAND_ACTIVE or state in ISLAND_TALK:
             if state != "paused":
                 self.takeover = 0  # a new state ends a takeover countdown
             self.status = state
             self.error_until = None
             if self.phase != LINE:
-                # A new run: its steps and text start empty.
+                # A new run (or take): its steps and text start empty.
                 self.phase = LINE
                 self.closes_at = None
                 self.steps = []
@@ -578,7 +586,7 @@ class Island:
 
     def tick(self, now: float, dt: float) -> None:
         """Timers (stale runs, the answer's hold, the error's hold) and the fade in and out."""
-        if self.status in ISLAND_ACTIVE and self.last_message_at is not None and now - self.last_message_at > PILL_STALE:
+        if self.working and self.last_message_at is not None and now - self.last_message_at > PILL_STALE:
             # A Pi that died mid-turn: the line stops claiming work.
             self.status = "idle"
             self.takeover = 0
@@ -665,17 +673,20 @@ class Island:
     def _line_content(self) -> IslandFrame:
         paused = self._paused_view()
         expanded = self.hovered
+        talk = self.status in ISLAND_TALK
         if self.takeover > 0:
             state_word = f"Paused \u2014 resuming in {self.takeover} s"
         elif paused:
             state_word = "Paused"
+        elif talk:
+            state_word = ISLAND_TALK_WORDS[self.status]
         elif self.status == "acting":
             state_word = "Working\u2026"
         else:
             state_word = "Thinking\u2026"
         if expanded:
             headline, bold = state_word, False
-        elif paused or not self.steps:
+        elif paused or talk or not self.steps:
             headline, bold = state_word, True
         else:
             headline, bold = self.steps[-1], True
