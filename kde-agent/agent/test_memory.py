@@ -99,6 +99,15 @@ class MemoryTests(unittest.TestCase):
         self.assertTrue(text.endswith("Operator says: find a guide"))
         self.assertEqual(memory.with_memory("find a guide", {"facts": []}), "find a guide")
 
+    def test_the_screen_line_goes_between_the_memory_and_the_question(self):
+        memory.remember(self.path, "picture-in-picture in the bottom right")
+        line = "Screen: a screenshot of the focused window from the key press is at /x/press-1.jpg (3 s old)."
+        text = memory.with_memory("what is this?", memory.load(self.path), line)
+        self.assertLess(text.index("- [m1]"), text.index(line))
+        self.assertLess(text.index(line), text.index("Operator says: what is this?"))
+        self.assertEqual(memory.with_memory("what is this?", {"facts": []}, line), f"{line}\n\nOperator says: what is this?")
+        self.assertEqual(memory.with_memory("what is this?", {"facts": []}, None), "what is this?", "no line: the question as it is")
+
     def test_the_path_is_one_constant_and_the_environment_can_override_it(self):
         self.assertTrue(memory.DEFAULT_MEMORY_PATH.endswith(os.path.join(".pi", "agent", "kde-agent", "memory.json")))
         self.assertEqual(memory.memory_path({"KDE_AGENT_MEMORY": "/tmp/m.json"}), "/tmp/m.json")

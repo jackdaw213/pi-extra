@@ -20,8 +20,9 @@ Pill (the contract between Pi, the KDE agent and the overlay):
 KDE agent (kde-agent/agent): one more kind, "ask", for the ask panel under the pill:
   {"kind": "ask", "state": "open" | "answer" | "close", "text": <question>}
   and the answer text in {"kind": "text"} messages. Out, to pill-events.sock:
-  {"event": "ask", "text": <question>} (Enter) and {"event": "ask_hide"} (Esc, or the field closed by
-  itself: idle, or the pointer left it with nothing in it).
+  {"event": "ask", "text": <question>} (Enter), {"event": "ask_hide"} (Esc, or the field closed by
+  itself: idle, or the pointer left it with nothing in it) and {"event": "ask_open"} (a click on the
+  island opened the field: the daemon takes a screenshot of the focused window at that moment).
   Voice input (kde-agent talk) shows its own states: "listening" (the microphone records), "hearing"
   (speech is heard) and "transcribing" (the take is transcribed). They are not run states: no buttons.
   A follow-up take (the daemon listens again after an answer, with no key press) is {"kind": "status",
@@ -93,7 +94,7 @@ CARD_THUMB_CHARS = 600
 PIP_URL_CHARS = 4_000
 PILL_EVENTS = ("stop", "pause", "resume")
 ASK_STATES = ("open", "answer", "close")
-ASK_EVENTS = ("ask", "ask_hide")
+ASK_EVENTS = ("ask", "ask_hide", "ask_open")
 ASK_TEXT_LIMIT = 4_000
 PILL_TEXT_LIMIT = 4_000
 PILL_SOURCE_LIMIT = 40
@@ -363,3 +364,8 @@ def encode_ask(text: str) -> bytes:
 def encode_ask_hide() -> bytes:
     """The ask_hide event: the operator closed the panel with Esc."""
     return json.dumps({"event": "ask_hide"}).encode("utf-8")
+
+
+def encode_ask_open() -> bytes:
+    """The ask_open event: a click on the island opened the field (the daemon starts a screenshot)."""
+    return json.dumps({"event": "ask_open"}).encode("utf-8")

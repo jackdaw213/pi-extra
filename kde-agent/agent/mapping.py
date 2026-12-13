@@ -96,6 +96,7 @@ KDE_AGENT_STEPS = {
     "memory": "Reading memory",
     "talk": "Listening",
     "ask": "Asking the agent",
+    "shot": "Taking a screenshot",
 }
 
 
@@ -140,6 +141,8 @@ PATTERN_CHARS = 24
 BLADEBRO_PREFIX = "mcp__bladebro__"
 _SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||\n")
 _IMAGE_FILE = re.compile(r"\.(png|jpe?g|webp|gif)\Z", re.IGNORECASE)
+# A file in the shots folder (<pill dir>/shots): a screenshot of the screen, read as "Looking at the screen".
+_SHOT_FILE = re.compile(r"(?:\A|/)shots/[^/]+\Z")
 _MCP_PREFIX = re.compile(r"\Amcp__[A-Za-z0-9-]+__")
 _CONTROL_RUN = re.compile(r"[\x00-\x1f\x7f]+")
 _ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
@@ -512,6 +515,8 @@ def tool_label(name: str, args: Any) -> str:
         path = _text(a.get("path"))
         if path == "":
             return {"read": "Reading a file", "edit": "Editing a file", "write": "Writing a file"}[bare]
+        if bare == "read" and _SHOT_FILE.search(path):
+            return "Looking at the screen"
         if _IMAGE_FILE.search(path):
             return _about(path, lambda where: f"Looking at image {where}", "an image")
         verb = {"read": "Reading", "edit": "Editing", "write": "Writing"}[bare]

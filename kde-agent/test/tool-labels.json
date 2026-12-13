@@ -632,16 +632,16 @@
  {
   "tool": "read",
   "args": {
-   "path": "shots/photo.png"
+   "path": "pics/photo.png"
   },
-  "label": "Looking at image photo.png (shots/)"
+  "label": "Looking at image photo.png (pics/)"
  },
  {
   "tool": "read",
   "args": {
-   "path": "shots/photo.JPEG"
+   "path": "pics/photo.JPEG"
   },
-  "label": "Looking at image photo.JPEG (shots/)"
+  "label": "Looking at image photo.JPEG (pics/)"
  },
  {
   "tool": "write",
@@ -1028,5 +1028,47 @@
    "command": "strings -n 20 bin | grep foo"
   },
   "label": "Running strings bin"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "kde-agent shot"
+  },
+  "label": "Taking a screenshot"
+ },
+ {
+  "tool": "bash",
+  "args": {
+   "command": "kde-agent shot --monitor"
+  },
+  "label": "Taking a screenshot"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "/tmp/kde-agent/shots/press-1797151230109.jpg"
+  },
+  "label": "Looking at the screen"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "shots/shot-1797151230109.jpg"
+  },
+  "label": "Looking at the screen"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "./shots/press-5.png"
+  },
+  "label": "Looking at the screen"
+ },
+ {
+  "tool": "read",
+  "args": {
+   "path": "/home/a/pics/cat.png"
+  },
+  "label": "Looking at image cat.png (pics/)"
  }
 ]

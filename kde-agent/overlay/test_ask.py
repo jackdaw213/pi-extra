@@ -7,7 +7,7 @@ import json
 import unittest
 
 from ask import EDIT_IDLE_S, FIELD, HOVER_LEAVE_S, ISLAND, AskPanel
-from protocol import ASK_TEXT_LIMIT, encode_ask, encode_ask_hide, parse_pill
+from protocol import ASK_TEXT_LIMIT, encode_ask, encode_ask_hide, encode_ask_open, parse_pill
 
 
 class Clock:
@@ -46,6 +46,12 @@ class ProtocolAskTests(unittest.TestCase):
     def test_ask_hide_event(self):
         self.assertEqual(json.loads(encode_ask_hide()), {"event": "ask_hide"})
 
+    def test_ask_open_event_tells_the_daemon_the_field_opened(self):
+        import protocol
+
+        self.assertEqual(json.loads(encode_ask_open()), {"event": "ask_open"})
+        self.assertIn("ask_open", protocol.ASK_EVENTS)
+
     def test_the_pill_events_do_not_include_ask(self):
         import protocol
 
@@ -56,6 +62,12 @@ class AskPanelTests(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
         self.panel = AskPanel(self.clock)
+
+    def test_an_island_click_reports_a_new_field_once(self):
+        self.assertTrue(self.panel.open_from_island(self.clock.now), "a closed field opens: the daemon is told")
+        self.assertFalse(self.panel.open_from_island(self.clock.now), "an open field only takes the keyboard: nothing new")
+        self.panel.dismissed()
+        self.assertTrue(self.panel.open_from_island(self.clock.now), "a field opened again is new again")
 
     def test_open_shows_the_field_and_takes_the_keyboard(self):
         self.panel.apply(message("ask", state="open"), self.clock.now)

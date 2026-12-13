@@ -75,17 +75,21 @@ class AskPanel:
         elif message.state in ("answer", "close"):
             self._close()
 
-    def open_from_island(self, now: float) -> None:
-        """A click on the island: the field opens with the keyboard (Enter sends, Esc hides)."""
+    def open_from_island(self, now: float) -> bool:
+        """A click on the island: the field opens with the keyboard (Enter sends, Esc hides).
+
+        Returns True when the field was closed and is open now (the overlay then tells the daemon, ask_open).
+        """
         if self.mode == OPEN:
             self.focus(now)
-            return
+            return False
         self.mode = OPEN
         self.editing = True
         self.from_island = True
         self.text = False
         self.touched = now
         self.leave_at = None
+        return True
 
     def hover(self, where: str, inside: bool, now: float) -> None:
         """The pointer entered (inside) or left (not inside) the island or the field. It never opens the field.

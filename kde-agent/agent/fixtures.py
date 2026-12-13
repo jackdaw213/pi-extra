@@ -20,6 +20,7 @@ from typing import Iterator, Optional
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE_PI = os.path.join(HERE, "fake_pi.py")
 FAKE_TERMINAL = os.path.join(HERE, "fake_terminal.py")
+FAKE_SPECTACLE = os.path.join(HERE, "fake_spectacle.py")
 
 PACKAGES = {
     "pi-localllm-provider": "./index.ts",
@@ -81,6 +82,10 @@ def agent_environment(root: str, pill_dir: str, extra: Optional[dict[str, str]] 
         "KDE_AGENT_TERMINAL_CMD": f"{shlex.quote(sys.executable)} {shlex.quote(FAKE_TERMINAL)} --session {{session}} --home {{home}}",
         "FAKE_TERMINAL_LOG": os.path.join(root, "fake-terminal.log"),
         "XDG_RUNTIME_DIR": os.path.join(root, "runtime"),
+        # The screenshot at a key press runs a fake spectacle, and its config goes to the test's cache folder.
+        "KDE_AGENT_SPECTACLE": f"{shlex.quote(sys.executable)} {shlex.quote(FAKE_SPECTACLE)}",
+        "FAKE_SPECTACLE_LOG": os.path.join(root, "fake-spectacle.log"),
+        "XDG_CACHE_HOME": os.path.join(root, "cache"),
     }
     values.update(extra or {})
     env = dict(os.environ)

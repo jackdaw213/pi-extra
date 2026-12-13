@@ -138,7 +138,13 @@ def prompt_block(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def with_memory(question: str, data: dict[str, Any]) -> str:
-    """The text the model receives: the memory block (when there is one), then the operator's words."""
-    block = prompt_block(data)
-    return f"{block}\n\nOperator says: {question}" if block else question
+def with_memory(question: str, data: dict[str, Any], screen: Optional[str] = None) -> str:
+    """The text the model receives: the memory block and the Screen line (each when there is one), then the operator's words.
+
+    Without either, the question is sent as it is.
+    """
+    parts = [part for part in (prompt_block(data), screen) if part]
+    if not parts:
+        return question
+    parts.append(f"Operator says: {question}")
+    return "\n\n".join(parts)

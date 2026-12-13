@@ -198,8 +198,8 @@ describe("message shaping", () => {
 
 	test("file tools name the file, its folder in brackets, and images as images", () => {
 		assert.equal(toolLabel("read", { path: "/home/a/notes.txt" }), "Reading notes.txt (a/)");
-		assert.equal(toolLabel("read", { path: "shots/photo.png" }), "Looking at image photo.png (shots/)");
-		assert.equal(toolLabel("edit", { path: "shots/photo.JPEG" }), "Looking at image photo.JPEG (shots/)");
+		assert.equal(toolLabel("read", { path: "pics/photo.png" }), "Looking at image photo.png (pics/)");
+		assert.equal(toolLabel("edit", { path: "pics/photo.JPEG" }), "Looking at image photo.JPEG (pics/)");
 		assert.equal(toolLabel("write", { path: "/tmp/out.md" }), "Writing out.md (tmp/)");
 		assert.equal(toolLabel("edit", { path: "pill.ts" }), "Editing pill.ts", "no parent for a bare name");
 		assert.equal(toolLabel("read", { path: "/" }), "Reading /");

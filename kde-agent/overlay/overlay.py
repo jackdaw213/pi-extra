@@ -80,6 +80,7 @@ from protocol import (  # noqa: E402
     agent_color,
     encode_ask,
     encode_ask_hide,
+    encode_ask_open,
     encode_event,
     encode_pip_event,
     parse_indicator,
@@ -582,7 +583,9 @@ class Overlay:
         """A click on the island (not on its buttons): the ask field opens under it with the keyboard."""
         if self.island.hidden:
             return
-        self.ask.open_from_island(self.clock())
+        if self.ask.open_from_island(self.clock()):
+            # The field is new: the daemon takes its screenshot now (the focused window is still the one the operator looks at).
+            self._send_event(encode_ask_open())
         self._hold_island(self.clock())
         self.kick()
 

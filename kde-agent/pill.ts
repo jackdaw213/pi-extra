@@ -103,6 +103,8 @@ const RESULT_LINE_CHARS = 160;
 const PATTERN_CHARS = 24;
 const BLADEBRO = "mcp__bladebro__";
 const IMAGE_FILE = /\.(png|jpe?g|webp|gif)$/i;
+// A file in the shots folder (<pill dir>/shots): a screenshot of the screen, read as "Looking at the screen".
+const SHOT_FILE = /(?:^|\/)shots\/[^/]+$/;
 // Friendly names of the programs `host-run` starts The same table as agent/mapping.py.
 const OPEN_NAMES: Record<string, string> = {
 	dolphin: "Dolphin",
@@ -128,6 +130,7 @@ const KDE_AGENT_STEPS: Record<string, string> = {
 	memory: "Reading memory",
 	talk: "Listening",
 	ask: "Asking the agent",
+	shot: "Taking a screenshot",
 };
 // Shell words that take a value in the next word. Options are skipped; these also skip their value.
 const GREP_VALUE = ["-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "--glob", "--type", "--include", "--exclude", "--max-count", "--context", "--regexp", "--file"];
@@ -562,6 +565,7 @@ export function toolLabel(toolName: string, args: unknown): string {
 	if (name === "read" || name === "edit" || name === "write") {
 		const path = text(a.path);
 		if (path === "") return { read: "Reading a file", edit: "Editing a file", write: "Writing a file" }[name];
+		if (name === "read" && SHOT_FILE.test(path)) return "Looking at the screen";
 		if (IMAGE_FILE.test(path)) return about(path, (where) => `Looking at image ${where}`, "an image");
 		const verb = { read: "Reading", edit: "Editing", write: "Writing" }[name];
 		return about(path, (where) => `${verb} ${where}`, "a file");

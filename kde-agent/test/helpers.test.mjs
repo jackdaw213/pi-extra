@@ -843,6 +843,16 @@ describe("typeInto: type into the editor and check that the text landed", () => 
 // --- 5. Screenshot helpers --------------------------------------------------
 
 describe("shot", () => {
+	test("without a window it says how to get one", async () => {
+		const fake = fakeDesktop([KCALC]);
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], channel: fakeChannel() });
+		await assert.rejects(
+			run(`return shot({ scale: 0.5 });`),
+			/shot needs \{win: <window>\}: get one with await waitWindow\('part of the title'\) or await desktop\.focused\(\)/,
+		);
+		assert.equal(fake.state.captures.length, 0, "nothing is captured without a window");
+	});
+
 	test("without a region: one JPEG file in the shots folder, scaled, and no pixel check", async () => {
 		const fake = fakeDesktop([KCALC]);
 		const channel = fakeChannel();
@@ -1053,6 +1063,18 @@ describe("show and the images a run sends", () => {
 		utimesSync(old, hour, hour);
 		prepareShotDir(dir, Date.now(), 30 * 60 * 1000);
 		assert.deepEqual(readdirSync(dir).sort(), ["fresh.jpg"]);
+	});
+
+	test("prepareShotDir keeps the key press's and kde-agent shot's pictures (agent/screen.py keeps six of each)", () => {
+		const dir = join(STATE, "prep-screen", "shots");
+		prepareShotDir(dir);
+		const hour = Date.now() / 1000 - 3600;
+		for (const name of ["press-1797151230109.jpg", "shot-1797151230110.png", "old.jpg"]) {
+			writeFileSync(join(dir, name), "x");
+			utimesSync(join(dir, name), hour, hour);
+		}
+		prepareShotDir(dir, Date.now(), 30 * 60 * 1000);
+		assert.deepEqual(readdirSync(dir).sort(), ["press-1797151230109.jpg", "shot-1797151230110.png"]);
 	});
 
 	test("a run that returns show(file) sends that image, and drops the REPL's own attachment", async () => {

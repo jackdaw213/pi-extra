@@ -773,6 +773,8 @@ follows what it shows. `scene.py` (`Island`) decides the state and the size; `qm
   or 120 s without typing. The island stays open while the field is up, so the field does not move.
 - Type a question and press Enter. The question goes to the agent, and the keyboard goes back. Esc
   hides the field.
+- The click that opens the field also takes a screenshot of the focused window, before the field takes the
+  keyboard. The question names that screenshot (see "Screenshots").
 - A question typed while the microphone records waits. The island says "Still listening. Press talk
   again to end the take."
 - The field needs the island. The island is hidden before the first question. It is also hidden after
@@ -839,7 +841,9 @@ question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go 
 The voice input sends `{"kind": "status", "state": "listening" | "hearing" | "transcribing"}`. A follow-up
 take sends `{"kind": "status", "state": "listening", "followup": true}`: the answer stays, and a small line
 shows the take. Any other status ends the take. `idle` ends it with nothing heard: the answer closes into
-the idle line. The KDE agent's field sends `ask` and `ask_hide` to the daemon (see "KDE agent").
+the idle line. The KDE agent's field sends `ask`, `ask_hide` and `ask_open` to the daemon (see "KDE agent").
+`ask_open` is sent when a click on the island opens the field. The daemon then takes a screenshot of the
+focused window (see "Screenshots").
 
 #### Position: under the top panel, or at the top edge
 
@@ -1039,6 +1043,9 @@ the shortcut file. Set it in System Settings.
 
 What a press does:
 
+- **Every press, and every open field:** the daemon takes a screenshot of the focused window first. The
+  talk key, a follow-up take, a click that opens the ask field and `kde-agent toggle` that opens it all do
+  this. A question that comes next names the screenshot. See "Screenshots".
 - **Idle:** the daemon starts if it is not running. The island shows "Listening…", and the microphone
   opens at once. An open ask field closes. Speak. The take ends at the first pause ("Hearing you…" while
   you speak). Then "Munching…" while the take is transcribed, then the answer.
@@ -1072,6 +1079,7 @@ lasts until `kde-agent new`, a question that starts with "new conversation", or 
     kde-agent talk [--wav FILE]   the shortcut: one spoken question (voice in, see "Guide helper")
     kde-agent ask "question"      ask and print the answer (--json: all fields; - reads stdin)
     kde-agent toggle              show or hide the ask field (for scripts; not a shortcut)
+kde-agent shot [--monitor]    a screenshot now of the focused window (--monitor: the monitor under the cursor); prints its path
     kde-agent search "query" [-n 5] [--show]   find videos; --show puts them on the pill as cards
     kde-agent cards [--clear] [JSON|-]         show cards, or hide them
     kde-agent pip choose N [--corner C]        play card N in a corner (picture-in-picture)
@@ -1124,6 +1132,44 @@ question. Nothing else is changed in the files: Pi writes them as it always does
 - The island shows a short step for each: "Back in the conversation: NAME", "Opening in the terminal: NAME".
 - The model's own instructions for these are in `agent/SYSTEM.md` ("Conversations").
 
+### Screenshots: the focused window at a key press
+
+A screenshot is taken at the moment the operator presses the talk key, or opens the ask field, so the
+question can be about what the operator looks at. The active window is the game or app, because the
+shortcut does not move the focus.
+
+- **When.** A microphone take starts (the talk key, and each follow-up take by itself). The ask field opens
+  (a click on the island: the overlay sends `ask_open`; `kde-agent toggle` that opens it). A take that
+  came from `kde-agent talk --wav` is not a key press: no picture. Closing the field takes none.
+- **How.** A child process runs `agent/screen.py capture`, which runs Spectacle with its own config
+  (`~/.cache/kde-agent/spectacle-config`, no notification, no clipboard): `spectacle -i -b -n -a -o FILE`.
+  The daemon polls the child's output in its select loop. A picture wider than 1920 pixels is scaled to
+  1920. The file is a JPEG at quality 85. `screen.py` stops Spectacle after 10 s; the daemon stops the child at 15 s.
+- **Where.** `<pill dir>/shots/press-<epoch ms>.jpg`. The folder is private (0700). Six press pictures stay;
+  an older one is deleted. `kde-agent shot` keeps its own six (`shot-<epoch ms>.jpg`).
+- **One at a time.** While a picture is taken, a second request (a second press, a field that opens) takes
+  none.
+- **The question.** When the last picture is less than 120 s old, the prompt gets one line before the
+  operator's words:
+
+      Screen: a screenshot of the focused window from the key press is at <path> (<N> s old). For a question about the screen, read that file first. For a newer one, run: kde-agent shot.
+
+  The island and the answer keep the plain question. When the picture is still being taken as the question
+  is ready, the question waits for it, up to 3 s. The daemon does not block while it waits: a status or a
+  stop still answers. After 3 s the question goes without the line. Stop during the wait sends nothing to the
+  agent.
+- **A failure.** The reason goes to `shot.log` in the pill directory. The question goes without the line.
+  The island shows nothing extra.
+- **Off.** `KDE_AGENT_PRESS_SHOT=off` (also `0`, `false`, `no`) turns the key-press pictures off. `kde-agent shot`
+  still works.
+- **The agent reads the picture.** The model reads the file with its read tool ("Looking at the screen" on the
+  island). `desktop_script` refuses to read the other files of its own shots folder, because those are already
+  in its result. It does not refuse these two kinds.
+
+`kde-agent shot [--monitor]` takes a picture now, in the CLI's own process. It needs no daemon. It prints the
+path of the file (the JPEG, or the PNG when PIL cannot write a JPEG). On a failure it prints the reason on
+stderr and exits 1. `--monitor` takes the monitor under the cursor instead of the active window.
+
 ### Tools, skill and extensions
 
 Tools (the allow-list, in this order): `read`, `write`, `edit`, `bash`, `grep`, `find`;
@@ -1139,7 +1185,8 @@ session-name (when the repo has it: it names the conversations), kde-agent (with
 
 The prompt is `agent/SYSTEM.md`: who the agent is, the tool order (shell and file tools first,
 bladebro second, `desktop_script` last), the safety rules (no terminal, only the windows the task
-names, facts only), and the quick-question recipe (a read-only screenshot of the focused window).
+names, facts only), the screen recipe (read the picture named by the Screen line, or run `kde-agent shot`;
+no `desktop_script` for a question about the screen), and the rules for `windows` and for failed commands.
 
 ### Stop
 
@@ -1175,6 +1222,11 @@ daemon), `pi.log` (the Pi process's stderr). The overlay's `pill.sock` is the sh
 - `KDE_AGENT_DRY_RUN=1`: a test run. The picture-in-picture is recorded but never sent to the overlay, and
   `pip choose` and `pip play` do not wait for a player.
 - `talk.log` (in the pill directory): the voice input engine's stderr.
+- `shots/` (in the pill directory, mode 0700): the screenshots. `press-<ms>.jpg` at a key press or an open field,
+  `shot-<ms>.jpg` from `kde-agent shot`. Six of each kind stay. See "Screenshots".
+- `shot.log` (in the pill directory): the screenshot program's stderr.
+- `KDE_AGENT_PRESS_SHOT=off` turns off the picture at a key press (see "Screenshots").
+- `KDE_AGENT_SPECTACLE`: the command that takes the picture (words; default `spectacle`). Tests use a fake one.
 
 ### Measured (2026-12-12, strata local model)
 
@@ -1198,7 +1250,9 @@ Answers from the live run: "What is 2+2? Answer in one word." gave `Four` with n
   `KDE_AGENT_PILL_DIR` says.
 - Pause, in the KDE agent: the flag file makes a running `desktop_script` wait before its next
   input. A new run is not refused; it waits at its first input.
-- The screenshot recipe of the prompt is tested with a fake desktop only (no live run yet).
+- The screenshot at a key press is tested with a fake Spectacle only. The live capture (the active window at the
+  press, the focus after a click on the island, the sharpness of the JPEG) and the model's reading of it are
+  not checked live yet.
 - A question while another runs is refused (one conversation at a time, one local model).
 - A Pi process that stops or is restarted (abort did not settle) starts a new conversation. The old one
   is still in `sessions`: `kde-agent resume` brings it back.
@@ -1212,9 +1266,12 @@ Answers from the live run: "What is 2+2? Answer in one word." gave `Four` with n
 `test_pi_command.py` (the command line, the
 override, the session folder), `test_conversations.py` (the new-conversation phrase, the session files,
 the name match, the terminal command), `test_agentd.py` (the daemon with `fake_pi.py` and real sockets:
-sessions, resume, terminal, the phrase, the pause, a remark before a tool call), `test_cli.py` (the CLI starts a
-real daemon process).
-`overlay/test_ask.py` and `test_ask_qt.py` (the panel, offscreen Qt). `test/agent-mode.test.mjs` (no
+sessions, resume, terminal, the phrase, the pause, a remark before a tool call), `test_cli.py` (the CLI starts a real daemon process; `kde-agent shot`).
+`test_screen.py` (the Spectacle call with a fake runner, the JPEG and its size, the six kept, the CLI with a fake
+program). `test_press.py` (the daemon with a fake Spectacle: the triggers, the Screen line, the wait of 3 s, a stop
+during the wait, a failed capture, the switch). `overlay/test_ask.py` and `test_ask_qt.py` (the panel, offscreen Qt;
+`ask_open` on a click). `test/helpers.test.mjs` (the `shot()` message without a window; the shots folder kept by
+`prepareShotDir`). `test/desktop-script.test.mjs` (the read of a screen picture is not blocked). `test/agent-mode.test.mjs` (no
 bridge in agent mode). `test/session-name.test.mjs` (the naming over RPC). None of them reaches the desktop,
 the model or a terminal window.
 

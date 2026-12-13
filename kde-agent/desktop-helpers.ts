@@ -760,7 +760,7 @@ const pixelCall = async (op, req) => {
 
 g.shot = async (opts) => {
   const o = opts || {};
-  if (!o.win) throw new Error('shot needs {win: <window>}');
+  if (!o.win) throw new Error("shot needs {win: <window>}: get one with await waitWindow('part of the title') or await desktop.focused()");
   if (o.afterMs) await sleep(Math.min(Number(o.afterMs) || 0, 30000));
   const quality = o.quality || 70;
   let out;

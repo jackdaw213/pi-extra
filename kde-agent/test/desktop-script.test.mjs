@@ -38,7 +38,7 @@ process.env.KDE_AGENT_STATE_DIR = STATE_DIR;
 const SHOTS = join(STATE_DIR, "shots");
 mkdirSync(SHOTS, { recursive: true, mode: 0o700 });
 const { default: extension } = await import("../index.ts");
-const { DesktopRepl, DESCRIPTION, MAX_WINDOWS, SHOT_READ_REASON, CLOSE_TIP, NEW_FOLDER_TIP, RENAME_TIP, SAVE_TIP, autoAwait, autoFixNote, buildPrelude, clampTimeoutS, formatOutcome, hintFor, lastShown, parseReply, parseWindows, recipeTip, shotReadBlock, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
+const { DesktopRepl, DESCRIPTION, MAX_WINDOWS, SHOT_READ_REASON, SCREEN_PICTURE, CLOSE_TIP, NEW_FOLDER_TIP, RENAME_TIP, SAVE_TIP, autoAwait, autoFixNote, buildPrelude, clampTimeoutS, formatOutcome, hintFor, lastShown, parseReply, parseWindows, recipeTip, shotReadBlock, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
 const { Type: StubType } = await import("./typebox-stub.mjs");
 
 const FAKE_SERVER = fileURLToPath(new URL("./fake-mcp.mjs", import.meta.url));
@@ -1611,6 +1611,16 @@ describe("tool_call: a read or present of a shot file is blocked", () => {
 		assert.equal(shotReadBlock("present", { uri: shot }, SHOTS), SHOT_READ_REASON);
 		assert.equal(shotReadBlock("present", { uri: `file://${shot}` }, SHOTS), SHOT_READ_REASON, "a file: URI");
 		assert.match(SHOT_READ_REASON, /^the image is already in the desktop_script result; use shot\(\) or win\.screenshot\(\) inside the script$/);
+	});
+
+	test("the key press's picture and kde-agent shot's are read by the model: they are in no result", () => {
+		assert.equal(shotReadBlock("read", { path: join(SHOTS, "press-1797151230109.jpg") }, SHOTS), undefined);
+		assert.equal(shotReadBlock("read", { path: join(SHOTS, "shot-1797151230110.jpg") }, SHOTS), undefined);
+		assert.equal(shotReadBlock("read", { path: join(SHOTS, "shot-7.png") }, SHOTS), undefined);
+		assert.equal(shotReadBlock("read", { path: join(SHOTS, "press-x.jpg") }, SHOTS), SHOT_READ_REASON, "only the names screen.py writes");
+		assert.equal(shotReadBlock("read", { path: join(SHOTS, "kc.jpg") }, SHOTS), SHOT_READ_REASON, "a run's own file is still blocked");
+		assert.match("press-12.jpg", SCREEN_PICTURE);
+		assert.doesNotMatch("press-12.jpg.bak", SCREEN_PICTURE);
 	});
 
 	test("other files, other tools, a sibling folder with the same prefix, and a path out are not blocked", () => {

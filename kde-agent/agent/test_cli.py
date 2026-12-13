@@ -117,6 +117,61 @@ class CliTests(unittest.TestCase):
 
 
 
+class ShotCliTests(unittest.TestCase):
+    """`kde-agent shot`: a screenshot now, in the CLI's own process. No daemon. The fake spectacle takes no picture."""
+
+    def setUp(self):
+        self.root = new_root()
+        self.pill_dir = os.path.join(self.root, "pills")
+        os.makedirs(self.pill_dir, mode=0o700)
+        make_agent_dir(self.root)
+        self.env = agent_environment(self.root, self.pill_dir)
+        self.control = os.path.join(self.pill_dir, "agent.sock")
+
+    def tearDown(self):
+        if os.path.exists(self.control):
+            kde_agent.request(self.control, {"cmd": "quit"}, timeout=5)
+            wait_gone(self.control)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def spectacle_calls(self):
+        path = self.env["FAKE_SPECTACLE_LOG"]
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def test_shot_prints_the_path_of_a_jpeg_in_the_shots_folder(self):
+        status, out, err = run_cli(self.env, "shot")
+        self.assertEqual(status, 0, err)
+        path = out.strip()
+        self.assertEqual(os.path.dirname(path), os.path.join(self.pill_dir, "shots"))
+        self.assertRegex(os.path.basename(path), r"^shot-\d+\.jpg$")
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(self.spectacle_calls()[0]["argv"][3], "-a", "the focused window")
+
+    def test_shot_monitor_takes_the_monitor_under_the_cursor(self):
+        status, out, _err = run_cli(self.env, "shot", "--monitor")
+        self.assertEqual(status, 0)
+        self.assertTrue(os.path.isfile(out.strip()))
+        self.assertEqual(self.spectacle_calls()[0]["argv"][3], "-m")
+
+    def test_shot_needs_no_daemon(self):
+        run_cli(self.env, "shot")
+        self.assertFalse(os.path.exists(self.control), "shot must not start the daemon")
+
+    def test_a_failed_shot_exits_one_with_the_reason_and_prints_no_path(self):
+        self.env["FAKE_SPECTACLE_MODE"] = "fail"
+        status, out, err = run_cli(self.env, "shot")
+        self.assertEqual(status, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err.strip(), "kde-agent: the screenshot failed (exit 3): spectacle: no display")
+
+    def test_the_help_lists_shot(self):
+        self.assertIn("shot", kde_agent.build_parser().format_help())
+        self.assertIn("kde-agent shot [--monitor]", kde_agent.__doc__)
+
+
 class ConversationCliTests(unittest.TestCase):
     """sessions, resume and terminal, against a real daemon with the fake Pi (and the fake terminal)."""
 

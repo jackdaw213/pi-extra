@@ -29,7 +29,7 @@
 import { spawn } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { extname, join, resolve, sep } from "node:path";
+import { basename, extname, join, resolve, sep } from "node:path";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -649,10 +649,18 @@ export function shotDirFor(stateDir: string = PAUSE_FLAG_DIR): string {
 	return join(stateDir, "shots");
 }
 
+/**
+ * The pictures of a key press and of `kde-agent shot` (agent/screen.py: press-<ms>.jpg, shot-<ms>.jpg). They share
+ * this folder when the state dir is the pill dir (the default, /tmp/kde-agent). The model reads them itself.
+ */
+export const SCREEN_PICTURE = /^(press|shot)-\d+\.(jpg|png)$/;
+
 /** Make the folder (mode 0700) and remove old screenshot files from it. Best effort. */
 export function prepareShotDir(dir: string, now: number = Date.now(), maxAgeMs: number = SHOT_KEEP_MS): void {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	for (const name of readdirSync(dir)) {
+		// agent/screen.py keeps its own six of each kind: this cleanup leaves them.
+		if (SCREEN_PICTURE.test(name)) continue;
 		const path = join(dir, name);
 		try {
 			const info = lstatSync(path);
@@ -1401,14 +1409,19 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: 
 /** The reason a read or present of a file in the shots folder is refused (the image is in the result already). */
 export const SHOT_READ_REASON = "the image is already in the desktop_script result; use shot() or win.screenshot() inside the script";
 
-/** The block for a tool call that reads a file in the shots folder (read: path, present: uri), else undefined. */
+/**
+ * The block for a tool call that reads a file in the shots folder (read: path, present: uri), else undefined.
+ * The key press's picture and `kde-agent shot` are not in any result: the model reads those (the Screen line).
+ */
 export function shotReadBlock(toolName: string, input: unknown, shotDir: string): string | undefined {
 	if (toolName !== "read" && toolName !== "present") return undefined;
 	const raw = input && typeof input === "object" ? (input as Record<string, unknown>)[toolName === "read" ? "path" : "uri"] : undefined;
 	if (typeof raw !== "string" || raw.trim() === "") return undefined;
 	let path = raw.trim().replace(/^file:\/\//, "");
 	if (path === "~" || path.startsWith("~/")) path = join(homedir(), path.slice(1));
-	return isUnder(resolve(path), resolve(shotDir)) ? SHOT_READ_REASON : undefined;
+	const real = resolve(path);
+	if (!isUnder(real, resolve(shotDir))) return undefined;
+	return SCREEN_PICTURE.test(basename(real)) ? undefined : SHOT_READ_REASON;
 }
 
 /** The last log line of a run, or its error, for the status pill. */

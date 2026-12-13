@@ -48,7 +48,7 @@ class ToolLabelTests(unittest.TestCase):
         self.assertEqual(m.tool_label("read", {"path": "/home/a/notes.txt"}), "Reading notes.txt (a/)")
         self.assertEqual(m.tool_label("edit", {"path": "/home/a/x/config.json"}), "Editing config.json (x/)")
         self.assertEqual(m.tool_label("write", {"path": "/tmp/out.md"}), "Writing out.md (tmp/)")
-        self.assertEqual(m.tool_label("read", {"path": "shots/photo.png"}), "Looking at image photo.png (shots/)")
+        self.assertEqual(m.tool_label("read", {"path": "pics/photo.png"}), "Looking at image photo.png (pics/)")
         self.assertEqual(m.tool_label("read", {}), "Reading a file")
 
     def test_search_tools_say_searching_files(self):
@@ -138,8 +138,8 @@ class LabelRuleTests(unittest.TestCase):
         self.assertEqual(m.bash_label("du -sh ~/Pictures"), "Checking disk space")
 
     def test_file_tools_name_the_folder_in_brackets_and_images_as_images(self):
-        self.assertEqual(m.tool_label("read", {"path": "shots/photo.png"}), "Looking at image photo.png (shots/)")
-        self.assertEqual(m.tool_label("edit", {"path": "shots/photo.JPEG"}), "Looking at image photo.JPEG (shots/)")
+        self.assertEqual(m.tool_label("read", {"path": "pics/photo.png"}), "Looking at image photo.png (pics/)")
+        self.assertEqual(m.tool_label("edit", {"path": "pics/photo.JPEG"}), "Looking at image photo.JPEG (pics/)")
         self.assertEqual(m.tool_label("edit", {"path": "mapping.py"}), "Editing mapping.py", "no parent for a bare name")
         self.assertEqual(m.tool_label("read", {"path": "/"}), "Reading /")
         self.assertEqual(m.tool_label("read", {"path": "."}), "Reading a file", "a path that names nothing")
@@ -296,6 +296,17 @@ class KdeAgentStepTests(unittest.TestCase):
         self.assertEqual(m.kde_agent_step("kde-agent pip size bigger"), "Resizing picture-in-picture")
         self.assertEqual(m.kde_agent_step("/home/x/bin/kde-agent remember 'bottom right'"), "Remembering a fact")
         self.assertIsNone(m.kde_agent_step("ls -la"))
+
+    def test_the_screenshot_steps_say_what_happens(self):
+        import mapping as m
+        self.assertEqual(m.kde_agent_step("kde-agent shot"), "Taking a screenshot")
+        self.assertEqual(m.tool_label("bash", {"command": "kde-agent shot --monitor"}), "Taking a screenshot")
+        # A file in the shots folder is the screen: the read says so. Other files and other tools keep their own labels.
+        self.assertEqual(m.tool_label("read", {"path": "/tmp/kde-agent/shots/press-1797151230109.jpg"}), "Looking at the screen")
+        self.assertEqual(m.tool_label("read", {"path": "./shots/shot-5.png"}), "Looking at the screen")
+        self.assertEqual(m.tool_label("read", {"path": "/tmp/shots-old/a.jpg"}), "Looking at image a.jpg (shots-old/)")
+        self.assertEqual(m.tool_label("read", {"path": "/x/shots/deep/a.jpg"}), "Looking at image a.jpg (deep/)", "only the shots folder itself")
+        self.assertEqual(m.tool_label("edit", {"path": "/tmp/kde-agent/shots/notes.txt"}), "Editing notes.txt (shots/)", "an edit is not a look")
 
     def test_the_bash_step_text_is_the_human_one(self):
         import mapping as m

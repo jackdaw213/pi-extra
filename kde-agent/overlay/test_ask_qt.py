@@ -199,6 +199,21 @@ class AskPanelQtTest(unittest.TestCase):
         self.assertIsNotNone(window, "a click on the island opens the field")
         self.assertTrue(window.property("editing"), "Enter and Esc work at once")
 
+    def test_a_click_tells_the_daemon_the_field_opened(self):
+        self.show_island()
+        self.hover_island()
+        self.click_island()
+        self.assertEqual(self.received_event(), {"event": "ask_open"}, "the daemon takes the screenshot at the click")
+        self.hover_island()
+        self.click_island()
+        self.overlay.render()
+        pump(self.app, 0.05)
+        self.listener.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            self.listener.recv(4096)  # a click on the open field sends nothing new
+        self.listener.setblocking(True)
+        self.listener.settimeout(2.0)
+
     def test_a_click_opens_the_field_while_the_agent_works(self):
         self.send_pill({"kind": "status", "state": "thinking"})
         self.hover_island()
@@ -239,6 +254,7 @@ class AskPanelQtTest(unittest.TestCase):
     def test_enter_sends_the_question(self):
         self.show_island()
         self.click_island()
+        self.assertEqual(self.received_event(), {"event": "ask_open"})
         self.overlay.bridge.qobject.askSubmit("2+2")
         pump(self.app, 0.05)
         self.overlay.render()
@@ -248,6 +264,7 @@ class AskPanelQtTest(unittest.TestCase):
     def test_esc_hides_the_field_and_releases_the_island(self):
         self.show_island()
         self.click_island()
+        self.assertEqual(self.received_event(), {"event": "ask_open"})
         self.overlay.bridge.qobject.askHide()
         pump(self.app, 0.05)
         self.overlay.render()

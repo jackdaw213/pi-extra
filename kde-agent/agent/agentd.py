@@ -36,8 +36,13 @@ itself (a follow-up take, KDE_AGENT_FOLLOWUP_MS of no-speech window). Heard spee
 chains to the next follow-up. Silence ends the chain. A key press ends the take and keeps the words;
 `stop`, `new`, `quit`, a conversation change and a typed question cancel it without a question.
 
-Single-threaded: one select loop drives the control socket, the pill events, the Pi pipes and the talk
-engine's output.
+Screenshots (screen.py): a key press (a talk take starts, or a follow-up take), an ask field that opens
+and `kde-agent toggle` that opens it start a child process that takes the focused window's picture. One
+at a time, and the select loop reads its output. A question asked soon after names the last picture in its
+prompt (the "Screen:" line), and waits up to PRESS_WAIT_S for a picture that is still being taken.
+
+Single-threaded: one select loop drives the control socket, the pill events, the Pi pipes, the talk
+engine's output and the screenshot child.
 """
 
 from __future__ import annotations
@@ -61,6 +66,7 @@ import conversations  # noqa: E402
 import guide  # noqa: E402
 import memory  # noqa: E402
 import pi_command  # noqa: E402
+import screen  # noqa: E402
 import talk  # noqa: E402
 from mapping import DIALOG_METHODS, Run, pill_for_event, settle_state  # noqa: E402
 from pill import PillTransport  # noqa: E402
@@ -99,8 +105,17 @@ PIP_STATE_STARTING = "starting"
 PIP_STATE_PLAYING = "playing"
 PIP_STATE_ERROR = "error"
 PIP_NO_VIDEO_ERROR = "the video did not open"
+PRESS_SHOT_ENV = "KDE_AGENT_PRESS_SHOT"
 TALK_LOG_NAME = "talk.log"
 TERMINAL_LOG_NAME = "terminal.log"
+SHOT_LOG_NAME = "shot.log"
+SCREEN_SCRIPT = os.path.join(HERE, "screen.py")
+# A question waits this long for the screenshot in progress (the select loop goes on meanwhile).
+PRESS_WAIT_S = 3.0
+# A screenshot from a key press names a question asked within this time after it (agentd screen_line).
+PRESS_FRESH_S = 120.0
+# The screenshot child is stopped after this. screen.py stops spectacle itself after 10 s.
+SHOT_KILL_S = 15.0
 # A session command (new, switch, get_state) that Pi does not answer within this time: the child is restarted.
 CONTROL_WAIT_S = 15.0
 NEW_CONVERSATION_NOTE = "New conversation."
@@ -117,6 +132,34 @@ def pill_directory(env: dict[str, str]) -> str:
 def pause_flag_path(env: dict[str, str]) -> str:
     """The takeover flag file that desktop_script reads (desktop-script.ts PAUSE_FLAG_DIR)."""
     return os.path.join(env.get(STATE_DIR_ENV) or DEFAULT_PILL_DIR, "pause")
+
+
+def press_shots_on(env: dict[str, str]) -> bool:
+    """A screenshot at a key press or an open field. KDE_AGENT_PRESS_SHOT=off (0, false, no) turns it off."""
+    return (env.get(PRESS_SHOT_ENV) or "").strip().lower() not in ("off", "0", "false", "no")
+
+
+class ShotRun:
+    """One screenshot child (screen.py capture). Its stdout holds the path it wrote; the select loop reads it."""
+
+    def __init__(self, kind: str, proc: subprocess.Popen, out: str, wall: float, mono: float) -> None:
+        self.kind = kind
+        self.proc = proc
+        self.out = out
+        # The moment of the press (or the open field): epoch seconds for the log, monotonic for the age.
+        self.wall = wall
+        self.mono = mono
+        self.fd = proc.stdout.fileno()
+        self.buf = b""
+        self.kill_at = mono + SHOT_KILL_S
+
+
+def kill_shot(proc: subprocess.Popen) -> None:
+    """Stop a screenshot child and the spectacle it started: its process group (the child leads it, see start_press_shot)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        proc.kill()
 
 
 class Conn:
@@ -222,6 +265,12 @@ class Agent:
         self.idle_new_s = conversations.idle_new_seconds(env)
         self.session_cache: dict = {}
         self.launched: list[Any] = []  # the terminal launchers: reaped in tick
+        # Screenshots at a key press (screen.py): one child at a time. press_shot is the last one that succeeded.
+        self.press_shots_on = press_shots_on(env)
+        self.shot: Optional[ShotRun] = None
+        self.press_shot: Optional[dict[str, Any]] = None  # {"path", "wall", "mono"}
+        # A question whose prompt waits for the screenshot in progress: {"question", "until"} (monotonic time).
+        self.held_question: Optional[dict[str, Any]] = None
 
     # -- Pi child ------------------------------------------------------------
 
@@ -308,13 +357,25 @@ class Agent:
             return
         self.pill_send("pip", state=state, **fields)
 
-    def prompt_for(self, question: str) -> str:
-        """The question with the operator's memory in front of it (read now, so an edit applies at once)."""
+    def prompt_for(self, question: str, now: Optional[float] = None) -> str:
+        """The question with the operator's memory and the Screen line in front of it (read now, so an edit applies at once)."""
+        screen_line = self.screen_line(now)
         try:
-            return memory.with_memory(question, memory.load(self.memory_file))
+            data = memory.load(self.memory_file)
         except OSError as err:
             self.log(f"memory not read: {err}")
-            return question
+            data = {"facts": []}
+        return memory.with_memory(question, data, screen_line)
+
+    def screen_line(self, now: Optional[float] = None) -> Optional[str]:
+        """The Screen line: the last key press's screenshot, when it is less than PRESS_FRESH_S old and its file is there."""
+        shot = self.press_shot
+        if shot is None:
+            return None
+        age = (time.monotonic() if now is None else now) - shot["mono"]
+        if not 0 <= age < PRESS_FRESH_S or not os.path.isfile(shot["path"]):
+            return None
+        return screen.press_line(shot["path"], age)
 
     # -- asks ----------------------------------------------------------------
 
@@ -370,6 +431,16 @@ class Agent:
         self.pill_send("clear")
         self.pill_send("ask", state="answer", text=question)
         self.pill_send("status", state="thinking")
+        self.send_question(question)
+
+    def send_question(self, question: str) -> None:
+        """Send the question to Pi now, or hold it while the key press's screenshot is taken (up to PRESS_WAIT_S)."""
+        if self.shot is not None:
+            self.held_question = {"question": question, "until": time.monotonic() + PRESS_WAIT_S}
+            return
+        self._send_prompt(question)
+
+    def _send_prompt(self, question: str) -> None:
         self.send_command({"type": "prompt", "message": self.prompt_for(question)}, self._on_prompt_response)
 
     def begin_conversation(self, rest: str, reply: Optional[Conn], source: str, note: str, mic: bool = False) -> None:
@@ -423,6 +494,7 @@ class Agent:
         if run is None:
             return
         self.run = None
+        self.held_question = None
         self.abort_deadline = None
         self.last_answer_end = time.monotonic()
         state = settle_state(aborted, error)
@@ -450,6 +522,11 @@ class Agent:
         """Abort the running turn. False when nothing runs."""
         if self.run is None or self.rpc is None:
             return False
+        if self.held_question is not None:
+            # The question has not gone to Pi yet (it waits for the screenshot): there is nothing to abort.
+            self.held_question = None
+            self.finish_run(aborted=True, error=None)
+            return True
         self.send_command({"type": "abort"})
         self.abort_deadline = time.monotonic() + ABORT_WAIT_S
         return True
@@ -535,6 +612,10 @@ class Agent:
             self.field_open = False
         elif name == "pip":
             self.handle_pip_event(event)
+        elif name == "ask_open":
+            # The operator clicked the island and the field opened under it (the overlay says so).
+            self.field_open = True
+            self.start_press_shot("the ask field")
 
     # -- CLI -----------------------------------------------------------------
 
@@ -555,6 +636,8 @@ class Agent:
         elif cmd == "toggle":
             self.field_open = not self.field_open
             self.pill_send("ask", state="open" if self.field_open else "close")
+            if self.field_open:
+                self.start_press_shot("kde-agent toggle")
             conn.reply({"ok": True, "field": "open" if self.field_open else "closed"})
         elif cmd == "ask":
             text = request.get("text")
@@ -628,6 +711,8 @@ class Agent:
         self.field_open = False
         self.pill_send("ask", state="close")
         self.pill_send("status", state="listening")
+        if wav is None:
+            self.start_press_shot("the talk key")
 
     def read_talk(self) -> None:
         """The talk engine's events: speech heard, the take's text (then the question goes to the agent), or an error."""
@@ -708,6 +793,7 @@ class Agent:
         self.log(f"follow-up take started, pid {session.pid}")
         # Not "listening" over the answer: the island keeps the answer and shows a small line for the take.
         self.pill_send("status", state="listening", followup=True)
+        self.start_press_shot("a follow-up take")
 
     def cancel_followup(self, reason: str) -> bool:
         """End a running follow-up take now, with no question. The island goes to its idle line.
@@ -1110,6 +1196,8 @@ class Agent:
             "dry_run": self.dry_run,
             "session": {"file": self.session_file, "name": self.session_name},
             "deferred": self.deferred["op"] if self.deferred is not None else None,
+            "press_shot": self.press_shot["path"] if self.press_shot is not None else None,
+            "shot_running": self.shot is not None,
         }
 
     def begin_quit(self) -> None:
@@ -1124,6 +1212,115 @@ class Agent:
         if self.rpc is not None:
             self.rpc.close()
             self.quit_deadline = time.monotonic() + QUIT_WAIT_S
+
+    # -- screenshots at a key press (screen.py) -------------------------------
+
+    def start_press_shot(self, reason: str) -> None:
+        """A screenshot of the focused window, taken by a child process: at a key press, an open field or a toggle.
+
+        One at a time: while one runs, nothing new starts. A failure is logged only; the question then has no Screen line.
+        """
+        if not self.press_shots_on or self.shot is not None or self.quit_started:
+            return
+        folder = screen.shots_folder(self.directory)
+        try:
+            screen.ensure_folder(folder)
+            out = screen.new_name(folder, "press")
+            command = [sys.executable, SCREEN_SCRIPT, "capture", "--mode", "window", "--out", out]
+            with open(os.path.join(self.directory, SHOT_LOG_NAME), "ab") as log:
+                proc = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=log,
+                    start_new_session=True,
+                    close_fds=True,
+                    env=self.env,
+                )
+        except OSError as err:
+            self.log(f"screenshot not started: {err}")
+            return
+        os.set_blocking(proc.stdout.fileno(), False)
+        self.shot = ShotRun("press", proc, out, time.time(), time.monotonic())
+        self.log(f"screenshot started ({reason})")
+
+    def read_shot(self) -> None:
+        """The screenshot child's output (its path). The end of the output ends the run."""
+        shot = self.shot
+        if shot is None:
+            return
+        while True:
+            try:
+                chunk = os.read(shot.fd, 4096)
+            except BlockingIOError:
+                return
+            except OSError:
+                chunk = b""
+            if not chunk:
+                self.finish_shot()
+                return
+            shot.buf += chunk
+
+    def tick_shot(self, now: float) -> None:
+        shot = self.shot
+        if shot is None:
+            return
+        if now >= shot.kill_at:
+            self.log("screenshot did not finish in time: it is stopped")
+            kill_shot(shot.proc)
+            self.finish_shot()
+        elif shot.proc.poll() is not None:
+            # The child has exited: read what it wrote (its pipe may stay open a little longer).
+            self.read_shot()
+            if self.shot is shot:
+                self.finish_shot()
+
+    def finish_shot(self) -> None:
+        shot = self.shot
+        if shot is None:
+            return
+        self.shot = None
+        try:
+            shot.proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            code = shot.proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            shot.proc.kill()
+            code = shot.proc.wait()
+        path = shot.buf.decode("utf-8", "replace").strip()
+        if code == 0 and path and os.path.isfile(path):
+            if shot.kind == "press":
+                self.press_shot = {"path": path, "wall": shot.wall, "mono": shot.mono}
+            self.log(f"screenshot {shot.kind} saved: {path}")
+        else:
+            self.log(f"screenshot failed (exit {code}); details in {os.path.join(self.directory, SHOT_LOG_NAME)}")
+        self.release_question(time.monotonic())
+
+    def release_question(self, now: float) -> None:
+        """Send a held question once its screenshot has ended, or its wait has run out (without the Screen line)."""
+        held = self.held_question
+        if held is None:
+            return
+        if self.shot is not None and now < held["until"]:
+            return
+        self.held_question = None
+        if self.run is not None and self.rpc is not None:
+            self._send_prompt(held["question"])
+
+    def abandon_shot(self) -> None:
+        """Stop a screenshot child at shutdown. Nothing is sent for it."""
+        shot = self.shot
+        if shot is None:
+            return
+        self.shot = None
+        kill_shot(shot.proc)
+        try:
+            shot.proc.stdout.close()
+        except OSError:
+            pass
+        shot.proc.wait()
 
     # -- timers --------------------------------------------------------------
 
@@ -1143,6 +1340,8 @@ class Agent:
         self.maybe_apply_deferred()
         self.launched = [proc for proc in self.launched if proc.poll() is None]
         self.tick_talk(now)
+        self.tick_shot(now)
+        self.release_question(now)
 
     # -- the loop ------------------------------------------------------------
 
@@ -1160,6 +1359,9 @@ class Agent:
         talk_fd = self.talk.fd if self.talk is not None else None
         if talk_fd is not None:
             readable.append(talk_fd)
+        shot_fd = self.shot.fd if self.shot is not None else None
+        if shot_fd is not None:
+            readable.append(shot_fd)
         try:
             r, w, _ = select.select(readable, writable, [], timeout)
         except InterruptedError:
@@ -1171,6 +1373,8 @@ class Agent:
                 self.guarded(self.handle_pill_event, event)
         if talk_fd is not None and talk_fd in r:
             self.guarded(self.read_talk)
+        if shot_fd is not None and shot_fd in r:
+            self.guarded(self.read_shot)
         if self.rpc is not None and self.rpc.stdout_fd in r:
             for record in self.rpc.read():
                 self.guarded(self.handle_record, record)
@@ -1213,6 +1417,7 @@ class Agent:
             if self.talk is not None:
                 self.talk.kill()
                 self.finish_talk()
+            self.abandon_shot()
             if self.rpc is not None:
                 self.rpc.close()
                 if self.rpc.wait(QUIT_WAIT_S) is None:

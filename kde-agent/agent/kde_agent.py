@@ -5,6 +5,8 @@
                                 the take ends at the pause. Recording: end the take now (keep it). Answering:
                                 nothing new starts, the island says so. After an answer: a follow-up question.
     kde-agent toggle            show or hide the ask field (for scripts; no shortcut needs it)
+    kde-agent shot [--monitor]  a screenshot now of the focused window (--monitor: the monitor under the cursor);
+                                prints the file's path (no daemon needed)
     kde-agent ask "question"    ask the agent; prints the answer (--json for all fields)
     kde-agent search "query" [-n 5] [--show]   find videos (yt-dlp); --show puts them on the pill as cards
     kde-agent cards [--clear] [JSON|-]         show cards (the agent's list), or hide them
@@ -53,6 +55,7 @@ if HERE not in sys.path:
 import guide  # noqa: E402
 import memory  # noqa: E402
 import pi_command  # noqa: E402
+import screen  # noqa: E402
 from agentd import (  # noqa: E402
     AGENT_SOCKET_NAME,
     DAEMON_LOG_NAME,
@@ -206,6 +209,8 @@ def build_parser() -> argparse.ArgumentParser:
     forget.add_argument("key", nargs="+")
     sub.add_parser("memory", help="list the remembered facts")
     sub.add_parser("toggle", help="show or hide the ask field (for scripts; the shortcut is talk)")
+    shot_parser = sub.add_parser("shot", help="take a screenshot of the focused window now and print its file's path")
+    shot_parser.add_argument("--monitor", action="store_true", help="the monitor under the cursor, not the focused window")
     sessions_parser = sub.add_parser("sessions", help="the recent conversations, newest first (at most 15)")
     sessions_parser.add_argument("--json", action="store_true", help="print the list as JSON")
     resume_parser = sub.add_parser(
@@ -274,6 +279,8 @@ def main(argv: Optional[list[str]] = None, env: Optional[dict[str, str]] = None)
         return cmd_forget(env, args)
     if command == "memory":
         return cmd_memory(env)
+    if command == "shot":
+        return cmd_shot(env, args)
     payload = {"cmd": {"toggle": "toggle", "stop": "stop", "new": "new", "status": "status", "start": "ping", "quit": "quit"}[command]}
     result = call(env, payload, timeout=10.0, start=command in ("toggle", "start"))
     if command == "start" and result.get("ok") is True:
@@ -474,6 +481,20 @@ def cmd_terminal(env: dict[str, str], args) -> int:
         print("kde-agent: it opens in the terminal when this answer ends.")
     else:
         print(f"kde-agent: opening \"{result.get('name')}\" in the terminal.")
+    return 0
+
+
+# -- screenshots -----------------------------------------------------------------
+
+def cmd_shot(env: dict[str, str], args) -> int:
+    """A screenshot now, in this process (no daemon). The path goes to stdout; a failure exits 1 with the reason."""
+    folder = screen.shots_folder(pill_directory(env))
+    try:
+        path = screen.capture(folder, "shot", "monitor" if args.monitor else "window", env=env)
+    except screen.ScreenError as err:
+        sys.stderr.write(f"kde-agent: {err}\n")
+        return 1
+    print(path)
     return 0
 
 
