@@ -293,6 +293,7 @@ class KdeAgentStepTests(unittest.TestCase):
                          "Searching videos for building a nether portal")
         self.assertEqual(m.kde_agent_step("kde-agent pip choose 2"), "Opening picture-in-picture")
         self.assertEqual(m.kde_agent_step("kde-agent pip corner tl"), "Moving picture-in-picture")
+        self.assertEqual(m.kde_agent_step("kde-agent pip size bigger"), "Resizing picture-in-picture")
         self.assertEqual(m.kde_agent_step("/home/x/bin/kde-agent remember 'bottom right'"), "Remembering a fact")
         self.assertIsNone(m.kde_agent_step("ls -la"))
 

@@ -211,6 +211,138 @@ class PictureInPictureTests(GuideDaemonCase):
         self.assertEqual(self.play()["pip"]["corner"], "tr")
 
 
+class PipStateTests(GuideDaemonCase):
+    """The player's report (pill-events.sock, event "pip") moves the state: starting, then playing or error."""
+
+    STREAM = "https://rr1.googlevideo.com/videoplayback?id=state"
+
+    def play(self, url=None):
+        return self.send({"cmd": "pip", "action": "play", "url": url or self.STREAM, "source_url": PAGE_2, "title": "Portal video"})
+
+    def pip_status(self):
+        return (self.send({"cmd": "status"}) or {}).get("pip") or {}
+
+    def report(self, record):
+        send_event(self.pill_dir, dict({"event": "pip"}, **record))
+
+    def test_a_play_is_starting_until_the_player_reports(self):
+        self.play()
+        state = self.pip_status()
+        self.assertEqual((state["status"], state["error"]), ("starting", ""))
+
+    def test_the_playing_report_sets_playing(self):
+        self.play()
+        self.report({"state": "playing", "url": self.STREAM})
+        self.assertTrue(self.wait_until(lambda: self.pip_status().get("status") == "playing"))
+        self.assertEqual(self.pip_status()["error"], "")
+
+    def test_a_report_without_a_url_applies_to_the_current_video(self):
+        self.play()
+        self.report({"state": "playing"})
+        self.assertTrue(self.wait_until(lambda: self.pip_status().get("status") == "playing"))
+
+    def test_the_error_report_keeps_its_text_and_shows_a_step(self):
+        self.play()
+        self.report({"state": "error", "text": "Could not open file", "url": self.STREAM})
+        self.assertTrue(self.wait_until(lambda: self.pip_status().get("status") == "error"))
+        state = self.pip_status()
+        self.assertEqual(state["error"], "Could not open file")
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text") == "Picture-in-picture did not play: Could not open file" for m in ms)))
+
+    def test_an_error_without_text_says_the_video_did_not_open(self):
+        self.play()
+        self.report({"state": "error"})
+        self.assertTrue(self.wait_until(lambda: self.pip_status().get("status") == "error"))
+        self.assertEqual(self.pip_status()["error"], "the video did not open")
+
+    def test_a_report_about_another_stream_is_old_and_ignored(self):
+        self.play()
+        self.report({"state": "error", "text": "old video", "url": "https://rr1.googlevideo.com/videoplayback?id=old"})
+        self.report({"state": "playing", "url": "https://rr1.googlevideo.com/videoplayback?id=old"})
+        self.report({"state": "playing", "url": self.STREAM})  # the datagrams are read in order: the old ones came first
+        self.assertTrue(self.wait_until(lambda: self.pip_status().get("status") == "playing"))
+        self.assertEqual(self.pip_status()["error"], "", "the old error was not kept")
+
+    def test_a_report_with_no_video_playing_is_ignored(self):
+        self.report({"state": "playing"})
+        self.report({"state": "error", "text": "x"})
+        self.assertEqual(self.send({"cmd": "ping"})["ok"], True, "the daemon keeps running")
+        self.assertIsNone(self.pip_status().get("status"))
+        self.assertIsNone(self.send({"cmd": "status"})["pip"])
+
+    def test_a_play_again_starts_again_and_a_close_forgets_the_video(self):
+        self.play()
+        self.report({"state": "error", "text": "boom", "url": self.STREAM})
+        self.assertTrue(self.wait_until(lambda: self.pip_status().get("status") == "error"))
+        self.play()
+        self.assertEqual(self.pip_status()["status"], "starting", "the same stream is played again")
+        self.report({"state": "playing", "url": self.STREAM})
+        self.assertTrue(self.wait_until(lambda: self.pip_status().get("status") == "playing"))
+        self.send({"cmd": "pip", "action": "pause"})
+        self.assertEqual(self.pip_status()["status"], "playing", "a pause keeps the state")
+        self.send({"cmd": "pip", "action": "close"})
+        self.assertIsNone(self.send({"cmd": "status"})["pip"])
+        self.report({"state": "playing", "url": self.STREAM})
+        self.assertIsNone(self.send({"cmd": "status"})["pip"], "a report after close changes nothing")
+
+    def test_the_state_is_in_status_for_the_cli_to_read(self):
+        self.play()
+        self.report({"state": "playing", "url": self.STREAM})
+        self.assertTrue(self.wait_until(lambda: self.pip_status().get("status") == "playing"))
+        status = self.send({"cmd": "status"})
+        self.assertEqual(status["pip"]["status"], "playing")
+        self.assertEqual(status["pip"]["url"], self.STREAM)
+
+
+class PipSizeTests(GuideDaemonCase):
+    """The player's width: 854 by default, changed by `pip size`, kept across videos, sent to the overlay."""
+
+    def size(self, **request):
+        return self.send(dict({"cmd": "pip", "action": "size"}, **request))
+
+    def test_the_default_is_854_and_the_status_shows_it(self):
+        self.assertEqual(self.send({"cmd": "status"})["pip_width"], 854)
+
+    def test_the_environment_sets_the_start_width(self):
+        env = dict(self.env, KDE_AGENT_PIP_WIDTH="1280")
+        agent = agentd.Agent(env, self.transport, paths=pi_command.default_paths(agent_home=env["KDE_AGENT_HOME"]), log=lambda text: None)
+        self.assertEqual(agent.pip_width, 1280)
+        self.assertEqual(agentd.Agent(dict(env, KDE_AGENT_PIP_WIDTH="huge"), self.transport, log=lambda text: None).pip_width, 854)
+
+    def test_bigger_and_smaller_step_by_a_quarter_of_the_width(self):
+        result = self.size(step="bigger")
+        self.assertEqual((result["ok"], result["width"], result["height"]), (True, 1068, 601))
+        self.assertEqual(self.size(step="smaller")["width"], 854)
+        self.assertEqual(self.send({"cmd": "status"})["pip_width"], 854)
+
+    def test_a_width_or_a_word_sets_the_size_within_the_limits(self):
+        self.assertEqual(self.size(width=1280)["width"], 1280)
+        self.assertEqual(self.size(width=1600)["height"], 900)
+        self.assertEqual(self.size(width=99999)["width"], 1920)
+        self.assertEqual(self.size(width=1)["width"], 854)
+
+    def test_a_request_with_no_size_is_refused(self):
+        result = self.send({"cmd": "pip", "action": "size", "width": "wide"})
+        self.assertEqual(result["ok"], False)
+        self.assertIn("pip size takes", result["error"])
+
+    def test_the_size_goes_to_the_overlay_and_the_next_video_keeps_it(self):
+        self.agent.dry_run = False  # the dry run records only; this test reads what the overlay would get
+        self.size(width=1280)
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "pip" and m.get("state") == "size" for m in ms)))
+        self.assertEqual(self.pill_kinds("pip", "size")[-1]["width"], 1280)
+        self.send({"cmd": "pip", "action": "play", "url": "https://rr1.googlevideo.com/videoplayback?id=size", "source_url": PAGE_2, "title": "T"})
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "pip" and m.get("state") == "play" for m in ms)))
+        pip_messages = [m for m in self.capture.messages if m.get("kind") == "pip"]
+        self.assertEqual([m["state"] for m in pip_messages[-2:]], ["size", "play"], "the size is sent with each play")
+        self.assertEqual(pip_messages[-2]["width"], 1280)
+        self.assertEqual(self.send({"cmd": "status"})["pip_width"], 1280)
+
+    def test_a_size_message_has_a_step_for_the_island(self):
+        self.size(width=1600)
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text") == "Picture-in-picture size: 1600 x 900" for m in ms)))
+
+
 class TalkTests(GuideDaemonCase):
     def test_a_spoken_question_is_asked_and_answered(self):
         self.talk_text = "2+2"

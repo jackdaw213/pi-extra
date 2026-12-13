@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import threading
 import time
 import unittest
 from unittest import mock
@@ -17,7 +18,7 @@ from unittest import mock
 import guide
 import kde_agent
 import memory
-from fixtures import agent_environment, make_agent_dir, new_root
+from fixtures import agent_environment, make_agent_dir, new_root, send_event
 
 SEARCH = "\n".join(
     json.dumps({"id": f"vid{n:08d}", "title": f"Portal guide {n}", "channel": f"chan {n}", "duration": 60 * n,
@@ -35,11 +36,98 @@ def fake_yt_dlp(argv, timeout):
     return 1, "", "unexpected"
 
 
+def fake_fetch(url):
+    """The stream answers at once (the probe of the stream URL): no network in the tests."""
+    return 206
+
+
 def run_cli(env, *argv):
     out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.object(guide, "run_command", fake_yt_dlp):
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.object(guide, "run_command", fake_yt_dlp), \
+            mock.patch.object(guide, "fetch_status", fake_fetch):
         status = kde_agent.main(list(argv), env=env)
     return status, out.getvalue(), err.getvalue()
+
+
+class PipWaitTests(unittest.TestCase):
+    """`pip choose` and `pip play` wait for the player's report, through the daemon (a real daemon process).
+
+    The overlay is not started (KDE_AGENT_OVERLAY=off); a helper thread plays its part: when the daemon shows
+    the video as starting, the helper sends the player's report to pill-events.sock, as the overlay does.
+    """
+
+    def setUp(self):
+        self.root = new_root()
+        self.pill_dir = os.path.join(self.root, "pills")
+        os.makedirs(self.pill_dir, mode=0o700)
+        make_agent_dir(self.root)
+        self.env = agent_environment(self.root, self.pill_dir, extra={"KDE_AGENT_MEMORY": os.path.join(self.root, "memory.json")})
+        self.control = os.path.join(self.pill_dir, "agent.sock")
+        self.assertNotIn("KDE_AGENT_DRY_RUN", self.env)
+        status, _out, err = run_cli(self.env, "search", "--show", "portal")
+        self.assertEqual(status, 0, err)
+
+    def tearDown(self):
+        if os.path.exists(self.control):
+            kde_agent.request(self.control, {"cmd": "quit"}, timeout=5)
+            end = time.monotonic() + 5
+            while os.path.exists(self.control) and time.monotonic() < end:
+                time.sleep(0.05)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def player_answers(self, record):
+        """A helper thread: once the daemon shows the video as starting, the player's report is sent."""
+
+        def run():
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                state = (kde_agent.request(self.control, {"cmd": "status"}, timeout=5) or {}).get("pip") or {}
+                if state.get("status") == "starting":
+                    send_event(self.pill_dir, dict({"event": "pip"}, **record))
+                    return
+                time.sleep(0.02)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        return worker
+
+    def test_choose_waits_for_the_player_and_says_it_plays(self):
+        helper = self.player_answers({"state": "playing", "url": STREAM})
+        status, out, err = run_cli(self.env, "pip", "choose", "2", "--corner", "bl")
+        helper.join(5)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(out.strip(), "kde-agent: playing Portal guide 2 in the bl corner")
+        self.assertEqual(kde_agent.request(self.control, {"cmd": "status"}, timeout=5)["pip"]["status"], "playing")
+
+    def test_a_player_error_is_printed_and_fails_the_command(self):
+        helper = self.player_answers({"state": "error", "text": "Could not open file", "url": STREAM})
+        status, out, err = run_cli(self.env, "pip", "choose", "2")
+        helper.join(5)
+        self.assertEqual(status, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err.strip(), "kde-agent: the video did not play: Could not open file")
+
+    def test_no_answer_in_time_fails_the_command(self):
+        with mock.patch.object(kde_agent, "PIP_WAIT_S", 1.0):
+            status, out, err = run_cli(self.env, "pip", "choose", "2")
+        self.assertEqual(status, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err.strip(), "kde-agent: the player gave no answer in 1 s")
+
+    def test_pip_play_waits_too(self):
+        helper = self.player_answers({"state": "playing", "url": STREAM})
+        status, out, err = run_cli(self.env, "pip", "play", "https://www.youtube.com/watch?v=vid00000003", "--title", "Third")
+        helper.join(5)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(out.strip(), "kde-agent: playing Third in the br corner")
+
+    def test_a_chain_of_choose_and_corner_runs_in_order(self):
+        helper = self.player_answers({"state": "playing", "url": STREAM})
+        status, _out, err = run_cli(self.env, "pip", "choose", "2")
+        helper.join(5)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(run_cli(self.env, "pip", "corner", "tr")[0], 0)
+        self.assertEqual(kde_agent.request(self.control, {"cmd": "status"}, timeout=5)["pip"]["corner"], "tr")
 
 
 class GuideCliTests(unittest.TestCase):
@@ -98,6 +186,22 @@ class GuideCliTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("no card 9", err)
         self.assertIsNone(self.status()["pip"])
+
+    def test_pip_size_words_and_steps_change_the_width_the_daemon_keeps(self):
+        status, out, _err = run_cli(self.env, "pip", "size", "bigger")
+        self.assertEqual(status, 0)
+        self.assertIn("picture-in-picture size 1068 x 601", out)
+        self.assertEqual(run_cli(self.env, "pip", "size", "large")[1].strip(), "kde-agent: picture-in-picture size 1600 x 900")
+        self.assertEqual(run_cli(self.env, "pip", "size", "5000")[1].strip(), "kde-agent: picture-in-picture size 1920 x 1080")
+        self.assertEqual(run_cli(self.env, "pip", "size", "small")[1].strip(), "kde-agent: picture-in-picture size 854 x 480")
+        self.assertEqual(run_cli(self.env, "pip", "size", "smaller")[1].strip(), "kde-agent: picture-in-picture size 854 x 480")
+        self.assertEqual(self.status()["pip_width"], 854)
+
+    def test_a_bad_size_is_refused_before_the_daemon_is_asked(self):
+        status, _out, err = run_cli(self.env, "pip", "size", "huge")
+        self.assertEqual(status, 1)
+        self.assertIn("a size is a width in pixels", err)
+        self.assertFalse(os.path.exists(self.control), "a refused size does not start the daemon")
 
     def test_pip_controls_and_corner_words(self):
         run_cli(self.env, "pip", "play", "https://www.youtube.com/watch?v=vid00000003", "--title", "Third")

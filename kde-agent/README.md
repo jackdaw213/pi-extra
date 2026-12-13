@@ -1043,6 +1043,7 @@ lasts until `kde-agent new`, a question that starts with "new conversation", or 
     kde-agent cards [--clear] [JSON|-]         show cards, or hide them
     kde-agent pip choose N [--corner C]        play card N in a corner (picture-in-picture)
     kde-agent pip play URL | pause | resume | close | corner C
+    kde-agent pip size W|small|medium|large|bigger|smaller   the player's width (854 to 1920)
     kde-agent remember "fact" | forget KEY | memory
     kde-agent stop                stop the answer that runs, or the follow-up take that listens (the pill's Stop does the same)
     kde-agent new                 start a new conversation
@@ -1131,13 +1132,15 @@ daemon), `pi.log` (the Pi process's stderr). The overlay's `pill.sock` is the sh
 - `KDE_AGENT_STATE_DIR`: the takeover flag file (`pause`). The pill's Pause writes it.
 - `KDE_AGENT_MEMORY`: the memory file (default `~/.pi/agent/kde-agent/memory.json`). See "Guide helper".
 - `KDE_AGENT_PIP_CORNER`: the picture-in-picture corner when a command does not name one (default `br`).
+- `KDE_AGENT_PIP_WIDTH`: the picture-in-picture width at the start (default 854; clamped to 854 to 1920).
 - `KDE_AGENT_IDLE_NEW_S`: seconds without an answer before the next question starts a new conversation
   (default 600; 0 turns it off).
 - `KDE_AGENT_FOLLOWUP`: `off`, `0`, `false` or `no` turns off the follow-up take after a microphone
   answer (default: on). `KDE_AGENT_FOLLOWUP_MS`: the follow-up's no-speech window (default 6000).
 - `KDE_AGENT_TERMINAL_CMD`: the command `kde-agent terminal` runs instead of Konsole (words; `{session}`
   and `{home}` are replaced). Tests use it to record the launch; the default is host-run + Konsole.
-- `KDE_AGENT_DRY_RUN=1`: a test run. The picture-in-picture is recorded but never sent to the overlay.
+- `KDE_AGENT_DRY_RUN=1`: a test run. The picture-in-picture is recorded but never sent to the overlay, and
+  `pip choose` and `pip play` do not wait for a player.
 - `talk.log` (in the pill directory): the voice input engine's stderr.
 
 ### Measured (2026-12-12, strata local model)
@@ -1185,7 +1188,7 @@ the model or a terminal window.
 While a game runs, the operator presses a hotkey and talks: "find a guide for building a nether
 portal in minecraft". The agent searches YouTube, shows five numbered cards in a strip under the
 status pill (left to right, top of the screen, never the middle), and asks which one. The operator
-says "video three". The agent plays it in a small window in a corner (default bottom right). The
+says "video three". The agent plays it in a window in a corner (default bottom right, 854 x 480). The
 agent keeps the operator's decisions (a corner, "just pick the best one") and uses them next time.
 Answers are text only: nothing is spoken.
 
@@ -1232,15 +1235,84 @@ Answers are text only: nothing is spoken.
   no keyboard. The cards hide when a choice is made, after 60 s with no choice, or on
   `kde-agent cards --clear`. The page URL is kept by the daemon, never sent to the overlay.
 - Choice: `kde-agent pip choose N` reads card N from the daemon, asks yt-dlp for the progressive stream
-  (`best[height<=480][acodec!=none][vcodec!=none]`, one fallback `best[height<=480]`), sends the stream
-  URL to the player and hides the cards.
+  (`best[height<=480][acodec!=none][vcodec!=none]`, one fallback `best[height<=480]`), checks that the
+  stream answers (see "The stream probe"), sends the stream URL to the player, hides the cards, and waits
+  for the player's answer (see "The state report").
 - Player (the PiP): `overlay/qml/Pip.qml`, a layer-shell window in the overlay with QtMultimedia
   (PySide6 6.12, FFmpeg backend). Measured offscreen: QtMultimedia decodes the progressive stream
-  (640x360, with audio) and renders its frames, so mpv is not needed. Anchored to a corner, 400x225,
-  24 px from the edges, click-through, no keyboard (`KeyboardInteractivityNone`, no activation on show):
-  the game keeps its focus and its clicks. A capture hides the picture (not the sound), then shows it
-  again. Controls: `kde-agent pip pause|resume|close|corner tl|tr|bl|br`, or words such as "bottom left".
-  The overlay does not exit while a picture-in-picture plays (`check_exit`).
+  (640x360, with audio) and renders its frames, so mpv is not needed. Anchored to a corner, 854 x 480
+  by default (see "Player size"), 24 px from the edges, click-through, no keyboard
+  (`KeyboardInteractivityNone`, no activation on show): the game keeps its focus and its clicks. A
+  capture hides the picture (not the sound), then shows it again. Controls: `kde-agent pip
+  pause|resume|close|corner tl|tr|bl|br`, or words such as "bottom left". The overlay does not exit while
+  a picture-in-picture plays (`check_exit`).
+
+#### The stream probe
+
+YouTube refuses a new stream URL with HTTP 403 for the first second or two after yt-dlp prints it.
+Then the same URL answers with 206. The player opens the URL at once, so it gives up on the 403.
+`kde-agent` therefore probes the URL before it sends it to the player (`agent/guide.py`, `wait_for_stream`):
+
+- Each try sends `GET` with `Range: bytes=0-1023` and a browser User-Agent. The timeout is 5 s.
+- HTTP 200 or 206: the stream is ready.
+- HTTP 403, HTTP 5xx, or no answer: the probe tries again after 1 s. It stops after about 8 s.
+- Any other status, such as 404: the probe stops at once. The URL is not a stream.
+- Still refused at the end: the command fails with `YouTube refused the video stream (HTTP 403)`.
+  No player starts. Other sites get "the video site refused the video stream".
+
+The probe is a parameter (`probe=` in `resolve_stream`). The tests use fakes, so no test opens a
+connection.
+
+#### Player retries and the seek back
+
+QtMultimedia can still fail after the probe. A player error does this (`Pip.qml`):
+
+- The player loads the stream again after 1.5 s (`retryDelay`). It does this at most 4 times
+  (`maxRetries`) for each source. A new play starts the count again, also for the same URL.
+- An error in the middle of the video: once the stream can seek, the player goes back to the last
+  position it played.
+- When the fourth retry fails, the player reports `error` (see below) and stops retrying.
+
+#### The state report: playing or error
+
+The player tells the daemon what happens. The overlay sends one datagram to `pill-events.sock`:
+
+    {"event": "pip", "state": "playing", "url": "<stream URL>"}
+    {"event": "pip", "state": "error", "text": "<short error>", "url": "<stream URL>"}
+
+- `playing`: the video plays (its first frame, or the state Playing with the media buffered). It is
+  sent once for each play.
+- `error`: the retries failed. The text is the player's error text (200 characters at most).
+- The daemon keeps the state as `pip.status` in `kde-agent status`. It is `starting` after a play, then
+  `playing` or `error`; the error text is in `pip.error`. A pause, a resume or a corner change does not
+  change it.
+- The daemon ignores a report about another stream. A late report of an old video cannot change a new one.
+- `kde-agent pip choose N` and `kde-agent pip play URL` wait for the report. They read the daemon's
+  state every 0.5 s, for 15 s at most (`PIP_WAIT_S` in `kde_agent.py`). Then:
+  - `playing`: `kde-agent: playing <title> in the <corner> corner`. Exit 0.
+  - `error`: `kde-agent: the video did not play: <error>`. Exit 1.
+  - No report in 15 s: `kde-agent: the player gave no answer in 15 s`. Exit 1.
+  - The picture-in-picture is closed or replaced before it plays: exit 1.
+- `KDE_AGENT_DRY_RUN=1`: the command does not wait. It prints the same line as before.
+
+#### Player size: `kde-agent pip size`
+
+    kde-agent pip size bigger            25 % wider (the height follows: 16:9)
+    kde-agent pip size smaller           25 % narrower
+    kde-agent pip size small             854 pixels wide (854 x 480)
+    kde-agent pip size medium            1280 pixels wide (1280 x 720)
+    kde-agent pip size large             1600 pixels wide (1600 x 900)
+    kde-agent pip size 1100              any width in pixels
+
+- The default is 854 x 480. It is also the minimum. The maximum is 1920 x 1080.
+- A width outside 854 to 1920 is clamped to that range. The height is the width times 9 / 16, rounded.
+- The overlay keeps the player on its output: at most the output's width less 24 px on each side. On a
+  narrow screen the player can be narrower than 854 px.
+- `bigger` and `smaller` use the width the daemon keeps, so repeated steps add up.
+- The size is kept for the next video. `pip size` works with no video playing.
+- The daemon sends `{"kind": "pip", "state": "size", "width": W}` to the overlay before each play, and
+  after each change.
+- `KDE_AGENT_PIP_WIDTH` sets the start width. It takes a width or a size word. Anything else is 854.
 
 ### Memory: `kde-agent remember`, `forget`, `memory`
 
@@ -1267,7 +1339,7 @@ The pill keeps its own kinds and states. The guide adds:
 |---|---|---|
 | `step` | `text` | the daemon and the tool steps: "Searching videos for ...", "Found 5 videos. ...", "Opening picture-in-picture: <title>", "Still working. Click Stop to cancel." |
 | `cards` | `state` show or hide, `items` | the daemon (`kde-agent cards`, `search --show`) |
-| `pip` | `state` play, pause, resume, close, corner; `url`, `text`, `corner` | the daemon (`kde-agent pip`) |
+| `pip` | `state` play, pause, resume, close, corner, size; `url`, `text`, `corner`, `width` | the daemon (`kde-agent pip`) |
 
 A follow-up take sends `listening` with `followup: true`: the island keeps the answer and shows a small line.
 The voice input has its own status states: `listening`, `hearing` and `transcribing` (the island shows
@@ -1282,6 +1354,8 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
   the PATH of the agent's bash (`agent/bin` first, so `kde-agent` works from the model's shell).
 - `kde_agent.py`: the commands above. `search`, `remember`, `forget` and `memory` read or write files
   and need no daemon; the others start it when it is not running.
+- `guide.py`: the stream probe, the size words and steps, the default width. `protocol.py`: the size
+  message and the player's report (`encode_pip_event`). `Pip.qml`: the retries, the seek back, the reports.
 - `talk.py`: the settings (from pi-voice.json and the catalog), the engine's command line, and the
   event reader (a non-blocking pipe). A second press before the engine's first event is sent with that
   event, so a quick double press is not lost.
@@ -1295,7 +1369,8 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
   follow-up take after an answer, and its no-speech window.
 - `KDE_AGENT_STT_THREADS` (4), `KDE_AGENT_TALK_SILENCE_MS` (2000), `KDE_AGENT_TALK_NO_SPEECH_MS`
   (8000), `KDE_AGENT_TALK_MAX_MS` (30000), `KDE_AGENT_NODE`.
-- `KDE_AGENT_PIP_CORNER` (`br`), `KDE_AGENT_MEMORY`, `KDE_AGENT_DRY_RUN=1`.
+- `KDE_AGENT_PIP_CORNER` (`br`), `KDE_AGENT_PIP_WIDTH` (854; a width from 854 to 1920, or a size word),
+  `KDE_AGENT_MEMORY`, `KDE_AGENT_DRY_RUN=1`.
 
 ### Tests
 
@@ -1304,7 +1379,9 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
   `fake_talk.py`, the CLI against a real daemon with yt-dlp replaced), and the overlay's suite (the
   pure state, and the two windows on the offscreen Qt platform, plus a QtMultimedia decode of a
   silent generated video with no audio output).
-- Nothing in the tests opens a microphone, loads a model, touches the network or plays sound.
+- Nothing in the tests opens a microphone, loads a model, touches the internet or plays sound. The
+  player tests use a local HTTP server on 127.0.0.1 and a short silent video (ffmpeg). The stream probe
+  uses a fake fetch. The CLI's wait tests run a real daemon; a helper thread sends the player's report.
 
 ### Checking it live (main agent)
 
@@ -1313,7 +1390,8 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
    6 s: the small follow-up line goes. After the rest of the answer's hold, the island shows the idle line.
 2. Say "video three". The picture-in-picture plays bottom right. Check that the game keeps its focus
    and its input (type in the game during playback).
-3. `kde-agent pip corner tl`, `pip pause`, `pip resume`, `pip close`.
+3. `kde-agent pip corner tl`, `pip pause`, `pip resume`, `pip close`. `kde-agent pip size bigger`, then
+   `kde-agent pip size small`. The command prints the size; `kde-agent status` shows `pip.status`.
 4. `kde-agent remember "picture-in-picture in the top left"`, then search again: the agent uses
    the corner without asking.
 5. `kde-agent status` shows `cards`, `pip`, `memory`.
@@ -1326,7 +1404,10 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
 - yt-dlp's stream URLs expire after a few hours; a video that is playing keeps its stream, a new
   choice resolves a new one.
 - The picture-in-picture and the cards are verified offscreen; the live layer-shell placement, the
-  focus behaviour and the audio output are not verified until the live test.
+  focus behaviour and the audio output are not verified until the live test. The offscreen output is
+  800 px wide, so the tests check the size fitted to it.
+- The retries and the seek back are verified offscreen, with a local server. The stream probe is tested
+  with fakes only. Its effect on YouTube's 403 window, and the seek on a real stream, need the live test.
 - The picture-in-picture plays the video's sound through the default audio output (QtMultimedia). `pip pause`
   stops both picture and sound. Nothing is spoken: the agent's answers are text only.
 - Non-YouTube pages work with `kde-agent pip play URL` when yt-dlp supports them; `search` is YouTube only.

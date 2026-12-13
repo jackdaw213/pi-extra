@@ -32,6 +32,11 @@ Guide (WP3b): the result cards and the picture-in-picture player.
   {"kind": "pip", "state": "play", "url": <stream URL>, "text": <title>, "corner": "tl"|"tr"|"bl"|"br"}
   {"kind": "pip", "state": "pause" | "resume" | "close"}
   {"kind": "pip", "state": "corner", "corner": ...}
+  {"kind": "pip", "state": "size", "width": W}   (854..1920; the height is W * 9 / 16)
+
+The player reports to the daemon on pill-events.sock (out, encode_pip_event):
+  {"event": "pip", "state": "playing", "url": <stream URL>}   the video plays
+  {"event": "pip", "state": "error", "text": <short error>, "url": <stream URL>}   the retries failed
 """
 
 from __future__ import annotations
@@ -68,9 +73,15 @@ MAX_DATAGRAM = 16_384
 PILL_KINDS = ("status", "thinking", "text", "step", "takeover", "clear", "ask", "cards", "pip")
 PILL_STATES = ("idle", "thinking", "acting", "paused", "done", "error", "stopped", "listening", "hearing", "transcribing")
 CARDS_STATES = ("show", "hide")
-PIP_STATES = ("play", "pause", "resume", "close", "corner")
+PIP_STATES = ("play", "pause", "resume", "close", "corner", "size")
 CORNERS = ("tl", "tr", "bl", "br")
 PIP_DEFAULT_CORNER = "br"
+# The player's size: 16:9, 854x480 at least, 1920x1080 at most. The overlay also keeps the output's margins.
+PIP_MIN_WIDTH = 854
+PIP_MAX_WIDTH = 1920
+PIP_DEFAULT_WIDTH = PIP_MIN_WIDTH
+PIP_EVENT_STATES = ("playing", "error")
+PIP_EVENT_TEXT_CHARS = 200
 CARDS_MAX = 9
 CARD_TITLE_CHARS = 200
 CARD_CHANNEL_CHARS = 120
@@ -198,6 +209,18 @@ class PillMessage:
     corner: str = ""
     # A status "listening" that starts a follow-up take (the answer stays on the island).
     followup: bool = False
+    # A picture-in-picture "size" message: the width in pixels (the height follows, see pip_height).
+    width: int = 0
+
+
+def clamp_pip_width(value: int) -> int:
+    """A player width in pixels, kept between PIP_MIN_WIDTH and PIP_MAX_WIDTH."""
+    return min(max(int(value), PIP_MIN_WIDTH), PIP_MAX_WIDTH)
+
+
+def pip_height(width: int) -> int:
+    """The player's height for a width: 16:9, rounded to the pixel."""
+    return int(width * 9 / 16 + 0.5)
 
 
 def _web_url(value: Any, limit: int) -> Optional[str]:
@@ -265,6 +288,7 @@ def parse_pill(data: bytes) -> Optional[PillMessage]:
     items: list[dict] = []
     url = ""
     corner = ""
+    width = 0
     if kind == "cards":
         items = parse_cards(raw.get("items")) if state == "show" else []
         if state == "show" and not items:
@@ -281,6 +305,11 @@ def parse_pill(data: bytes) -> Optional[PillMessage]:
             if state == "corner" and corner_raw not in CORNERS:
                 return None
         text = text[:CARD_TITLE_CHARS]
+    if kind == "pip" and state == "size":
+        number = _int_or_none(raw.get("width"))
+        if number is None:
+            return None
+        width = clamp_pip_width(number)
     return PillMessage(
         kind=kind,
         state=state if isinstance(state, str) else "",
@@ -291,6 +320,7 @@ def parse_pill(data: bytes) -> Optional[PillMessage]:
         url=url,
         corner=corner,
         followup=raw.get("followup") is True,
+        width=width,
     )
 
 
@@ -299,6 +329,22 @@ def encode_event(name: str) -> bytes:
     if name not in PILL_EVENTS:
         raise ValueError(f"unknown pill event {name!r}")
     return json.dumps({"event": name}).encode("utf-8")
+
+
+def encode_pip_event(state: str, text: str = "", url: str = "") -> bytes:
+    """The player's report: "playing" or "error" (with a short text), and the stream URL it is about.
+
+    The daemon ignores a report whose URL is not the video it plays now, so a late report of an older
+    video does not change the state of a new one.
+    """
+    if state not in PIP_EVENT_STATES:
+        raise ValueError(f"unknown picture-in-picture state {state!r}")
+    record: dict[str, Any] = {"event": "pip", "state": state}
+    if text:
+        record["text"] = text[:PIP_EVENT_TEXT_CHARS]
+    if url:
+        record["url"] = url[:PIP_URL_CHARS]
+    return json.dumps(record).encode("utf-8")
 
 
 def encode_ask(text: str) -> bytes:

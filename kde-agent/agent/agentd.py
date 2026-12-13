@@ -27,6 +27,10 @@ Guide and voice (WP3b): cards and picture-in-picture are kept here and forwarded
 question. Answers are text only. The pill gets short action steps (step datagrams), not the thinking
 stream.
 
+The picture-in-picture state (`pip` in `status`): "starting" after a play, then "playing" or "error"
+(with the error text) when the overlay's player reports (pill-events.sock, event "pip"). The player's
+width is kept across videos (KDE_AGENT_PIP_WIDTH; `pip size` changes it).
+
 Follow-up takes: after an answer to a microphone question ends normally, the daemon listens again by
 itself (a follow-up take, KDE_AGENT_FOLLOWUP_MS of no-speech window). Heard speech is asked and
 chains to the next follow-up. Silence ends the chain. A key press ends the take and keeps the words;
@@ -66,6 +70,7 @@ OVERLAY_DIR = os.path.normpath(os.path.join(HERE, "..", "overlay"))
 if OVERLAY_DIR not in sys.path:
     sys.path.insert(0, OVERLAY_DIR)
 from paths import ensure_private_dir, fix_environment  # noqa: E402
+from protocol import PIP_EVENT_TEXT_CHARS, clamp_pip_width, pip_height  # noqa: E402
 
 DEFAULT_PILL_DIR = "/tmp/kde-agent"
 AGENT_SOCKET_NAME = "agent.sock"
@@ -90,6 +95,10 @@ PILL_DIR_ENV = "KDE_AGENT_PILL_DIR"
 OVERLAY_ENV = "KDE_AGENT_OVERLAY"
 DRY_RUN_ENV = "KDE_AGENT_DRY_RUN"
 PIP_CORNER_ENV = "KDE_AGENT_PIP_CORNER"
+PIP_STATE_STARTING = "starting"
+PIP_STATE_PLAYING = "playing"
+PIP_STATE_ERROR = "error"
+PIP_NO_VIDEO_ERROR = "the video did not open"
 TALK_LOG_NAME = "talk.log"
 TERMINAL_LOG_NAME = "terminal.log"
 # A session command (new, switch, get_state) that Pi does not answer within this time: the child is restarted.
@@ -185,6 +194,8 @@ class Agent:
         self.talk_kill_deadline: Optional[float] = None
         self.cards: list[dict] = []
         self.pip: Optional[dict[str, Any]] = None
+        # The player's width, kept across videos (KDE_AGENT_PIP_WIDTH is the start value).
+        self.pip_width = guide.default_pip_width(env)
         self.rpc: Optional[RpcProcess] = None
         self.run: Optional[Run] = None
         self.run_waiters: list[Conn] = []
@@ -291,7 +302,7 @@ class Agent:
         self.pill_send("step", text=text)
 
     def pip_send(self, state: str, **fields: Any) -> None:
-        """A picture-in-picture message for the overlay. A dry run only records the state."""
+        """A picture-in-picture message for the overlay (play, pause, resume, close, corner, size). A dry run only records the state."""
         if self.dry_run:
             self.log(f"dry-run: picture-in-picture {state} {json.dumps(fields, ensure_ascii=False)}")
             return
@@ -522,6 +533,8 @@ class Agent:
             self.start_ask(text if isinstance(text, str) else "", None, source="pill")
         elif name == "ask_hide":
             self.field_open = False
+        elif name == "pip":
+            self.handle_pip_event(event)
 
     # -- CLI -----------------------------------------------------------------
 
@@ -752,6 +765,35 @@ class Agent:
             self.cards = []
             self.pill_send("cards", state="hide")
 
+    def handle_pip_event(self, event: dict[str, Any]) -> None:
+        """The player's report: "playing", or "error" with a text. A report about another stream is old: ignored."""
+        state = event.get("state")
+        if self.pip is None or state not in (PIP_STATE_PLAYING, PIP_STATE_ERROR):
+            return
+        url = event.get("url")
+        if isinstance(url, str) and url and url != self.pip.get("url"):
+            return
+        if state == PIP_STATE_PLAYING:
+            self.pip["status"] = PIP_STATE_PLAYING
+            self.pip["error"] = ""
+            self.log("picture-in-picture playing")
+            return
+        text = guide.clean_text(event.get("text"), PIP_EVENT_TEXT_CHARS) or PIP_NO_VIDEO_ERROR
+        self.pip["status"] = PIP_STATE_ERROR
+        self.pip["error"] = text
+        self.log(f"picture-in-picture error: {text}")
+        self.pill_send("step", text=f"Picture-in-picture did not play: {text}")
+
+    def pip_size_request(self, request: dict[str, Any]) -> Optional[int]:
+        """The width a `pip size` request asks for (clamped), or None when the request names no size."""
+        step = request.get("step")
+        if step in guide.PIP_STEP_WORDS:
+            return guide.stepped_width(self.pip_width, step)
+        width = request.get("width")
+        if isinstance(width, int) and not isinstance(width, bool):
+            return clamp_pip_width(width)
+        return None
+
     def handle_pip(self, request: dict[str, Any], conn: Conn) -> None:
         action = request.get("action")
         if action == "play":
@@ -765,8 +807,12 @@ class Agent:
                 return
             title = guide.clean_text(request.get("title"), guide.TITLE_CHARS)
             source_url = guide.web_url(request.get("source_url"))
-            self.pip = {"url": url, "source_url": source_url, "title": title, "corner": corner, "paused": False}
+            self.pip = {
+                "url": url, "source_url": source_url, "title": title, "corner": corner, "paused": False,
+                "status": PIP_STATE_STARTING, "error": "",
+            }
             self.hide_cards()  # a choice is made: the strip goes
+            self.pip_send("size", width=self.pip_width)
             self.pip_send("play", url=url, text=title, corner=corner)
             self.pill_send("step", text=("Opening picture-in-picture: " + title) if title else "Opening picture-in-picture")
         elif action in ("pause", "resume"):
@@ -794,8 +840,19 @@ class Agent:
             self.pip["corner"] = corner
             self.pip_send("corner", corner=corner)
             self.pill_send("step", text=f"Picture-in-picture moved to {corner}")
+        elif action == "size":
+            # The size is kept for the next video too, so it needs no video to be playing.
+            width = self.pip_size_request(request)
+            if width is None:
+                conn.reply({"ok": False, "error": "pip size takes a width (854 to 1920), small, medium, large, bigger or smaller"})
+                return
+            self.pip_width = width
+            self.pip_send("size", width=width)
+            self.pill_send("step", text=f"Picture-in-picture size: {width} x {pip_height(width)}")
+            conn.reply({"ok": True, "pip": self.pip_state(), "width": width, "height": pip_height(width)})
+            return
         else:
-            conn.reply({"ok": False, "error": "pip takes play, pause, resume, close or corner"})
+            conn.reply({"ok": False, "error": "pip takes play, pause, resume, close, corner or size"})
             return
         conn.reply({"ok": True, "pip": self.pip_state()})
 
@@ -1048,6 +1105,7 @@ class Agent:
             "follow_up": self.talk_followup,
             "cards": [{key: card[key] for key in ("n", "title", "channel", "duration")} for card in self.cards],
             "pip": self.pip_state(),
+            "pip_width": self.pip_width,
             "memory": self.memory_file,
             "dry_run": self.dry_run,
             "session": {"file": self.session_file, "name": self.session_name},

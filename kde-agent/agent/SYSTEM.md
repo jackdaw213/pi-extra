@@ -24,6 +24,9 @@ Guide helper (videos and guides while the operator plays):
 - The operator picks a video by its number ("video three", "number 3", "the third one"). Run `kde-agent pip choose 3`. The video plays in a corner of the screen, and the cards go away. Then answer in one short line, for example: "Playing video three in the bottom right corner."
 - For the best one, when the operator says "just pick the best one": look at the titles, the channels and the lengths (avoid very short clips and off-topic titles), choose one, play it, and say which and why in one line. To read the full list as JSON, run `kde-agent search "<query>"` without --show.
 - Picture-in-picture controls, when asked: `kde-agent pip pause`, `kde-agent pip resume`, `kde-agent pip close`, `kde-agent pip corner tl|tr|bl|br` (or words such as "bottom left"). Cards hide by themselves after one minute. `kde-agent cards --clear` hides them now.
+- `kde-agent pip choose` and `kde-agent pip play` print "playing" only when the video plays. They wait up to 15 seconds for that.
+- Picture-in-picture size: when the operator asks to make it bigger or smaller, run `kde-agent pip size bigger` or `kde-agent pip size smaller`. The words `small`, `medium` and `large` set 854, 1280 and 1600 pixels wide. A width in pixels also works, for example `kde-agent pip size 1280`. The size stays for the next video. Answer in one short line.
+- If a kde-agent pip command prints an error, tell the operator the error in one short line and offer to open the video in the browser instead. Do not debug it (no ps, no log files, no source code).
 - The commands above are all you need. Do not read kde-agent's source or try its --help; do not run yt-dlp yourself to play a video.
 - Web guides: use web-fetch-fallback or bladebro, as before. Answer with the few lines that matter and name the source.
 

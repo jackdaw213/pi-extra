@@ -6,14 +6,14 @@ player (PiP) is one video in a corner. It keeps playing until "close". Both take
 clicks (the windows are click-through); the operator uses the voice or the CLI.
 
 Messages (protocol.py): {"kind": "cards", "state": "show" | "hide", "items": [...]} and
-{"kind": "pip", "state": "play" | "pause" | "resume" | "close" | "corner", "url", "text", "corner"}.
+{"kind": "pip", "state": "play" | "pause" | "resume" | "close" | "corner" | "size", "url", "text", "corner", "width"}.
 """
 
 from __future__ import annotations
 
 from typing import Callable, Optional
 
-from protocol import CORNERS, PillMessage
+from protocol import CORNERS, PIP_DEFAULT_WIDTH, PIP_MIN_WIDTH, PillMessage, clamp_pip_width, pip_height
 
 CARDS_HIDE_AFTER_S = 60.0
 CARD_WIDTH = 240
@@ -23,9 +23,18 @@ CARD_GAP = 14
 CARDS_GAP = 10
 PIP_CORNER = "br"
 PIP_MARGIN = 24
-PIP_WIDTH = 400
-PIP_HEIGHT = 225
 SCREEN_MARGIN = 8
+
+
+def fit_pip_width(width: int, output_width: Optional[int], margin: int = PIP_MARGIN) -> int:
+    """The player's width on an output: `width`, at most the output's width less two margins.
+
+    Below PIP_MIN_WIDTH only when the output is too narrow for the minimum: the picture must fit the screen.
+    """
+    if output_width is None:
+        return width
+    limit = output_width - 2 * margin
+    return max(min(width, limit), min(PIP_MIN_WIDTH, limit))
 
 
 class Cards:
@@ -71,7 +80,11 @@ class Cards:
 
 
 class Pip:
-    """The picture-in-picture player: which stream, which corner, paused or playing."""
+    """The picture-in-picture player: which stream, which corner, its size, paused or playing.
+
+    `plays` counts the play messages. The player restarts the stream when it changes, so the same
+    video played again (same URL) starts again too.
+    """
 
     def __init__(self) -> None:
         self.url = ""
@@ -79,6 +92,8 @@ class Pip:
         self.corner = PIP_CORNER
         self.paused = False
         self.active = False
+        self.width = PIP_DEFAULT_WIDTH
+        self.plays = 0
 
     def apply(self, message: PillMessage) -> None:
         if message.kind != "pip":
@@ -90,6 +105,9 @@ class Pip:
             self.corner = message.corner if message.corner in CORNERS else PIP_CORNER
             self.paused = False
             self.active = True
+            self.plays += 1
+        elif state == "size":
+            self.width = clamp_pip_width(message.width)
         elif state == "pause" and self.active:
             self.paused = True
         elif state == "resume" and self.active:
@@ -102,11 +120,18 @@ class Pip:
             self.paused = False
             self.active = False
 
-    def frame(self) -> dict:
-        """The properties of the player window (overlay.py sets them, QML reads them)."""
+    def frame(self, output_width: Optional[int] = None) -> dict:
+        """The properties of the player window (overlay.py sets them, QML reads them).
+
+        `output_width` is the width of the output the window sits on (None: no limit from the screen).
+        """
+        width = fit_pip_width(self.width, output_width)
         return {
             "source": self.url if self.active else "",
             "paused": self.paused,
             "corner": self.corner,
             "title": self.title,
+            "playId": self.plays,
+            "videoWidth": width,
+            "videoHeight": pip_height(width),
         }

@@ -80,6 +80,7 @@ from protocol import (  # noqa: E402
     encode_ask,
     encode_ask_hide,
     encode_event,
+    encode_pip_event,
     parse_indicator,
     parse_invocation,
     parse_pill,
@@ -325,6 +326,7 @@ class Bridge:
         ask_focus: Optional[Callable[[], None]] = None,
         ask_has_text: Optional[Callable[[bool], None]] = None,
         island_click: Optional[Callable[[], None]] = None,
+        pip_event: Optional[Callable[[str, str, str], None]] = None,
     ) -> None:
         from PySide6.QtCore import QObject, Slot
 
@@ -388,6 +390,11 @@ class Bridge:
                 if ask_has_text is not None:
                     ask_has_text(has_text)
 
+            @Slot(str, str, str)
+            def pipEvent(self, state: str, text: str, url: str) -> None:  # noqa: N802 (QML name)
+                if pip_event is not None:
+                    pip_event(state, text, url)
+
         self.qobject = _Bridge()
 
 
@@ -434,6 +441,8 @@ class Overlay:
         # The picture-in-picture window lives outside Surfaces: a capture hides it, it does not restart it.
         self.pip_window = None
         self.pip_props: dict = {}
+        # The width of the output the player was created on: its size is kept within it (scene_guide.fit_pip_width).
+        self.pip_output_width: Optional[int] = None
         self.lock_fd = lock_fd
         self.gate = CaptureGate(lock_path=capture_lock(runtime))
         self.last_activity = self.clock()
@@ -463,6 +472,7 @@ class Overlay:
             ask_focus=self.ask_focus,
             ask_has_text=self.ask_has_text,
             island_click=self.island_click,
+            pip_event=self.send_pip_event,
         )
         self.engine.rootContext().setContextProperty("overlay", self.bridge.qobject)
         self.sprites = make_sprite_provider()
@@ -509,6 +519,15 @@ class Overlay:
 
     def send_pill_event(self, name: str) -> None:
         self._send_event(encode_event(name))
+
+    def send_pip_event(self, state: str, text: str, url: str) -> None:
+        """The player's report to the daemon: "playing" or "error" for the stream `url`."""
+        try:
+            data = encode_pip_event(state, text, url)
+        except ValueError as err:
+            self.log(f"picture-in-picture report refused: {err}")
+            return
+        self._send_event(data)
 
     def _send_event(self, data: bytes) -> None:
         try:
@@ -725,13 +744,14 @@ class Overlay:
             if not self.pip.active or not outs:
                 return
             index = self.pip_output(outs) or 0
-            screen = outs[index][0]
+            screen, rect = outs[index][0], outs[index][1]
             self.pip_window = self.components["Pip.qml"].createWithInitialProperties({"outputScreen": screen})
             if self.pip_window is None:
                 self.log(f"could not create the picture-in-picture window: {self.components['Pip.qml'].errorString()}")
                 return
             self.pip_props = {}
-        props = dict(self.pip.frame())
+            self.pip_output_width = rect.w
+        props = dict(self.pip.frame(self.pip_output_width))
         props["hidden"] = hidden
         props["margin"] = PIP_MARGIN
         for name, value in props.items():

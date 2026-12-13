@@ -37,6 +37,7 @@ PIP_STEPS = {
     "resume": "Resuming picture-in-picture",
     "close": "Closing picture-in-picture",
     "corner": "Moving picture-in-picture",
+    "size": "Resizing picture-in-picture",
 }
 KDE_AGENT_STEPS = {
     "search": "Searching videos",

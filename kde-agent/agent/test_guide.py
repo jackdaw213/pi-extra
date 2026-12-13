@@ -3,10 +3,13 @@
 The yt-dlp runner is a fake: no network, no program is run.
 """
 
+import io
 import json
 import unittest
+from unittest import mock
 
 import guide
+from protocol import pip_height
 
 
 class FakeYtDlp:
@@ -84,6 +87,12 @@ class SearchTests(unittest.TestCase):
 
 
 class StreamTests(unittest.TestCase):
+    def setUp(self):
+        # The stream probe asks the stream's server: a fake here, so no test touches the network.
+        patcher = mock.patch.object(guide, "fetch_status", lambda url: 206)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_the_progressive_format_is_asked_first(self):
         runner = FakeYtDlp([("best[height<=480][acodec", (0, "https://rr1.googlevideo.com/videoplayback?x=1\n", ""))])
         url = guide.resolve_stream("https://www.youtube.com/watch?v=dYO9_MoU4Vw", runner=runner)
@@ -169,6 +178,185 @@ class CornerAndTextTests(unittest.TestCase):
         self.assertEqual(guide.clean_text("a\tb\x00c   d", 10), "a b c d")
         self.assertEqual(guide.clean_text("x" * 50, 5), "xxxxx")
         self.assertEqual(guide.clean_text(None, 5), "")
+
+
+STREAM_URL = "https://rr3.googlevideo.com/videoplayback?itag=18&id=stream"
+
+
+class FakeClock:
+    """A clock that the fake sleep advances: the probe's waits take no time."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class ProbeTests(unittest.TestCase):
+    """The probe of a stream URL (wait_for_stream): the answers are fakes, no request is sent."""
+
+    def setUp(self):
+        self.clock = FakeClock()
+
+    def probe(self, answers, url=STREAM_URL):
+        """Probe with the given answers in turn (the last one repeats). Returns the URLs asked."""
+        asked = []
+
+        def fetch(value):
+            asked.append(value)
+            return answers[min(len(asked), len(answers)) - 1]
+
+        guide.wait_for_stream(url, fetch=fetch, sleep=self.clock.sleep, clock=self.clock)
+        return asked
+
+    def test_a_stream_that_answers_at_once_is_ready(self):
+        self.assertEqual(len(self.probe([206])), 1)
+        self.assertEqual(self.probe([200]), [STREAM_URL])
+        self.assertEqual(self.clock.sleeps, [])
+
+    def test_a_403_is_asked_again_each_second_until_the_stream_answers(self):
+        asked = self.probe([403, 403, 206])
+        self.assertEqual(len(asked), 3)
+        self.assertEqual(self.clock.sleeps, [guide.PROBE_RETRY_S, guide.PROBE_RETRY_S])
+
+    def test_a_refused_stream_gives_up_after_about_eight_seconds_and_says_so(self):
+        with self.assertRaisesRegex(guide.GuideError, r"YouTube refused the video stream \(HTTP 403\)"):
+            self.probe([403])
+        self.assertEqual(self.clock.now, guide.PROBE_TOTAL_S)
+        self.assertEqual(len(self.clock.sleeps), int(guide.PROBE_TOTAL_S))
+
+    def test_no_answer_is_asked_again_and_then_named(self):
+        self.assertEqual(len(self.probe([None, None, 206])), 3)
+        with self.assertRaisesRegex(guide.GuideError, "did not answer"):
+            self.probe([None])
+
+    def test_a_server_error_is_asked_again(self):
+        self.assertEqual(len(self.probe([503, 206])), 2)
+
+    def test_another_status_is_refused_at_once(self):
+        with self.assertRaisesRegex(guide.GuideError, "answered HTTP 404"):
+            self.probe([404])
+        self.assertEqual(self.clock.sleeps, [], "no wait for a status that will not change")
+
+    def test_a_refusal_from_another_site_does_not_name_youtube(self):
+        with self.assertRaisesRegex(guide.GuideError, r"the video site refused the video stream \(HTTP 403\)"):
+            self.probe([403], url="https://video.example/watch/v.mp4")
+
+    def test_resolve_probes_the_stream_it_found_and_returns_it(self):
+        runner = FakeYtDlp([("best[height<=480][acodec", (0, STREAM_URL + "\n", ""))])
+        asked = []
+        url = guide.resolve_stream("https://www.youtube.com/watch?v=dYO9_MoU4Vw", runner=runner, probe=asked.append)
+        self.assertEqual(url, STREAM_URL)
+        self.assertEqual(asked, [STREAM_URL])
+
+    def test_a_refused_stream_fails_the_resolve(self):
+        runner = FakeYtDlp([("best[height<=480][acodec", (0, STREAM_URL + "\n", ""))])
+
+        def refuse(url):
+            raise guide.GuideError("YouTube refused the video stream (HTTP 403)")
+
+        with self.assertRaisesRegex(guide.GuideError, "HTTP 403"):
+            guide.resolve_stream("https://www.youtube.com/watch?v=dYO9_MoU4Vw", runner=runner, probe=refuse)
+
+    def test_the_default_probe_is_the_stream_wait(self):
+        runner = FakeYtDlp([("best[height<=480][acodec", (0, STREAM_URL + "\n", ""))])
+        with mock.patch.object(guide, "wait_for_stream") as wait:
+            guide.resolve_stream("https://www.youtube.com/watch?v=dYO9_MoU4Vw", runner=runner)
+        wait.assert_called_once_with(STREAM_URL)
+
+
+class FetchStatusTests(unittest.TestCase):
+    """fetch_status with urlopen replaced: the request has the range and the browser agent; no network."""
+
+    def test_the_request_asks_for_the_first_bytes_with_a_browser_agent(self):
+        seen = []
+
+        class Answer:
+            status = 206
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_open(request, timeout):
+            seen.append((request, timeout))
+            return Answer()
+
+        with mock.patch.object(guide.urllib.request, "urlopen", fake_open):
+            self.assertEqual(guide.fetch_status(STREAM_URL), 206)
+        request, timeout = seen[0]
+        self.assertEqual(request.get_header("Range"), "bytes=0-1023")
+        self.assertIn("Mozilla", request.get_header("User-agent"))
+        self.assertEqual(timeout, guide.PROBE_TIMEOUT_S)
+
+    def test_a_refusal_is_its_status_and_a_silent_server_is_none(self):
+        def refused(request, timeout):
+            error = guide.urllib.error.HTTPError(request.full_url, 403, "Forbidden", None, io.BytesIO(b""))
+            try:
+                raise error
+            finally:
+                error.close()
+
+        def silent(request, timeout):
+            raise guide.urllib.error.URLError("timed out")
+
+        with mock.patch.object(guide.urllib.request, "urlopen", refused):
+            self.assertEqual(guide.fetch_status(STREAM_URL), 403)
+        with mock.patch.object(guide.urllib.request, "urlopen", silent):
+            self.assertIsNone(guide.fetch_status(STREAM_URL))
+        with mock.patch.object(guide.urllib.request, "urlopen", lambda request, timeout: (_ for _ in ()).throw(TimeoutError())):
+            self.assertIsNone(guide.fetch_status(STREAM_URL))
+
+
+class PipSizeTests(unittest.TestCase):
+    """The player's size: 854x480 at least, 1920x1080 at most, 16:9; the words and the steps of `pip size`."""
+
+    def test_the_words_and_the_numbers_are_widths(self):
+        self.assertEqual(guide.parse_pip_size("small"), {"width": 854})
+        self.assertEqual(guide.parse_pip_size("medium"), {"width": 1280})
+        self.assertEqual(guide.parse_pip_size(" Large "), {"width": 1600})
+        self.assertEqual(guide.parse_pip_size("1280"), {"width": 1280})
+        self.assertEqual(guide.parse_pip_size("1280px"), {"width": 1280})
+
+    def test_a_number_outside_the_limits_is_clamped(self):
+        self.assertEqual(guide.parse_pip_size("0"), {"width": 854})
+        self.assertEqual(guide.parse_pip_size("5000"), {"width": 1920})
+
+    def test_bigger_and_smaller_are_steps(self):
+        self.assertEqual(guide.parse_pip_size("bigger"), {"step": "bigger"})
+        self.assertEqual(guide.parse_pip_size("SMALLER"), {"step": "smaller"})
+
+    def test_anything_else_is_refused(self):
+        for bad in ("", "huge", "-5", "12.5", "1280x720", None):
+            with self.subTest(value=bad), self.assertRaisesRegex(guide.GuideError, "a size is a width"):
+                guide.parse_pip_size(bad)
+
+    def test_a_step_is_a_quarter_of_the_width_within_the_limits(self):
+        self.assertEqual(guide.stepped_width(854, "bigger"), 1068)
+        self.assertEqual(guide.stepped_width(1068, "smaller"), 854)
+        self.assertEqual(guide.stepped_width(1280, "bigger"), 1600)
+        self.assertEqual(guide.stepped_width(1600, "smaller"), 1200)
+        self.assertEqual(guide.stepped_width(1600, "bigger"), 1920)
+        self.assertEqual(guide.stepped_width(854, "smaller"), 854)
+
+    def test_the_default_width_comes_from_the_environment(self):
+        self.assertEqual(guide.default_pip_width({}), 854)
+        self.assertEqual(guide.default_pip_width({"KDE_AGENT_PIP_WIDTH": ""}), 854)
+        self.assertEqual(guide.default_pip_width({"KDE_AGENT_PIP_WIDTH": "1280"}), 1280)
+        self.assertEqual(guide.default_pip_width({"KDE_AGENT_PIP_WIDTH": "large"}), 1600)
+        self.assertEqual(guide.default_pip_width({"KDE_AGENT_PIP_WIDTH": "1000000"}), 1920, "clamped")
+        self.assertEqual(guide.default_pip_width({"KDE_AGENT_PIP_WIDTH": "junk"}), 854, "not a size: the default")
+
+    def test_the_height_is_sixteen_to_nine(self):
+        self.assertEqual([pip_height(w) for w in (854, 1068, 1280, 1600, 1920)], [480, 601, 720, 900, 1080])
 
 
 if __name__ == "__main__":

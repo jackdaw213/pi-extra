@@ -12,6 +12,7 @@
     kde-agent pip play URL [--title T] [--corner C]
     kde-agent pip pause|resume|close           control the picture-in-picture
     kde-agent pip corner C                     move it: tl, tr, bl, br (or top left, bottom right, ...)
+    kde-agent pip size W|small|medium|large|bigger|smaller   its width (854..1920; 16:9)
     kde-agent remember "fact"   keep a fact for later questions (the operator's memory)
     kde-agent forget KEY        forget a fact by its id (m3) or some of its words
     kde-agent memory            list the remembered facts
@@ -52,10 +53,23 @@ if HERE not in sys.path:
 import guide  # noqa: E402
 import memory  # noqa: E402
 import pi_command  # noqa: E402
-from agentd import AGENT_SOCKET_NAME, DAEMON_LOG_NAME, DEFAULT_PILL_DIR, PILL_DIR_ENV, pill_directory  # noqa: E402
+from agentd import (  # noqa: E402
+    AGENT_SOCKET_NAME,
+    DAEMON_LOG_NAME,
+    DEFAULT_PILL_DIR,
+    DRY_RUN_ENV,
+    PILL_DIR_ENV,
+    PIP_NO_VIDEO_ERROR,
+    PIP_STATE_ERROR,
+    PIP_STATE_PLAYING,
+    pill_directory,
+)
 
 START_WAIT_S = 15.0
 CONNECT_TIMEOUT_S = 3.0
+# `pip choose` and `pip play` wait this long for the player to report "playing" (polled every PIP_POLL_S).
+PIP_WAIT_S = 15.0
+PIP_POLL_S = 0.5
 DAEMON_SCRIPT = os.path.join(HERE, "agentd.py")
 
 
@@ -184,6 +198,8 @@ def build_parser() -> argparse.ArgumentParser:
         pip_sub.add_parser(name)
     corner = pip_sub.add_parser("corner", help="move the picture-in-picture to another corner")
     corner.add_argument("where", help="tl, tr, bl, br, or words such as bottom right")
+    size = pip_sub.add_parser("size", help="the picture-in-picture's width")
+    size.add_argument("value", help="a width in pixels (854 to 1920), small (854), medium (1280), large (1600), bigger or smaller (25 %%)")
     remember = sub.add_parser("remember", help="keep a fact for the next questions")
     remember.add_argument("text", nargs="+")
     forget = sub.add_parser("forget", help="forget a fact by its id or some of its words")
@@ -334,8 +350,27 @@ def cmd_cards(env: dict[str, str], args) -> int:
     return report_failure(result)
 
 
+def wait_for_play(env: dict[str, str], stream: str) -> tuple[str, dict[str, Any]]:
+    """Poll the daemon's picture-in-picture state until the player reports on this stream.
+
+    Returns ("playing" | "error" | "gone" | "timeout", the state). "gone": the picture-in-picture was closed
+    or replaced, or the daemon is not running. The daemon's status is read (no change to it).
+    """
+    end = time.monotonic() + PIP_WAIT_S
+    while True:
+        pip = call(env, {"cmd": "status"}, timeout=5.0, start=False).get("pip")
+        if not isinstance(pip, dict) or pip.get("url") != stream:
+            return "gone", {}
+        if pip.get("status") in (PIP_STATE_PLAYING, PIP_STATE_ERROR):
+            return str(pip["status"]), pip
+        if time.monotonic() >= end:
+            return "timeout", pip
+        time.sleep(PIP_POLL_S)
+
+
 def cmd_pip(env: dict[str, str], args) -> int:
     action = args.pip_command
+    waits = False
     try:
         if action in ("choose", "play"):
             corner = guide.parse_corner(args.corner) if args.corner else None
@@ -354,22 +389,41 @@ def cmd_pip(env: dict[str, str], args) -> int:
             payload = {"cmd": "pip", "action": "play", "url": stream, "source_url": page, "title": title}
             if corner:
                 payload["corner"] = corner
+            waits = env.get(DRY_RUN_ENV) != "1"
         elif action == "corner":
             payload = {"cmd": "pip", "action": "corner", "corner": guide.parse_corner(args.where)}
+        elif action == "size":
+            payload = {"cmd": "pip", "action": "size", **guide.parse_pip_size(args.value)}
         else:
             payload = {"cmd": "pip", "action": action}
     except guide.GuideError as err:
         sys.stderr.write(f"kde-agent: {err}\n")
         return 1
     result = call(env, payload, timeout=10.0)
-    if result.get("ok") is True:
-        state = result.get("pip") or {}
-        if action in ("choose", "play"):
-            print(f"kde-agent: playing {state.get('source_url') or state.get('url')} in the {state.get('corner')} corner")
+    if result.get("ok") is not True:
+        return report_failure(result)
+    state = result.get("pip") or {}
+    if action not in ("choose", "play"):
+        if action == "size":
+            print(f"kde-agent: picture-in-picture size {result.get('width')} x {result.get('height')}")
         else:
             print(f"kde-agent: picture-in-picture {action}")
         return 0
-    return report_failure(result)
+    if not waits:
+        print(f"kde-agent: playing {state.get('source_url') or state.get('url')} in the {state.get('corner')} corner")
+        return 0
+    outcome, state = wait_for_play(env, payload["url"])
+    if outcome == "playing":
+        print(f"kde-agent: playing {state.get('title') or state.get('source_url') or state.get('url')} in the {state.get('corner')} corner")
+        return 0
+    if outcome == "error":
+        sys.stderr.write(f"kde-agent: the video did not play: {state.get('error') or PIP_NO_VIDEO_ERROR}\n")
+        return 1
+    if outcome == "timeout":
+        sys.stderr.write(f"kde-agent: the player gave no answer in {PIP_WAIT_S:.0f} s\n")
+        return 1
+    sys.stderr.write("kde-agent: the picture-in-picture was closed or replaced before it played\n")
+    return 1
 
 
 # -- conversations: sessions, resume, terminal ----------------------------------

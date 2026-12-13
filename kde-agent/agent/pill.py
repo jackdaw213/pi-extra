@@ -31,7 +31,7 @@ QUEUE_LIMIT = 200
 START_WAIT_S = 4.0
 START_RETRY_S = 30.0
 MAX_DATAGRAM = 16_384
-EVENT_NAMES = ("stop", "pause", "resume", "ask", "ask_hide")
+EVENT_NAMES = ("stop", "pause", "resume", "ask", "ask_hide", "pip")
 
 Starter = Callable[[], None]
 

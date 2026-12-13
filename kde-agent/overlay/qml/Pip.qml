@@ -1,8 +1,14 @@
 // The picture-in-picture player: one video in a corner (default bottom right), on the layer above the
 // windows. QtMultimedia plays the progressive stream URL that yt-dlp resolved. The window takes no
 // keyboard and no clicks (click-through), so the game keeps its focus and its input. overlay.py
-// sets `source`, `paused`, `corner` and `hidden` (true during a screen capture: the picture is hidden,
-// the sound goes on).
+// sets `source`, `playId` (a new value starts the stream again, also for the same URL), `paused`,
+// `corner`, `hidden` (true during a screen capture: the picture is hidden, the sound goes on) and
+// `videoWidth` and `videoHeight` (854x480 by default; the operator can make it bigger).
+//
+// A player error loads the stream again after `retryDelay` ms, at most `maxRetries` times per source.
+// A retry after an error in the middle of the video seeks back to the last position once it loads.
+// The window reports to the daemon through overlay.pipEvent(state, text, url): "playing" once the
+// video plays (the first frame, or PlayingState with BufferedMedia), "error" when the retries fail.
 import QtQuick
 import QtQuick.Window
 import QtMultimedia
@@ -16,13 +22,27 @@ Window {
 
     // Updated by overlay.py.
     property string source: ""
+    property int playId: 0
     property bool paused: false
     property string corner: "br"
     property bool hidden: false
     property int margin: 24
 
-    readonly property int videoWidth: 400
-    readonly property int videoHeight: 225
+    // The size of the player: 854x480 by default, the operator's size otherwise (overlay.py sets it).
+    property int videoWidth: 854
+    property int videoHeight: 480
+
+    // Retries after a player error. The tests shorten retryDelay.
+    property int retryDelay: 1500
+    property int maxRetries: 4
+    property int retries: 0
+    // Milliseconds: the last position while the video played, and the position to seek to once a retry loads.
+    property int lastPosition: 0
+    property int resumeAt: 0
+    // Reports sent for the current source (each once).
+    property bool frameSeen: false
+    property bool playingSent: false
+    property bool errorSent: false
 
     width: videoWidth
     height: videoHeight
@@ -45,26 +65,128 @@ Window {
     LayerShell.Window.keyboardInteractivity: LayerShell.Window.KeyboardInteractivityNone
     LayerShell.Window.scope: "kde-agent-pip"
 
-    MediaPlayer {
-        id: player
-        source: win.source
-        videoOutput: picture
-        audioOutput: AudioOutput {}
-        autoPlay: true
-
-        onMediaStatusChanged: {
-            // A new stream starts playing by itself; a paused one loads and waits.
-            if (mediaStatus === MediaPlayer.LoadedMedia && win.paused) {
-                player.pause();
-            }
+    // Loads `win.source` from the start: a new source, or the same one played again (playId), or a retry.
+    function load() {
+        win.retries = 0;
+        win.lastPosition = 0;
+        win.resumeAt = 0;
+        win.frameSeen = false;
+        win.playingSent = false;
+        win.errorSent = false;
+        retryTimer.stop();
+        player.source = win.source;  // "" stops the player
+        if (win.source !== "" && !win.paused) {
+            player.play();
         }
     }
+
+    function report(state, text) {
+        if (typeof overlay !== "undefined") {
+            overlay.pipEvent(state, text, win.source);
+        }
+    }
+
+    function checkPlaying() {
+        if (win.playingSent || win.errorSent || win.source === "") {
+            return;
+        }
+        if (player.playbackState === MediaPlayer.PlayingState && (player.mediaStatus === MediaPlayer.BufferedMedia || win.frameSeen)) {
+            win.playingSent = true;
+            win.report("playing", "");
+        }
+    }
+
+    // The seek back to the position of a failed video: once the stream can seek (a seek before that is lost).
+    function seekToResume() {
+        if (win.resumeAt > 0 && player.seekable && player.playbackState === MediaPlayer.PlayingState) {
+            player.setPosition(win.resumeAt);
+            win.resumeAt = 0;
+        }
+    }
+
+    function playerFailed(text) {
+        if (win.source === "" || win.errorSent) {
+            return;
+        }
+        if (win.lastPosition > 0) {
+            win.resumeAt = win.lastPosition;
+        }
+        if (retryTimer.running) {
+            return;
+        }
+        if (win.retries < win.maxRetries) {
+            win.retries += 1;
+            retryTimer.start();
+            return;
+        }
+        win.errorSent = true;
+        win.report("error", text !== "" ? text : "the video did not open");
+    }
+
+    onSourceChanged: win.load()
+    onPlayIdChanged: win.load()
 
     onPausedChanged: {
         if (win.paused) {
             player.pause();
         } else if (win.source !== "") {
             player.play();
+        }
+    }
+
+    Timer {
+        id: retryTimer
+        interval: win.retryDelay
+        repeat: false
+        onTriggered: {
+            if (win.source === "") {
+                return;
+            }
+            player.source = "";
+            player.source = win.source;
+            if (!win.paused) {
+                player.play();
+            }
+        }
+    }
+
+    MediaPlayer {
+        id: player
+        videoOutput: picture
+        audioOutput: AudioOutput {}
+        autoPlay: true
+
+        onMediaStatusChanged: {
+            // A new stream starts playing by itself; a paused one loads and waits.
+            if (player.mediaStatus === MediaPlayer.LoadedMedia && win.paused) {
+                player.pause();
+            }
+            win.seekToResume();
+            win.checkPlaying();
+        }
+
+        onSeekableChanged: win.seekToResume()
+
+        onPlaybackStateChanged: {
+            win.seekToResume();
+            win.checkPlaying();
+        }
+
+        // Zero is skipped: a source reset reports it while the state still says Playing.
+        onPositionChanged: {
+            if (player.playbackState === MediaPlayer.PlayingState && player.position > 0) {
+                win.lastPosition = player.position;
+            }
+        }
+
+        onErrorOccurred: (error, errorString) => win.playerFailed(errorString)
+    }
+
+    Connections {
+        target: picture.videoSink
+        function onVideoFrameChanged() {
+            win.frameSeen = true;
+            win.checkPlaying();
         }
     }
 

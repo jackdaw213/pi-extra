@@ -7,8 +7,8 @@ check what the overlay accepts from the agent, and when the strip hides.
 import json
 import unittest
 
-from protocol import PILL_KINDS, PILL_STATES, parse_pill
-from scene_guide import CARD_HEIGHT, CARD_MIN_WIDTH, CARD_WIDTH, CARDS_HIDE_AFTER_S, Cards, Pip
+from protocol import PILL_KINDS, PILL_STATES, encode_pip_event, parse_pill, pip_height
+from scene_guide import CARD_HEIGHT, CARD_MIN_WIDTH, CARD_WIDTH, CARDS_HIDE_AFTER_S, Cards, Pip, fit_pip_width
 
 
 def datagram(record):
@@ -69,6 +69,24 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(parse_pill(datagram({"kind": "pip", "state": "corner", "corner": "bl"})).corner, "bl")
         self.assertIsNone(parse_pill(datagram({"kind": "pip", "state": "corner", "corner": "centre"})))
         self.assertIsNone(parse_pill(datagram({"kind": "pip", "state": "explode"})))
+
+    def test_the_size_message_keeps_the_width_within_854_and_1920(self):
+        self.assertEqual(parse_pill(datagram({"kind": "pip", "state": "size", "width": 1280})).width, 1280)
+        self.assertEqual(parse_pill(datagram({"kind": "pip", "state": "size", "width": 5000})).width, 1920)
+        self.assertEqual(parse_pill(datagram({"kind": "pip", "state": "size", "width": 10})).width, 854)
+        self.assertIsNone(parse_pill(datagram({"kind": "pip", "state": "size"})), "a size needs a width")
+        self.assertIsNone(parse_pill(datagram({"kind": "pip", "state": "size", "width": "wide"})))
+
+    def test_the_height_is_sixteen_to_nine(self):
+        self.assertEqual([pip_height(w) for w in (854, 1280, 1600, 1920)], [480, 720, 900, 1080])
+
+    def test_the_player_reports_go_to_the_daemon_as_one_line_each(self):
+        self.assertEqual(json.loads(encode_pip_event("playing")), {"event": "pip", "state": "playing"})
+        error = json.loads(encode_pip_event("error", "Could not open file", "https://rr1.googlevideo.com/v?x=1"))
+        self.assertEqual(error, {"event": "pip", "state": "error", "text": "Could not open file", "url": "https://rr1.googlevideo.com/v?x=1"})
+        self.assertEqual(len(json.loads(encode_pip_event("error", "x" * 900))["text"]), 200)
+        with self.assertRaises(ValueError):
+            encode_pip_event("paused")
 
 
 class FakeClock:
@@ -135,7 +153,10 @@ class PipStateTests(unittest.TestCase):
         self.assertFalse(pip.active)
         self.play(pip, corner="tl")
         self.assertTrue(pip.active)
-        self.assertEqual(pip.frame(), {"source": "https://rr1.googlevideo.com/v?x=1", "paused": False, "corner": "tl", "title": "Title"})
+        self.assertEqual(pip.frame(), {
+            "source": "https://rr1.googlevideo.com/v?x=1", "paused": False, "corner": "tl", "title": "Title",
+            "playId": 1, "videoWidth": 854, "videoHeight": 480,
+        })
 
     def test_pause_resume_corner_and_close(self):
         pip = Pip()
@@ -163,6 +184,40 @@ class PipStateTests(unittest.TestCase):
         self.play(pip, url="https://rr1.googlevideo.com/v?x=2")
         self.assertFalse(pip.paused)
         self.assertTrue(pip.frame()["source"].endswith("x=2"))
+
+    def test_the_default_size_is_854_by_480_and_a_size_message_changes_it(self):
+        pip = Pip()
+        self.assertEqual((pip.frame()["videoWidth"], pip.frame()["videoHeight"]), (854, 480))
+        pip.apply(parse_pill(datagram({"kind": "pip", "state": "size", "width": 1280})))
+        self.assertEqual((pip.frame()["videoWidth"], pip.frame()["videoHeight"]), (1280, 720))
+
+    def test_the_size_is_kept_for_the_next_video(self):
+        pip = Pip()
+        pip.apply(parse_pill(datagram({"kind": "pip", "state": "size", "width": 1600})))
+        self.play(pip, url="https://rr1.googlevideo.com/v?x=3")
+        self.assertEqual(pip.frame()["videoWidth"], 1600)
+
+    def test_the_size_is_fitted_to_the_output_with_two_margins(self):
+        self.assertEqual(fit_pip_width(1920, 1920), 1872, "1920 less 2 x 24 px")
+        self.assertEqual(fit_pip_width(854, 1920), 854)
+        self.assertEqual(fit_pip_width(1280, 1280), 1232)
+        self.assertEqual(fit_pip_width(854, None), 854, "no output: no limit")
+        self.assertEqual(fit_pip_width(854, 1000), 854)
+        # An output too narrow for the minimum: the picture still fits the screen.
+        self.assertEqual(fit_pip_width(854, 800), 752)
+        self.assertEqual(fit_pip_width(854, 880), 832)
+        pip = Pip()
+        self.play(pip)
+        self.assertEqual(pip.frame(output_width=1920)["videoWidth"], 854)
+        narrow = pip.frame(output_width=800)
+        self.assertEqual((narrow["videoWidth"], narrow["videoHeight"]), (752, 423))
+
+    def test_each_play_counts_so_the_same_stream_starts_again(self):
+        pip = Pip()
+        self.play(pip)
+        self.play(pip)
+        self.assertEqual(pip.plays, 2)
+        self.assertEqual(pip.frame()["playId"], 2)
 
 
 if __name__ == "__main__":
