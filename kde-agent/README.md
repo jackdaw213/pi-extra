@@ -1066,7 +1066,9 @@ question. Nothing else is changed in the files: Pi writes them as it always does
 - **New conversation.** A question that starts with "new conversation", "new chat", "start over" or
   "start a new conversation" (any case; filler such as "okay" or "hey" and punctuation before it do not
   count) starts a new one in the daemon. The rest of the sentence is the first question. Without a rest
-  the daemon only resets: the island shows "New conversation.". No model call is made for the phrase.
+  the daemon only resets: the island shows a short answer, "New conversation" with "Started a new
+  conversation. Ask your question.". When the phrase was spoken, a follow-up take then listens for the
+  first question (see "What a press does"). No model call is made for the phrase.
   "What is a new chat?" is a question, not a reset. `kde-agent new` does the reset alone.
 - **Pause.** After 10 minutes without an answer (`KDE_AGENT_IDLE_NEW_S`, seconds; 0 turns it off),
   the next question starts a new conversation. The island shows "New conversation after a pause.".

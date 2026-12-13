@@ -95,6 +95,8 @@ TERMINAL_LOG_NAME = "terminal.log"
 # A session command (new, switch, get_state) that Pi does not answer within this time: the child is restarted.
 CONTROL_WAIT_S = 15.0
 NEW_CONVERSATION_NOTE = "New conversation."
+NEW_CONVERSATION_TITLE = "New conversation"
+NEW_CONVERSATION_READY = "Started a new conversation. Ask your question."
 IDLE_NEW_NOTE = "New conversation after a pause."
 CHANGING_NOTE = "The conversation is changing: wait a moment."
 
@@ -367,8 +369,7 @@ class Agent:
                 self.fail_conversation(error, reply)
                 return
             if not rest:
-                self.pill_send("clear")
-                self.note(note)
+                self.show_new_conversation(mic)
                 if reply is not None:
                     reply.reply({"ok": True, "question": "", "answer": NEW_CONVERSATION_NOTE, "tools": [], "aborted": False, "error": None})
                 return
@@ -377,6 +378,16 @@ class Agent:
             self.note(note)
 
         self.begin_new_session(started)
+
+    def show_new_conversation(self, mic: bool) -> None:
+        """The phrase alone: the island shows a short answer that says so (a step alone left it hidden after the
+        clear). A spoken reset then listens for the first question, like a follow-up take."""
+        self.pill_send("clear")
+        self.pill_send("ask", state="answer", text=NEW_CONVERSATION_TITLE)
+        self.pill_send("text", text=NEW_CONVERSATION_READY)
+        self.pill_send("status", state="done")
+        if mic:
+            self.start_followup()
 
     def idle_expired(self, now: float) -> bool:
         """True when the conversation had an answer, and the last one ended more than the idle time ago.

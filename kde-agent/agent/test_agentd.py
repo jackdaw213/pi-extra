@@ -417,7 +417,15 @@ class ConversationTests(DaemonCase):
         result = self.ask("Okay, start over.")
         self.assertEqual((result["ok"], result["answer"], result["question"]), (True, "New conversation.", ""))
         self.assertEqual(self.kinds("prompt", "new_session"), ["2+2", "new_session"], "no model call for the reset")
-        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "step" and m.get("text") == "New conversation." for m in ms)))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "text" and m.get("text") == agentd.NEW_CONVERSATION_READY for m in ms)))
+        shown = [m for m in self.capture.drain() if m.get("kind") in ("clear", "ask", "text", "status")]
+        tail = [(m["kind"], m.get("state"), m.get("text")) for m in shown[-4:]]
+        self.assertEqual(tail, [
+            ("clear", None, None),
+            ("ask", "answer", agentd.NEW_CONVERSATION_TITLE),
+            ("text", None, agentd.NEW_CONVERSATION_READY),
+            ("status", "done", None),
+        ], "the island shows the reset as a short answer, not a step on a hidden island")
 
     def test_status_reports_the_conversation(self):
         status = self.request({"cmd": "status"})

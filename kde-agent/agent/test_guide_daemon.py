@@ -403,6 +403,15 @@ class FollowUpTests(FollowUpCase):
         self.assertIn("follow-up take started, pid", " ".join(self.logged))
         self.send({"cmd": "stop"})
 
+    def test_a_spoken_new_conversation_shows_it_and_listens_for_the_first_question(self):
+        self.followup_script = [("wait", "")]
+        self.ask_by_voice("New conversation.")
+        self.assertTrue(self.wait_until(lambda: len(self.takes) == 2), "a follow-up take listens for the first question")
+        self.assertEqual([take["followup"] for take in self.takes], [False, True])
+        self.assertTrue(self.pill_status("listening", followup=True))
+        self.assertEqual(self.prompts(), [], "no model call for the reset")
+        self.send({"cmd": "stop"})
+
     def test_a_follow_up_keeps_the_answer_and_shows_no_big_listening_line(self):
         self.followup_script = [("wait", "")]
         self.ask_by_voice("2+2")
