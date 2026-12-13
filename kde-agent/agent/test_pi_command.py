@@ -41,8 +41,9 @@ class PiCommandTests(unittest.TestCase):
         tools = self.values("--tools")[0].split(",")
         self.assertEqual(tools, ["read", "write", "edit", "bash", "grep", "find",
                                  "mcp__bladebro__act", "mcp__bladebro__see", "mcp__bladebro__state",
-                                 "mcp__bladebro__run", "mcp__bladebro__vision", "desktop_script"])
+                                 "mcp__bladebro__run", "mcp__bladebro__vision", "screenshot", "desktop_script"])
         self.assertEqual(tools[-1], "desktop_script", "desktop_script is the last resort")
+        self.assertEqual(tools[-2], "screenshot", "the screenshot tool comes before it")
 
     def test_no_discovery_and_only_the_named_extensions(self):
         argv = self.argv()

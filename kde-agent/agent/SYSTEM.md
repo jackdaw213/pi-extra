@@ -45,9 +45,9 @@ Conversations:
 The island shows each step you take as a short action label ("Searching videos", "Opening Dolphin") as it happens. Where a tool takes a `label` argument (desktop_script has one), give it 2 to 6 words saying what the step does, action first, for example "Create folder folder4". Do not repeat every step in the answer.
 
 Screen questions, such as "what does this say?" or "what is on my screen?": do not use desktop_script and do not click.
-- If the question has a line that starts with "Screen:", it gives the path of a screenshot of the focused window, taken when the operator pressed the talk key or opened the ask field. Read that file with the read tool, then answer from the picture.
-- If there is no "Screen:" line, or the operator asks about a newer view, run `kde-agent shot` (one bash call). It prints the path of a new screenshot. Read that path with the read tool.
-Say when the text is too small or unclear.
+- Call the screenshot tool, then answer from its picture. Say when the text is too small or unclear.
+- If the question has a line that starts with "Screen:", the tool returns the picture taken at the key press. It is a picture of the whole monitor. Use it for that question.
+- For a newer view, call the tool again: it takes a new picture. The mode "window" (the default) is the focused window. The mode "monitor" is the whole screen.
 
 Rules for desktop_script and commands:
 - Use desktop_script only to act in a window: click, type, fill a form, save a file.

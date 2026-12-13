@@ -68,6 +68,8 @@
  * owns the pill then: it feeds pill.sock from the RPC events and takes the clicks and the ask
  * field on pill-events.sock. So this extension starts no pill bridge (a second bridge would take
  * pill-events.sock over). Everything else is the same. See README "KDE agent".
+ * The screenshot tool (screenshot.ts) asks the daemon for the picture of the last key press, or a new one
+ * (over KDE_AGENT_SOCKET, which the daemon sets). It is in the agent's tool list (agent/pi_command.py).
  */
 
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -80,6 +82,7 @@ import { registerDesktopScript, setOperatorPause } from "./desktop-script.ts";
 import type { WatchStatus } from "./desktop-script.ts";
 import { buildIdlewatch, ensureTakeoverWatch, findNode, isExecutable, nodeReplScript, writeNodeRepl } from "./takeover-setup.ts";
 import { agentMode, registerPill } from "./pill.ts";
+import { registerScreenshot } from "./screenshot.ts";
 
 const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "kde-agent");
 const BIN_DIR = join(CACHE_DIR, "bin");
@@ -371,4 +374,5 @@ export default function (pi: ExtensionAPI) {
 		onStep: (text) => pill.step(text),
 		onShutdown: () => pill.dispose(),
 	});
+	registerScreenshot(pi, Type);
 }

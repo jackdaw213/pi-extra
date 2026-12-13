@@ -308,6 +308,11 @@ class KdeAgentStepTests(unittest.TestCase):
         self.assertEqual(m.tool_label("read", {"path": "/x/shots/deep/a.jpg"}), "Looking at image a.jpg (deep/)", "only the shots folder itself")
         self.assertEqual(m.tool_label("edit", {"path": "/tmp/kde-agent/shots/notes.txt"}), "Editing notes.txt (shots/)", "an edit is not a look")
 
+    def test_the_screenshot_tool_is_looking_at_the_screen(self):
+        import mapping as m
+        self.assertEqual(m.tool_label("screenshot", {"mode": "monitor"}), "Looking at the screen")
+        self.assertEqual(m.tool_label("screenshot", None), "Looking at the screen")
+
     def test_the_bash_step_text_is_the_human_one(self):
         import mapping as m
         self.assertEqual(m.tool_label("bash", {"command": "kde-agent pip close"}), "Closing picture-in-picture")

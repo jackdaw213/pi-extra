@@ -84,6 +84,9 @@ def agent_environment(root: str, pill_dir: str, extra: Optional[dict[str, str]] 
         "XDG_RUNTIME_DIR": os.path.join(root, "runtime"),
         # The screenshot at a key press runs a fake spectacle, and its config goes to the test's cache folder.
         "KDE_AGENT_SPECTACLE": f"{shlex.quote(sys.executable)} {shlex.quote(FAKE_SPECTACLE)}",
+        # Tests never reach KWin (the real desktop): the fake Spectacle takes every picture. A test that wants the KWin
+        # route injects its own grabber (screen.grab(kwin=...), agentd.Agent.grabber).
+        "KDE_AGENT_GRAB": "spectacle",
         "FAKE_SPECTACLE_LOG": os.path.join(root, "fake-spectacle.log"),
         "XDG_CACHE_HOME": os.path.join(root, "cache"),
     }

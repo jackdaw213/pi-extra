@@ -534,6 +534,8 @@ def tool_label(name: str, args: Any) -> str:
         return _about(path, lambda where: f'Finding files "{_cut(pattern, PATTERN_CHARS)}" in {where}', "this folder")
     if bare == "ls":
         return _about(_text(a.get("path")), lambda where: f"Listing {where}", "files")
+    if bare == "screenshot":
+        return "Looking at the screen"
     if bare == "desktop_script":
         what = _text(a.get("label"))
         if what != "":

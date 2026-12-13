@@ -13,3 +13,5 @@ export const Type = {
 	Array: (items, options = {}) => ({ type: "array", items, ...options }),
 	Optional: (inner) => ({ ...inner, optional: true }),
 };
+// pi-ai's StringEnum: a plain string enum schema (screenshot.ts).
+export const StringEnum = (values, options = {}) => ({ type: "string", enum: [...values], ...options });

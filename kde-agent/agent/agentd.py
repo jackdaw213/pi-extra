@@ -36,17 +36,18 @@ itself (a follow-up take, KDE_AGENT_FOLLOWUP_MS of no-speech window). Heard spee
 chains to the next follow-up. Silence ends the chain. A key press ends the take and keeps the words;
 `stop`, `new`, `quit`, a conversation change and a typed question cancel it without a question.
 
-Screenshots (screen.py): a key press (a talk take starts, or a follow-up take), an ask field that opens
-and `kde-agent toggle` that opens it start a child process that takes the focused window's picture. One
-at a time, and the select loop reads its output. A question asked soon after names the last picture in its
-prompt (the "Screen:" line), and waits up to PRESS_WAIT_S for a picture that is still being taken.
+Screenshots (screen.py): a key press (a talk take starts, or a follow-up take), an ask field that opens and
+`kde-agent toggle` that opens it grab the active monitor into memory (a thread; nothing is sent to the model).
+The picture is kept for 60 s at most. The model's screenshot tool takes it once, or takes a new one. A question
+asked while the press picture is held names it in its prompt (the "Screen:" line).
 
 Single-threaded: one select loop drives the control socket, the pill events, the Pi pipes, the talk
-engine's output and the screenshot child.
+engine's output and the screenshot jobs. A screenshot job runs in a thread and wakes the loop when it ends.
 """
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import os
@@ -55,6 +56,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Optional
 
@@ -106,16 +108,17 @@ PIP_STATE_PLAYING = "playing"
 PIP_STATE_ERROR = "error"
 PIP_NO_VIDEO_ERROR = "the video did not open"
 PRESS_SHOT_ENV = "KDE_AGENT_PRESS_SHOT"
+# The socket of this daemon, for the pi child's screenshot tool (index.ts, screenshot.ts).
+AGENT_SOCKET_ENV = "KDE_AGENT_SOCKET"
 TALK_LOG_NAME = "talk.log"
 TERMINAL_LOG_NAME = "terminal.log"
-SHOT_LOG_NAME = "shot.log"
-SCREEN_SCRIPT = os.path.join(HERE, "screen.py")
-# A question waits this long for the screenshot in progress (the select loop goes on meanwhile).
+# A question waits this long for the press picture still being grabbed (the select loop goes on meanwhile).
 PRESS_WAIT_S = 3.0
-# A screenshot from a key press names a question asked within this time after it (agentd screen_line).
-PRESS_FRESH_S = 120.0
-# The screenshot child is stopped after this. screen.py stops spectacle itself after 10 s.
-SHOT_KILL_S = 15.0
+# The press picture is kept in memory this long at most. The model's first screenshot request takes it.
+PRESS_FRESH_S = 60.0
+# A screenshot job that does not finish in this time is dropped. screen.py's KWin call (5 s) and its Spectacle
+# fallback (10 s) both come before it.
+SHOT_KILL_S = 25.0
 # A session command (new, switch, get_state) that Pi does not answer within this time: the child is restarted.
 CONTROL_WAIT_S = 15.0
 NEW_CONVERSATION_NOTE = "New conversation."
@@ -139,27 +142,52 @@ def press_shots_on(env: dict[str, str]) -> bool:
     return (env.get(PRESS_SHOT_ENV) or "").strip().lower() not in ("off", "0", "false", "no")
 
 
-class ShotRun:
-    """One screenshot child (screen.py capture). Its stdout holds the path it wrote; the select loop reads it."""
+class GrabJob:
+    """One screenshot in a worker thread: the select loop goes on while it runs and picks up the result when it ends.
 
-    def __init__(self, kind: str, proc: subprocess.Popen, out: str, wall: float, mono: float) -> None:
+    kind: "press" (the monitor, kept in memory), "new" (a model request: grabbed and encoded) or "send" (the press
+    picture in memory, encoded for a model request). `meta` holds the reply's fields for "new" and "send".
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        work: Callable[[], Any],
+        wake: Callable[[], None],
+        mode: str,
+        conn: Optional[Conn] = None,
+        meta: Optional[dict[str, Any]] = None,
+    ) -> None:
         self.kind = kind
-        self.proc = proc
-        self.out = out
-        # The moment of the press (or the open field): epoch seconds for the log, monotonic for the age.
-        self.wall = wall
-        self.mono = mono
-        self.fd = proc.stdout.fileno()
-        self.buf = b""
-        self.kill_at = mono + SHOT_KILL_S
+        self.mode = mode
+        self.conn = conn
+        self.meta = meta or {}
+        # The moment of the press (or of the request): epoch for the log, monotonic for the age and the limit.
+        self.wall = time.time()
+        self.mono = time.monotonic()
+        self.kill_at = self.mono + SHOT_KILL_S
+        self.result: Any = None
+        self.error: Optional[str] = None
+        self.finished = threading.Event()
+        self._work = work
+        self._wake = wake
+        # Not a daemon thread: when the process exits, Python waits for a grab in progress to end (its timeouts bound
+        # the wait), so a Spectacle picture in its temporary folder is removed.
+        self.thread = threading.Thread(target=self._run, name=f"agentd-{kind}")
 
+    def start(self) -> "GrabJob":
+        self.thread.start()
+        return self
 
-def kill_shot(proc: subprocess.Popen) -> None:
-    """Stop a screenshot child and the spectacle it started: its process group (the child leads it, see start_press_shot)."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        proc.kill()
+    def _run(self) -> None:
+        try:
+            self.result = self._work()
+        except screen.ScreenError as err:
+            self.error = str(err)
+        except Exception as err:  # noqa: BLE001 - a bug in a grab must not end the daemon
+            self.error = f"the screenshot failed: {err!r}"
+        self.finished.set()
+        self._wake()
 
 
 class Conn:
@@ -215,6 +243,7 @@ class Agent:
         log: Optional[Callable[[str], None]] = None,
         talk_factory: Optional[Callable[[dict[str, str], Optional[str], bool], talk.TalkSession]] = None,
         talk_check: Optional[Callable[[dict[str, str]], list[str]]] = None,
+        grabber: Optional[Callable[[str], screen.Grab]] = None,
     ) -> None:
         self.env = env
         self.pill = transport
@@ -265,10 +294,16 @@ class Agent:
         self.idle_new_s = conversations.idle_new_seconds(env)
         self.session_cache: dict = {}
         self.launched: list[Any] = []  # the terminal launchers: reaped in tick
-        # Screenshots at a key press (screen.py): one child at a time. press_shot is the last one that succeeded.
+        # Screenshots (screen.py): the grab in progress (one at a time), the press picture held in memory, and the
+        # model's requests waiting for a picture (served in order). The wake pipe ends the loop's wait when a grab ends.
         self.press_shots_on = press_shots_on(env)
-        self.shot: Optional[ShotRun] = None
-        self.press_shot: Optional[dict[str, Any]] = None  # {"path", "wall", "mono"}
+        self.grabber: Callable[[str], screen.Grab] = grabber or (lambda mode: screen.grab(mode, env=self.env))
+        self.grab: Optional[GrabJob] = None
+        self.press_shot: Optional[dict[str, Any]] = None  # {"grab", "mode", "wall", "mono"}
+        self.shot_queue: list[tuple[Conn, str]] = []
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_r, False)
+        os.set_blocking(self.wake_w, False)
         # A question whose prompt waits for the screenshot in progress: {"question", "until"} (monotonic time).
         self.held_question: Optional[dict[str, Any]] = None
 
@@ -298,6 +333,7 @@ class Agent:
         argv = pi_command.pi_argv(self.paths)
         env = dict(self.env)
         env["KDE_AGENT_MODE"] = "1"
+        env[AGENT_SOCKET_ENV] = os.path.join(self.directory, AGENT_SOCKET_NAME)
         # The agent's bash runs `kde-agent` (cards, pip, remember): its folder goes first on PATH.
         env["PATH"] = os.pathsep.join(part for part in (BIN_DIR, self.env.get("PATH", "")) if part)
         try:
@@ -368,14 +404,9 @@ class Agent:
         return memory.with_memory(question, data, screen_line)
 
     def screen_line(self, now: Optional[float] = None) -> Optional[str]:
-        """The Screen line: the last key press's screenshot, when it is less than PRESS_FRESH_S old and its file is there."""
-        shot = self.press_shot
-        if shot is None:
-            return None
-        age = (time.monotonic() if now is None else now) - shot["mono"]
-        if not 0 <= age < PRESS_FRESH_S or not os.path.isfile(shot["path"]):
-            return None
-        return screen.press_line(shot["path"], age)
+        """The Screen line: a press picture is held in memory (fresh, not fetched yet). None when none is."""
+        age = self.press_age(now)
+        return screen.press_line(age) if age is not None else None
 
     # -- asks ----------------------------------------------------------------
 
@@ -435,7 +466,7 @@ class Agent:
 
     def send_question(self, question: str) -> None:
         """Send the question to Pi now, or hold it while the key press's screenshot is taken (up to PRESS_WAIT_S)."""
-        if self.shot is not None:
+        if self.press_running():
             self.held_question = {"question": question, "until": time.monotonic() + PRESS_WAIT_S}
             return
         self._send_prompt(question)
@@ -633,6 +664,8 @@ class Agent:
             conn.reply({"ok": True, "pid": os.getpid()})
         elif cmd == "status":
             conn.reply(self.status())
+        elif cmd == "screenshot":
+            self.handle_screenshot(request, conn)
         elif cmd == "toggle":
             self.field_open = not self.field_open
             self.pill_send("ask", state="open" if self.field_open else "close")
@@ -1176,6 +1209,8 @@ class Agent:
 
     def status(self) -> dict[str, Any]:
         running = self.rpc is not None and self.rpc.alive()
+        age = self.press_age()
+        press_status = {"age_s": round(age, 1), "mode": self.press_shot["mode"]} if age is not None and self.press_shot is not None else None
         return {
             "ok": True,
             "pid": os.getpid(),
@@ -1196,8 +1231,8 @@ class Agent:
             "dry_run": self.dry_run,
             "session": {"file": self.session_file, "name": self.session_name},
             "deferred": self.deferred["op"] if self.deferred is not None else None,
-            "press_shot": self.press_shot["path"] if self.press_shot is not None else None,
-            "shot_running": self.shot is not None,
+            "press_shot": press_status,
+            "shot_running": self.grab is not None,
         }
 
     def begin_quit(self) -> None:
@@ -1213,114 +1248,143 @@ class Agent:
             self.rpc.close()
             self.quit_deadline = time.monotonic() + QUIT_WAIT_S
 
-    # -- screenshots at a key press (screen.py) -------------------------------
+    # -- screenshots (screen.py) ----------------------------------------------
 
     def start_press_shot(self, reason: str) -> None:
-        """A screenshot of the focused window, taken by a child process: at a key press, an open field or a toggle.
+        """The monitor's picture at a key press (or an open field, a toggle, a follow-up take), kept in memory.
 
-        One at a time: while one runs, nothing new starts. A failure is logged only; the question then has no Screen line.
+        It is grabbed in a thread now and is not sent to the model. The model asks for it (the screenshot tool),
+        and the first ask takes it. One grab at a time: while one runs, nothing new starts. KDE_AGENT_PRESS_SHOT=off
+        turns it off.
         """
-        if not self.press_shots_on or self.shot is not None or self.quit_started:
+        if not self.press_shots_on or self.grab is not None or self.quit_started:
             return
-        folder = screen.shots_folder(self.directory)
-        try:
-            screen.ensure_folder(folder)
-            out = screen.new_name(folder, "press")
-            command = [sys.executable, SCREEN_SCRIPT, "capture", "--mode", "window", "--out", out]
-            with open(os.path.join(self.directory, SHOT_LOG_NAME), "ab") as log:
-                proc = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=log,
-                    start_new_session=True,
-                    close_fds=True,
-                    env=self.env,
-                )
-        except OSError as err:
-            self.log(f"screenshot not started: {err}")
-            return
-        os.set_blocking(proc.stdout.fileno(), False)
-        self.shot = ShotRun("press", proc, out, time.time(), time.monotonic())
+        self.grab = GrabJob("press", lambda: self.grabber("monitor"), self.wake, "monitor").start()
         self.log(f"screenshot started ({reason})")
 
-    def read_shot(self) -> None:
-        """The screenshot child's output (its path). The end of the output ends the run."""
-        shot = self.shot
-        if shot is None:
+    def handle_screenshot(self, request: dict[str, Any], conn: Conn) -> None:
+        """The model's screenshot tool. The held press picture when there is one (it is then discarded), else a new
+        picture of the mode asked (window by default). The reply comes when the picture is ready."""
+        mode = request.get("mode") or "window"
+        if mode not in screen.MODES:
+            conn.reply({"ok": False, "error": "mode is window or monitor"})
             return
-        while True:
-            try:
-                chunk = os.read(shot.fd, 4096)
-            except BlockingIOError:
-                return
-            except OSError:
-                chunk = b""
-            if not chunk:
-                self.finish_shot()
-                return
-            shot.buf += chunk
+        if self.quit_started:
+            conn.reply({"ok": False, "error": "the daemon is stopping"})
+            return
+        self.shot_queue.append((conn, mode))
+        self.pump_shots(time.monotonic())
 
-    def tick_shot(self, now: float) -> None:
-        shot = self.shot
+    def press_age(self, now: Optional[float] = None) -> Optional[float]:
+        """The age of the press picture in memory, or None when none is held (none, or older than PRESS_FRESH_S)."""
+        shot = self.press_shot
         if shot is None:
-            return
-        if now >= shot.kill_at:
-            self.log("screenshot did not finish in time: it is stopped")
-            kill_shot(shot.proc)
-            self.finish_shot()
-        elif shot.proc.poll() is not None:
-            # The child has exited: read what it wrote (its pipe may stay open a little longer).
-            self.read_shot()
-            if self.shot is shot:
-                self.finish_shot()
+            return None
+        age = (time.monotonic() if now is None else now) - shot["mono"]
+        return age if 0 <= age < PRESS_FRESH_S else None
 
-    def finish_shot(self) -> None:
-        shot = self.shot
-        if shot is None:
+    def press_running(self) -> bool:
+        return self.grab is not None and self.grab.kind == "press"
+
+    def pump_shots(self, now: float) -> None:
+        """Move the screenshot work on: a finished grab is handled, a stuck one is dropped, a press picture that is too
+        old is forgotten, and the next model request is served (from the press picture, or by a new grab)."""
+        job = self.grab
+        if job is not None and job.finished.is_set():
+            self.grab = None
+            self.finish_grab(job)
+        elif job is not None and now >= job.kill_at:
+            self.grab = None
+            self.log(f"screenshot ({job.kind}) did not finish in {int(SHOT_KILL_S)} s: dropped")
+            if job.conn is not None:
+                job.conn.reply({"ok": False, "error": f"the screenshot did not finish in {int(SHOT_KILL_S)} s"})
+            if job.kind == "press":
+                self.release_question(now)
+        if self.press_shot is not None and self.press_age(now) is None:
+            self.press_shot = None
+            self.log(f"press screenshot dropped: older than {int(PRESS_FRESH_S)} s")
+        while self.grab is None and self.shot_queue:
+            conn, mode = self.shot_queue.pop(0)
+            press = self.press_shot
+            if press is not None:
+                # The first fetch takes the press picture: it is not kept after this.
+                self.press_shot = None
+                meta = {"source": "press", "age_s": round(now - press["mono"], 1), "mode": press["mode"]}
+                job = GrabJob("send", lambda grab=press["grab"]: screen.encode(grab), self.wake, press["mode"], conn, meta)
+            else:
+                meta = {"source": "new", "age_s": 0.0, "mode": mode}
+                job = GrabJob("new", lambda mode=mode: screen.encode(self.grabber(mode)), self.wake, mode, conn, meta)
+            self.grab = job.start()
+
+    def finish_grab(self, job: GrabJob) -> None:
+        """A grab has ended: the press picture is kept (or the failure logged); a model request gets its reply."""
+        elapsed = round((time.monotonic() - job.mono) * 1000)
+        if job.kind == "press":
+            if job.error is not None:
+                self.log(f"screenshot failed: {job.error}")
+            else:
+                grab = job.result
+                self.press_shot = {"grab": grab, "mode": job.mode, "wall": job.wall, "mono": job.mono}
+                why = f"; KWin did not work: {grab.kwin_error}" if grab.kwin_error else ""
+                self.log(f"screenshot kept in memory: {job.mode} {grab.width}x{grab.height} via {grab.source}, {elapsed} ms{why}")
+            self.release_question(time.monotonic())
             return
-        self.shot = None
+        if job.conn is None:
+            return
+        if job.error is not None:
+            self.log(f"screenshot failed: {job.error}")
+            job.conn.reply({"ok": False, "error": job.error})
+            return
+        picture = job.result
+        self.log(f"screenshot sent: {job.mode} {picture.width}x{picture.height}, {elapsed} ms ({job.kind})")
+        data = base64.b64encode(picture.jpeg).decode("ascii")
+        job.conn.reply({"ok": True, **job.meta, "mime": "image/jpeg", "data": data, "width": picture.width, "height": picture.height})
+
+    def wake(self) -> None:
+        """Wake the select loop (a grab has ended). Called from the grab's thread."""
+        fd = self.wake_w
+        if fd is None:
+            return
         try:
-            shot.proc.stdout.close()
+            os.write(fd, b"x")
         except OSError:
             pass
+
+    def drain_wake(self) -> None:
         try:
-            code = shot.proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            shot.proc.kill()
-            code = shot.proc.wait()
-        path = shot.buf.decode("utf-8", "replace").strip()
-        if code == 0 and path and os.path.isfile(path):
-            if shot.kind == "press":
-                self.press_shot = {"path": path, "wall": shot.wall, "mono": shot.mono}
-            self.log(f"screenshot {shot.kind} saved: {path}")
-        else:
-            self.log(f"screenshot failed (exit {code}); details in {os.path.join(self.directory, SHOT_LOG_NAME)}")
-        self.release_question(time.monotonic())
+            while os.read(self.wake_r, 512):
+                pass
+        except OSError:
+            pass
 
     def release_question(self, now: float) -> None:
-        """Send a held question once its screenshot has ended, or its wait has run out (without the Screen line)."""
+        """Send a held question once its press picture has ended, or its wait has run out (without the Screen line)."""
         held = self.held_question
         if held is None:
             return
-        if self.shot is not None and now < held["until"]:
+        if self.press_running() and now < held["until"]:
             return
         self.held_question = None
         if self.run is not None and self.rpc is not None:
             self._send_prompt(held["question"])
 
-    def abandon_shot(self) -> None:
-        """Stop a screenshot child at shutdown. Nothing is sent for it."""
-        shot = self.shot
-        if shot is None:
-            return
-        self.shot = None
-        kill_shot(shot.proc)
-        try:
-            shot.proc.stdout.close()
-        except OSError:
-            pass
-        shot.proc.wait()
+    def abandon_shots(self) -> None:
+        """Shutdown: a grab still running is left to its thread (nothing is sent for it), the waiting requests are
+        answered, the press picture is freed."""
+        job, self.grab = self.grab, None
+        if job is not None and job.conn is not None:
+            job.conn.reply({"ok": False, "error": "the daemon is stopping"})
+        queue, self.shot_queue = self.shot_queue, []
+        for conn, _mode in queue:
+            conn.reply({"ok": False, "error": "the daemon is stopping"})
+        self.press_shot = None
+        fds = (self.wake_r, self.wake_w)
+        self.wake_w = None
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     # -- timers --------------------------------------------------------------
 
@@ -1340,7 +1404,7 @@ class Agent:
         self.maybe_apply_deferred()
         self.launched = [proc for proc in self.launched if proc.poll() is None]
         self.tick_talk(now)
-        self.tick_shot(now)
+        self.pump_shots(now)
         self.release_question(now)
 
     # -- the loop ------------------------------------------------------------
@@ -1350,7 +1414,7 @@ class Agent:
         assert self.listener is not None
         if self.quit_requested:
             self.begin_quit()
-        readable = [self.listener, self.pill.events_sock]
+        readable = [self.listener, self.pill.events_sock, self.wake_r]
         writable: list[int] = []
         if self.rpc is not None:
             readable.append(self.rpc.stdout_fd)
@@ -1359,9 +1423,6 @@ class Agent:
         talk_fd = self.talk.fd if self.talk is not None else None
         if talk_fd is not None:
             readable.append(talk_fd)
-        shot_fd = self.shot.fd if self.shot is not None else None
-        if shot_fd is not None:
-            readable.append(shot_fd)
         try:
             r, w, _ = select.select(readable, writable, [], timeout)
         except InterruptedError:
@@ -1373,8 +1434,8 @@ class Agent:
                 self.guarded(self.handle_pill_event, event)
         if talk_fd is not None and talk_fd in r:
             self.guarded(self.read_talk)
-        if shot_fd is not None and shot_fd in r:
-            self.guarded(self.read_shot)
+        if self.wake_r in r:
+            self.drain_wake()
         if self.rpc is not None and self.rpc.stdout_fd in r:
             for record in self.rpc.read():
                 self.guarded(self.handle_record, record)
@@ -1417,7 +1478,7 @@ class Agent:
             if self.talk is not None:
                 self.talk.kill()
                 self.finish_talk()
-            self.abandon_shot()
+            self.abandon_shots()
             if self.rpc is not None:
                 self.rpc.close()
                 if self.rpc.wait(QUIT_WAIT_S) is None:

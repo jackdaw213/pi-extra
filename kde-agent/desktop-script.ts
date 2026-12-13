@@ -650,8 +650,8 @@ export function shotDirFor(stateDir: string = PAUSE_FLAG_DIR): string {
 }
 
 /**
- * The pictures of a key press and of `kde-agent shot` (agent/screen.py: press-<ms>.jpg, shot-<ms>.jpg). They share
- * this folder when the state dir is the pill dir (the default, /tmp/kde-agent). The model reads them itself.
+ * The pictures of `kde-agent shot` (agent/screen.py: shot-<ms>.jpg; older builds also wrote press-<ms>.jpg). They share
+ * this folder when the state dir is the pill dir (the default, /tmp/kde-agent). A key press's picture is held in memory.
  */
 export const SCREEN_PICTURE = /^(press|shot)-\d+\.(jpg|png)$/;
 
@@ -1411,7 +1411,7 @@ export const SHOT_READ_REASON = "the image is already in the desktop_script resu
 
 /**
  * The block for a tool call that reads a file in the shots folder (read: path, present: uri), else undefined.
- * The key press's picture and `kde-agent shot` are not in any result: the model reads those (the Screen line).
+ * The key press's picture is not in any result: the model gets it from the screenshot tool (screenshot.ts).
  */
 export function shotReadBlock(toolName: string, input: unknown, shotDir: string): string | undefined {
 	if (toolName !== "read" && toolName !== "present") return undefined;

@@ -596,6 +596,7 @@ export function toolLabel(toolName: string, args: unknown): string {
 		const agent = text(a.agent_id);
 		return agent !== "" ? label(`Waiting for helper ${cut(agent, PATTERN_CHARS)}`) : "Waiting for a helper";
 	}
+	if (name === "screenshot") return "Looking at the screen";
 	if (name === "steer_subagent") return "Steering a helper";
 	if (name === "list_subagents") return "Checking helpers";
 	if (name === "SubagentWorkflow") return "Running a workflow";

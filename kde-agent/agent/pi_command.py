@@ -31,11 +31,13 @@ from typing import Optional
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(HERE)
 
-# Shell and Pi file tools first, bladebro second, desktop_script last.
+# Shell and Pi file tools first, bladebro second, the screenshot tool and desktop_script last.
+# The screenshot tool (index.ts, screenshot.ts) asks the daemon for a picture: the press picture or a new one.
 SHELL_TOOLS = ["read", "write", "edit", "bash", "grep", "find"]
 BLADEBRO_TOOLS = ["act", "see", "state", "run", "vision"]
+SCREENSHOT_TOOL = "screenshot"
 DESKTOP_TOOL = "desktop_script"
-TOOL_ORDER = SHELL_TOOLS + [f"mcp__bladebro__{name}" for name in BLADEBRO_TOOLS] + [DESKTOP_TOOL]
+TOOL_ORDER = SHELL_TOOLS + [f"mcp__bladebro__{name}" for name in BLADEBRO_TOOLS] + [SCREENSHOT_TOOL, DESKTOP_TOOL]
 
 PROVIDER = "strata"
 MODEL = "local"

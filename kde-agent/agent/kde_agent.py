@@ -487,10 +487,10 @@ def cmd_terminal(env: dict[str, str], args) -> int:
 # -- screenshots -----------------------------------------------------------------
 
 def cmd_shot(env: dict[str, str], args) -> int:
-    """A screenshot now, in this process (no daemon). The path goes to stdout; a failure exits 1 with the reason."""
+    """A screenshot now, in this process (no daemon): the grab, then a JPEG in the shots folder. The path goes to stdout; a failure exits 1 with the reason."""
     folder = screen.shots_folder(pill_directory(env))
     try:
-        path = screen.capture(folder, "shot", "monitor" if args.monitor else "window", env=env)
+        path = screen.capture(folder, "monitor" if args.monitor else "window", env=env)
     except screen.ScreenError as err:
         sys.stderr.write(f"kde-agent: {err}\n")
         return 1
