@@ -31,7 +31,7 @@ const PREFERRED_MODEL_ID = "glm53";
 const LAST_RESORT_TITLE = "New session";
 /** Input sources that name a session: typed ("interactive") and RPC clients such as the KDE agent ("rpc"). */
 const NAMED_SOURCES: ReadonlySet<string> = new Set(["interactive", "rpc"]);
-/** Where the KDE agent's question starts after its memory block (game-control/agent/memory.py). */
+/** Where the KDE agent's question starts after its memory block (kde-agent/agent/memory.py). */
 const QUESTION_MARKER = "Operator says: ";
 /**
  * glm53 thinks by default: at maxTokens 32 the whole budget goes to reasoning
