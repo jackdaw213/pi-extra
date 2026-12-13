@@ -20,7 +20,7 @@ wlroots). The launcher sets COMPUTER_USE_LINUX_INDICATOR_BIN to bin/computer-use
 (this folder). The pill comes from the KDE agent's daemon, or from a terminal Pi session with
 KDE_AGENT_PILL=on (pill_bridge.py).
 
-A hover on the island shows its last steps (what the agent did and does) at once, with no animation. A click on
+A hover on the island shows its last steps (what the agent did and does). A click on
 the island opens the ask field under it (ask.py) with the keyboard: Enter sends, Esc hides. The island hides
 after a quiet minute (KDE_AGENT_ISLAND_HIDE_S).
 

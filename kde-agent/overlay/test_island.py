@@ -568,18 +568,14 @@ class ShapeTests(IslandTestCase):
         self.frame()
         self.assertTrue(self.island.busy(self.clock.now), "a shape change from a message (the answer) animates")
 
-    def test_a_hover_changes_the_shape_at_once(self) -> None:
+    def test_a_hover_animates_the_shape(self) -> None:
         self.status("acting")
         self.send("step", text="one")
         self.run_frames(FADE_IN + ISLAND_SHAPE_S + 0.05)
         self.island.set_hover(True, self.clock.now)
         frame = self.frame()
-        self.assertEqual(frame.shape_h, frame.target_h, "the expand has no animation")
-        self.assertGreater(frame.shape_h, ISLAND_LINE_H)
-        self.assertFalse(self.island.busy(self.clock.now))
-        self.island.set_hover(False, self.clock.now)
-        frame = self.frame()
-        self.assertEqual(frame.shape_h, ISLAND_LINE_H, "the collapse has no animation")
+        self.assertLess(frame.shape_h, frame.target_h, "the expand animates")
+        self.assertTrue(self.island.busy(self.clock.now))
 
     def test_hover_on_the_idle_line_with_no_answer_shows_the_last_steps(self) -> None:
         self.status("acting")

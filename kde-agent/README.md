@@ -748,8 +748,7 @@ follows what it shows. `scene.py` (`Island`) decides the state and the size; `qm
   answer comes as usual ("Thinking…", the steps, the answer). After an answer to a microphone question,
   a follow-up take starts by itself. The answer stays, and a small line under it says "Listening for a
   follow-up…", with a pulsing dot.
-- A hover changes the shape at once, with no animation: the island shows its last steps (or the last
-  answer) as soon as the pointer is on it. Other shape changes animate about 200 ms (ease-out). Opacity changes only on show and hide, and on the
+- Shape changes animate about 200 ms (ease-out). Opacity changes only on show and hide, and on the
   step list's fade (the older steps fade). The follow-up dot pulses while a take listens.
 - Pointer: only the island's rounded outline takes the pointer (the window's input region, set again
   on every shape change). Everything else is click-through.
