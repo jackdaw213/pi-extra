@@ -782,7 +782,8 @@ class Overlay:
         # The island's top offset: under the top panel, or at the top edge while a full-screen window is active on
         # the island's output. It eases between the two (panel.py). Read here, so the panel is read on a frame that runs.
         full_screen = bool(outs) and self.fullscreen.on_output(outs[island_index][0].name())
-        offset = self.top.refresh(now, full_screen)
+        shown = self.fullscreen.panel_on(outs[island_index][0].name()) if outs else None
+        offset = self.top.refresh(now, full_screen, shown)
         island = None
         cap = 0
         if outs:

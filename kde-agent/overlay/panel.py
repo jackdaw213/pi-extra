@@ -5,7 +5,9 @@ section per panel, with plugin=org.kde.panel and location=3 for a panel on the t
 thickness of a panel is in ~/.config/plasmashellrc, in [PlasmaViews][Panel N][Defaults].
 
 A panel that dodges windows reserves no exclusive zone. The compositor does not move the island
-for it, so the overlay moves the island itself.
+for it, so the overlay moves the island itself. When KWin reports the top panel (fullscreen.py), that
+report wins: the island sits under the panel while it shows and at the top edge while it is hidden,
+and it moves the moment the panel shows or hides. Without a report, the config files give the offset.
 
 While a full-screen window is active on the island's output, the island moves up to the top edge
 (0 px). It moves back when that window leaves full screen or stops being active. fullscreen.py
@@ -129,15 +131,25 @@ class TopOffset:
         """Read the panel again at the next refresh (a config file changed)."""
         self._checked = None
 
-    def refresh(self, now: float, fullscreen: bool = False) -> int:
-        """Read the panel when it is due, ease toward the goal, and return the offset drawn now (px)."""
+    def refresh(self, now: float, fullscreen: bool = False, shown: Optional[int] = None) -> int:
+        """Read the panel when it is due, ease toward the goal, and return the offset drawn now (px).
+
+        `shown` is the top panel's height as KWin reports it now (0 = hidden), or None when KWin has not said.
+        It wins over the config files on an offset that moves."""
         if self._checked is None or now - self._checked >= REFRESH_S:
             self._checked = now
             try:
                 self.panel = max(0, int(self.read()))
             except (OSError, ValueError):
                 self.panel = 0
-        goal = 0 if self.moves and fullscreen else self.panel
+        if not self.moves:
+            goal = self.panel
+        elif fullscreen:
+            goal = 0
+        elif shown is not None:
+            goal = min(max(0, int(shown)), MAX_TOP_PX)
+        else:
+            goal = self.panel
         if self._goal is None:
             self._goal = goal
             self._at = float(goal)

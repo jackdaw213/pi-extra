@@ -12,6 +12,7 @@ import tempfile
 import unittest
 
 from fullscreen import (
+    PANEL_REPORT,
     INTERFACE,
     OBJECT_PATH,
     REPORT,
@@ -30,15 +31,17 @@ class FakeLink:
         self.fail = set(fail)
         self.calls: list[tuple] = []
         self.report = None
+        self.panel = None
 
     def _step(self, name: str, *args) -> None:
         self.calls.append((name, *args))
         if name in self.fail:
             raise RuntimeError(f"{name} refused")
 
-    def register(self, on_report) -> None:
+    def register(self, on_report, on_panel=None) -> None:
         self._step("register")
         self.report = on_report
+        self.panel = on_panel
 
     def load(self, path: str) -> None:
         self._step("load", path)
@@ -84,6 +87,18 @@ class ScriptTests(unittest.TestCase):
         ):
             self.assertIn(expected, source)
 
+    def test_the_script_reports_the_top_panel_when_it_shows_or_hides(self) -> None:
+        source = script_source()
+        self.assertIn(f'var PANEL_REPORT = "{PANEL_REPORT}";', source)
+        for expected in (
+            "win.hiddenChanged.connect(reportPanels)",
+            "win.frameGeometryChanged.connect(reportPanels)",
+            "workspace.windowAdded.connect",
+            "win.hidden ? 0",
+            "callDBus(SERVICE, OBJECT_PATH, INTERFACE, PANEL_REPORT, key, heights[key])",
+        ):
+            self.assertIn(expected, source)
+
     def test_the_script_never_writes_or_reads_the_config(self) -> None:
         source = script_source()
         for forbidden in ("writeConfig", "readConfig", "KConfig", ".config"):
@@ -117,6 +132,27 @@ class DetectorTests(DetectorTestCase):
         self.assertEqual(link.calls[1][1], self.detector.script)
         self.assertTrue(os.path.exists(self.detector.script))
         self.assertEqual(self.logs, [], "a start that works logs nothing")
+
+    def test_a_panel_report_sets_the_height_and_calls_back_only_on_a_change(self) -> None:
+        link = FakeLink()
+        self.detector.start(link)
+        self.assertIsNone(self.detector.panel_on("DP-1"), "no report yet: the config files count")
+        link.panel("DP-1", 32)
+        self.assertEqual(self.detector.panel_on("DP-1"), 32)
+        self.assertEqual(self.changes, 1)
+        link.panel("DP-1", 32)
+        self.assertEqual(self.changes, 1, "the same report again changes nothing")
+        link.panel("DP-1", 0)
+        self.assertEqual(self.detector.panel_on("DP-1"), 0, "a hidden panel")
+        self.assertEqual(self.changes, 2)
+        self.assertIsNone(self.detector.panel_on("DP-2"))
+
+    def test_stop_forgets_the_panel(self) -> None:
+        link = FakeLink()
+        self.detector.start(link)
+        link.panel("DP-1", 0)
+        self.detector.stop()
+        self.assertIsNone(self.detector.panel_on("DP-1"))
 
     def test_a_report_sets_the_output_and_calls_back_only_on_a_change(self) -> None:
         link = FakeLink()

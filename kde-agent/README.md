@@ -822,13 +822,19 @@ the idle line. The KDE agent's field sends `ask` and `ask_hide` to the daemon (s
   The largest top panel counts for every screen. No panel gives 0.
 - The overlay watches those two files. A new thickness takes effect at once. The overlay also reads
   them every 30 s, in case it missed a change.
+- **A panel that hides** (auto-hide, dodge windows). The KWin script below also reports the top panel:
+  its height while it shows, 0 while it is hidden. KWin sends the report the moment the panel shows or
+  hides (`hiddenChanged`), so the island moves with the panel: under it while it shows, at the top
+  edge while it is hidden. The move takes 200 ms and eases out. This report wins over the two files;
+  without it (no KWin script), the files give the offset.
 - **Full screen.** While a full-screen window is active on the island's output, the island moves up
   to the top edge (0 px). When that window leaves full screen, or stops being the active window, the
   island moves back below the panel. The move takes 200 ms and eases out. Only the output with the
   full-screen window moves its island.
 - The overlay learns which window is active from a small KWin script (`fullscreen.py`). At start, it
   loads the script through KWin's scripting D-Bus interface, and it runs. The script calls the overlay
-  at `org.kdeagent.Island` when the active window changes, goes full screen or leaves it, or closes.
+  at `org.kdeagent.Island` when the active window changes, goes full screen or leaves it, or closes,
+  and when a top panel shows, hides, moves or changes size (`PanelChanged`).
   Nothing polls. At exit, the overlay unloads the script. The script file goes in the overlay's
   runtime folder. Nothing is written under `~/.config`.
 - If the session bus is missing, the name is taken, or KWin does not load the script, the overlay logs

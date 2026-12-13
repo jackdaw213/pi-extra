@@ -1,6 +1,9 @@
-"""Is a full-screen window active on the island's output? KWin (Plasma 6, Wayland) tells the overlay.
+"""Is a full-screen window active on the island's output, and does the top panel show? KWin (Plasma 6,
+Wayland) tells the overlay.
 
-The island moves to the top edge while this is so (panel.py). KWin knows each window's state. Its
+The island moves to the top edge while a full-screen window is active (panel.py). It also follows a top
+panel that hides (auto-hide, dodge windows): under the panel while it shows, at the top edge while it is
+hidden. KWin reports the panel's hidden state the moment it changes, so the island moves with the panel. KWin knows each window's state. Its
 D-Bus API reads a window by its id, and it has no call for the active window. (The Plasma window-
 management protocol was not tried.) So the overlay loads a small KWin script:
 
@@ -33,6 +36,8 @@ OBJECT_PATH = "/Island"
 INTERFACE = "org.kdeagent.Island"
 # The method the script calls: (the active window's output name, whether it is full screen).
 REPORT = "FullscreenChanged"
+# The method the script calls for the top panel: (an output name, the shown top panel's height in px, 0 when hidden).
+PANEL_REPORT = "PanelChanged"
 CONNECTION_NAME = "kde-agent-island"
 KWIN_SERVICE = "org.kde.KWin"
 KWIN_SCRIPTING = "/Scripting"
@@ -82,15 +87,88 @@ workspace.windowRemoved.connect(function (win) {
         send("", false);
     }
 });
+// The top panels: dock windows at the top edge of their output. For each output, the height of the
+// tallest top panel that shows now (0 when every top panel there is hidden).
+var docks = {};
+
+function isTopPanel(win) {
+    if (!win || !win.dock || !win.output) {
+        return false;
+    }
+    var geo = win.frameGeometry;
+    return geo.width > geo.height && geo.y === win.output.geometry.y;
+}
+
+function reportPanels() {
+    var heights = {};
+    var outputs = workspace.screens;
+    for (var i = 0; i < outputs.length; i++) {
+        heights[String(outputs[i].name)] = 0;
+    }
+    var list = workspace.windowList();
+    for (var j = 0; j < list.length; j++) {
+        var win = list[j];
+        if (isTopPanel(win)) {
+            var name = String(win.output.name);
+            var shown = win.hidden ? 0 : Math.round(win.frameGeometry.height);
+            heights[name] = Math.max(heights[name] || 0, shown);
+        }
+    }
+    for (var key in heights) {
+        print("kde-agent island: top panel output=" + key + " height=" + heights[key]);
+        callDBus(SERVICE, OBJECT_PATH, INTERFACE, PANEL_REPORT, key, heights[key]);
+    }
+}
+
+// Listen to one dock's hidden state and geometry. Once per window.
+function watchDock(win) {
+    if (!win || !win.dock) {
+        return;
+    }
+    var key = String(win.internalId);
+    if (docks[key]) {
+        return;
+    }
+    docks[key] = true;
+    win.hiddenChanged.connect(reportPanels);
+    win.frameGeometryChanged.connect(reportPanels);
+    win.outputChanged.connect(reportPanels);
+}
+
+var all = workspace.windowList();
+for (var k = 0; k < all.length; k++) {
+    watchDock(all[k]);
+}
+workspace.windowAdded.connect(function (win) {
+    if (win && win.dock) {
+        watchDock(win);
+        reportPanels();
+    }
+});
+workspace.windowRemoved.connect(function (win) {
+    if (win && win.dock) {
+        delete docks[String(win.internalId)];
+        reportPanels();
+    }
+});
+workspace.screensChanged.connect(reportPanels);
+
 watch(workspace.activeWindow);
 report();
+reportPanels();
 print("kde-agent island: full-screen watch loaded");
 """
 
 
 def script_source() -> str:
     """The KWin script (JavaScript): the D-Bus target as constants, then the body."""
-    constants = {"SERVICE": SERVICE, "OBJECT_PATH": OBJECT_PATH, "INTERFACE": INTERFACE, "REPORT": REPORT}
+    constants = {
+        "SERVICE": SERVICE,
+        "OBJECT_PATH": OBJECT_PATH,
+        "INTERFACE": INTERFACE,
+        "REPORT": REPORT,
+        "PANEL_REPORT": PANEL_REPORT,
+    }
     head = "\n".join(f"var {name} = {json.dumps(value)};" for name, value in constants.items())
     return head + "\n" + SCRIPT_BODY
 
@@ -129,13 +207,15 @@ class FullscreenDetector:
         self.on_change = on_change
         self.active = False
         self.output = ""
+        # The shown top panel's height per output, as KWin reports it (0 = hidden). Empty until a report comes.
+        self.panels: dict[str, int] = {}
         self.link = None
         self.script: Optional[str] = None
 
     def start(self, link) -> bool:
         """Take the name, write and load the script. True when it runs; False after one log line when it cannot."""
         try:
-            link.register(self.report)
+            link.register(self.report, self.report_panel)
         except Exception as err:  # noqa: BLE001 - detection is optional: any failure keeps the island under the panel
             # The name is not ours, so nothing is unloaded or released here: another process's script stays as it is.
             self.log(f"fullscreen detection is off ({err}); the island stays under the panel")
@@ -153,9 +233,10 @@ class FullscreenDetector:
     def stop(self) -> None:
         """Unload the script, release the name and forget the state. Safe to call again."""
         link, self.link = self.link, None
-        was_active = self.active
+        was_active = self.active or bool(self.panels)
         self.active = False
         self.output = ""
+        self.panels = {}
         if was_active:
             self.on_change()
         if link is None:
@@ -173,6 +254,18 @@ class FullscreenDetector:
         self.output = str(output) if self.active else ""
         if (self.active, self.output) != before:
             self.on_change()
+
+    def report_panel(self, output: str, height: int) -> None:
+        """A report from the script: the shown top panel's height on `output` (0 when it is hidden)."""
+        name = str(output)
+        value = max(0, int(height))
+        if self.panels.get(name) != value:
+            self.panels[name] = value
+            self.on_change()
+
+    def panel_on(self, name: str) -> Optional[int]:
+        """The shown top panel's height on the output called `name`, or None when KWin has not said."""
+        return self.panels.get(name)
 
     def on_output(self, name: str) -> bool:
         """True when the active window is full screen on the output called `name`.
@@ -209,14 +302,18 @@ class KWinLink:
             self.bus = bus
         return self.bus
 
-    def register(self, on_report: Callable[[str, bool], None]) -> None:
+    def register(
+        self,
+        on_report: Callable[[str, bool], None],
+        on_panel: Optional[Callable[[str, int], None]] = None,
+    ) -> None:
         """Own SERVICE and publish the receiver at OBJECT_PATH. Raises when the name is taken."""
         from PySide6.QtDBus import QDBusConnection
 
         bus = self._connection()
         if not bus.registerService(SERVICE):
             raise RuntimeError(f"the name {SERVICE} is already taken")
-        receiver = _receiver(on_report)
+        receiver = _receiver(on_report, on_panel)
         if not bus.registerObject(OBJECT_PATH, receiver, QDBusConnection.RegisterOption.ExportAllSlots):
             bus.unregisterService(SERVICE)
             raise RuntimeError(f"cannot publish {OBJECT_PATH}")
@@ -252,8 +349,8 @@ class KWinLink:
         self._call(f"{KWIN_SCRIPTING}/Script{int(script_id)}", KWIN_SCRIPT_IFACE, "run")
 
 
-def _receiver(on_report: Callable[[str, bool], None]):
-    """The QObject the script calls. Its D-Bus interface is INTERFACE; the slot is REPORT."""
+def _receiver(on_report: Callable[[str, bool], None], on_panel: Optional[Callable[[str, int], None]] = None):
+    """The QObject the script calls. Its D-Bus interface is INTERFACE; the slots are REPORT and PANEL_REPORT."""
     from PySide6.QtCore import ClassInfo, QObject, Slot
 
     @ClassInfo({"D-Bus Interface": INTERFACE})
@@ -261,5 +358,10 @@ def _receiver(on_report: Callable[[str, bool], None]):
         @Slot(str, bool)
         def FullscreenChanged(self, output: str, fullscreen: bool) -> None:  # noqa: N802 (the D-Bus method name)
             on_report(output, fullscreen)
+
+        @Slot(str, int)
+        def PanelChanged(self, output: str, height: int) -> None:  # noqa: N802 (the D-Bus method name)
+            if on_panel is not None:
+                on_panel(output, height)
 
     return _Receiver()

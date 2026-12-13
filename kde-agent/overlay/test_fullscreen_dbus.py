@@ -17,7 +17,7 @@ import uuid
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from fullscreen import INTERFACE, OBJECT_PATH, REPORT, SCRIPT_NAME, SERVICE, FullscreenDetector, KWinLink  # noqa: E402
+from fullscreen import INTERFACE, OBJECT_PATH, PANEL_REPORT, REPORT, SCRIPT_NAME, SERVICE, FullscreenDetector, KWinLink  # noqa: E402
 
 # A fake of the two KWin objects the link calls. It logs each call and answers like KWin does: loadScript
 # returns the script's id, and unloadScript returns whether it was loaded.
@@ -141,6 +141,12 @@ class KWinLinkTests(unittest.TestCase):
 
     def send_report(self, output: str, full: bool) -> tuple[int, str]:
         """What the script's callDBus does: a call from another process to the overlay's receiver."""
+        return self.busctl(REPORT, "sb", output, "true" if full else "false")
+
+    def send_panel(self, output: str, height: int) -> tuple[int, str]:
+        return self.busctl(PANEL_REPORT, "si", output, str(height))
+
+    def busctl(self, method: str, signature: str, *args: str) -> tuple[int, str]:
         call = subprocess.Popen(
             [
                 "busctl",
@@ -149,10 +155,9 @@ class KWinLinkTests(unittest.TestCase):
                 SERVICE,
                 OBJECT_PATH,
                 INTERFACE,
-                REPORT,
-                "sb",
-                output,
-                "true" if full else "false",
+                method,
+                signature,
+                *args,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -186,6 +191,13 @@ class KWinLinkTests(unittest.TestCase):
         code, err = self.send_report("DP-1", False)
         self.assertEqual(code, 0, err)
         self.assertTrue(self.wait_for(lambda: not detector.on_output("DP-1")), "the report that ends it did not arrive")
+
+        code, err = self.send_panel("DP-1", 32)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.wait_for(lambda: detector.panel_on("DP-1") == 32), "the panel report did not arrive")
+        code, err = self.send_panel("DP-1", 0)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.wait_for(lambda: detector.panel_on("DP-1") == 0), "the hidden panel report did not arrive")
 
         detector.stop()
         self.assertEqual(self.kwin_calls(log)[-1], f"unloadScript {SCRIPT_NAME}", "the script is unloaded at exit")

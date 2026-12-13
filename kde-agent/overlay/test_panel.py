@@ -218,6 +218,25 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(offset.refresh(1.0, fullscreen=True), 48)
         self.assertFalse(offset.moving)
 
+    def test_the_reported_panel_moves_the_island_with_it(self) -> None:
+        offset = TopOffset(lambda: 32)
+        self.assertEqual(offset.refresh(0.0, shown=0), 0, "the panel is hidden: the island sits at the top edge")
+        self.assertEqual(offset.refresh(1.0, shown=32), 0, "the panel shows: the move starts at this frame")
+        self.assertTrue(offset.moving)
+        self.assertEqual(offset.refresh(1.0 + AFTER_MOVE, shown=32), 32, "under the panel within MOVE_S")
+        self.assertEqual(offset.refresh(2.0, shown=0), 32)
+        self.assertEqual(offset.refresh(2.0 + AFTER_MOVE, shown=0), 0, "back up when it hides")
+
+    def test_the_report_wins_over_the_config_and_full_screen_wins_over_both(self) -> None:
+        offset = TopOffset(lambda: 44)
+        self.assertEqual(offset.refresh(0.0, shown=32), 32)
+        offset.refresh(1.0, fullscreen=True, shown=32)
+        self.assertEqual(offset.refresh(1.0 + AFTER_MOVE, fullscreen=True, shown=32), 0)
+
+    def test_a_fixed_offset_ignores_the_reported_panel(self) -> None:
+        offset = TopOffset(lambda: 48, moves=False)
+        self.assertEqual(offset.refresh(0.0, shown=0), 48)
+
     def test_the_first_value_is_not_eased_from_zero(self) -> None:
         offset = TopOffset(lambda: 32)
         self.assertEqual(offset.refresh(0.0, fullscreen=False), 32, "at start-up the island is where it belongs")
