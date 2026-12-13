@@ -103,71 +103,31 @@ class AskPanelTests(unittest.TestCase):
         self.assertFalse(self.panel.visible)
 
 
-class HoverTests(unittest.TestCase):
-    """The field opened by the pointer: it shows, it takes no keyboard, and it closes when nothing holds it."""
+class IslandClickTests(unittest.TestCase):
+    """A hover never opens the field. A click on the island opens it with the keyboard."""
 
     def setUp(self):
         self.clock = Clock()
         self.panel = AskPanel(self.clock)
 
-    def enter_island(self):
-        self.panel.hover(ISLAND, True, self.clock.now, may_open=True)
-
     def leave(self, where=ISLAND):
         self.panel.hover(where, False, self.clock.now)
 
-    def test_the_pointer_on_the_island_opens_the_field_without_the_keyboard(self):
-        self.enter_island()
+    def test_a_hover_on_the_island_does_not_open_the_field(self):
+        self.panel.hover(ISLAND, True, self.clock.now)
+        self.assertFalse(self.panel.visible)
+        self.assertIsNone(self.panel.tick(self.clock.now))
+
+    def test_a_click_on_the_island_opens_the_field_with_the_keyboard(self):
+        self.panel.open_from_island(self.clock.now)
         self.assertTrue(self.panel.visible)
-        self.assertFalse(self.panel.editing, "a hover never takes the keyboard")
-        self.assertTrue(self.panel.opened_by_hover)
+        self.assertTrue(self.panel.editing, "Enter and Esc work at once")
+        self.assertTrue(self.panel.from_island)
 
-    def test_a_working_agent_does_not_open_the_field_on_hover(self):
-        self.panel.hover(ISLAND, True, self.clock.now, may_open=False)
-        self.assertFalse(self.panel.visible)
-
-    def test_leaving_the_island_closes_an_idle_field_after_the_grace(self):
-        self.enter_island()
-        self.leave()
-        self.clock.now += HOVER_LEAVE_S / 2
-        self.assertIsNone(self.panel.tick(self.clock.now), "the pointer may still cross the gap")
-        self.clock.now += HOVER_LEAVE_S
-        self.assertEqual(self.panel.tick(self.clock.now), "left")
-        self.assertFalse(self.panel.visible)
-        self.assertIsNone(self.panel.tick(self.clock.now), "reported once")
-
-    def test_the_pointer_crossing_into_the_field_keeps_it_open(self):
-        self.enter_island()
+    def test_the_field_stays_after_the_pointer_leaves(self):
+        self.panel.hover(ISLAND, True, self.clock.now)
+        self.panel.open_from_island(self.clock.now)
         self.leave(ISLAND)
-        self.panel.hover(FIELD, True, self.clock.now)
-        self.clock.now += HOVER_LEAVE_S * 3
-        self.assertIsNone(self.panel.tick(self.clock.now))
-        self.assertTrue(self.panel.visible)
-        self.leave(FIELD)
-        self.clock.now += HOVER_LEAVE_S
-        self.assertEqual(self.panel.tick(self.clock.now), "left")
-
-    def test_a_field_with_text_stays_after_the_pointer_leaves(self):
-        self.enter_island()
-        self.panel.set_text(True, self.clock.now)
-        self.leave()
-        self.clock.now += HOVER_LEAVE_S * 10
-        self.assertIsNone(self.panel.tick(self.clock.now))
-        self.assertTrue(self.panel.visible)
-
-    def test_clearing_the_text_lets_it_close_again(self):
-        self.enter_island()
-        self.panel.set_text(True, self.clock.now)
-        self.leave()
-        self.panel.set_text(False, self.clock.now)
-        self.clock.now += HOVER_LEAVE_S
-        self.assertEqual(self.panel.tick(self.clock.now), "left")
-
-    def test_a_click_gives_the_keyboard_and_it_stays_open(self):
-        self.enter_island()
-        self.panel.focus(self.clock.now)
-        self.assertTrue(self.panel.editing)
-        self.leave()
         self.clock.now += HOVER_LEAVE_S * 10
         self.assertIsNone(self.panel.tick(self.clock.now), "a field with the keyboard stays until Enter, Esc or the idle time")
         self.assertTrue(self.panel.visible)
@@ -178,45 +138,36 @@ class HoverTests(unittest.TestCase):
         self.assertFalse(self.panel.visible)
 
     def test_a_field_with_the_keyboard_closes_after_the_idle_time(self):
-        self.enter_island()
-        self.panel.focus(self.clock.now)
+        self.panel.open_from_island(self.clock.now)
         self.clock.now += EDIT_IDLE_S
         self.assertEqual(self.panel.tick(self.clock.now), "edit-expired")
         self.assertFalse(self.panel.visible)
 
-    def test_the_island_pointer_held_open_does_not_close_the_field(self):
-        self.enter_island()
-        self.clock.now += HOVER_LEAVE_S * 10
+    def test_typing_restarts_the_idle_time(self):
+        self.panel.open_from_island(self.clock.now)
+        self.clock.now += EDIT_IDLE_S - 1
+        self.panel.touch(self.clock.now)
+        self.clock.now += 2
         self.assertIsNone(self.panel.tick(self.clock.now))
-        self.assertTrue(self.panel.visible)
 
-    def test_a_field_nothing_holds_closes_even_without_a_leave_event(self):
-        # The pointer's leave event never came (the window was destroyed under it): the grace starts in tick.
-        self.panel.hover(ISLAND, True, self.clock.now, may_open=True)
-        self.panel.hovered[ISLAND] = False
-        self.assertIsNone(self.panel.tick(self.clock.now))
-        self.clock.now += HOVER_LEAVE_S
-        self.assertEqual(self.panel.tick(self.clock.now), "left")
-
-    def test_enter_and_esc_release_the_field_and_its_hold(self):
-        self.enter_island()
-        self.panel.focus(self.clock.now)
+    def test_enter_and_esc_close_the_field_and_its_hold(self):
+        self.panel.open_from_island(self.clock.now)
         self.panel.submitted(self.clock.now)
         self.assertFalse(self.panel.visible)
         self.assertFalse(self.panel.editing)
-        self.enter_island()
+        self.assertFalse(self.panel.from_island)
+        self.panel.open_from_island(self.clock.now)
         self.panel.dismissed()
         self.assertFalse(self.panel.visible)
         self.assertFalse(self.panel.hovered[FIELD])
 
-    def test_an_explicit_open_is_not_a_hover_open(self):
-        self.enter_island()
+    def test_an_explicit_open_does_not_hold_the_island(self):
         self.panel.apply(message("ask", state="open"), self.clock.now)
         self.assertTrue(self.panel.editing)
-        self.assertFalse(self.panel.opened_by_hover)
+        self.assertFalse(self.panel.from_island)
 
-    def test_the_daemon_closes_a_hover_field_too(self):
-        self.enter_island()
+    def test_the_daemon_closes_a_field_opened_from_the_island(self):
+        self.panel.open_from_island(self.clock.now)
         self.panel.apply(message("ask", state="close"), self.clock.now)
         self.assertFalse(self.panel.visible)
 

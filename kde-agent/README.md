@@ -748,31 +748,30 @@ follows what it shows. `scene.py` (`Island`) decides the state and the size; `qm
   answer comes as usual ("Thinking…", the steps, the answer). After an answer to a microphone question,
   a follow-up take starts by itself. The answer stays, and a small line under it says "Listening for a
   follow-up…", with a pulsing dot.
-- Shape changes animate about 200 ms (ease-out). Opacity changes only on show and hide, and on the
+- A hover changes the shape at once, with no animation: the island shows its last steps (or the last
+  answer) as soon as the pointer is on it. Other shape changes animate about 200 ms (ease-out). Opacity changes only on show and hide, and on the
   step list's fade (the older steps fade). The follow-up dot pulses while a take listens.
 - Pointer: only the island's rounded outline takes the pointer (the window's input region, set again
   on every shape change). Everything else is click-through.
 - Keyboard: nothing takes it except the ask field (`overlay/ask.py`, `qml/AskPanel.qml`). A hover
-  never does. The field takes it after a click on it, or when `kde-agent toggle` opens it.
+  never does. The field takes it after a click on the island, or when `kde-agent toggle` opens it.
 
 #### Typing: the ask field under the island
 
-- Move the pointer onto the island while the agent is not working. A field opens under the island.
-  The island stays open while the field is up, so the field does not move under the pointer.
-- The field takes no keyboard on hover, so a game keeps its keys. Click the field: it takes the
-  keyboard until Enter, Esc, or 120 s without typing.
+- A hover on the island never opens the field. It shows what the agent did and does: while the agent
+  works, the last steps and the Stop and Pause buttons; after a run, the last answer, or the last steps
+  when there is no answer.
+- Click the island (not its buttons). A field opens under it and takes the keyboard until Enter, Esc,
+  or 120 s without typing. The island stays open while the field is up, so the field does not move.
 - Type a question and press Enter. The question goes to the agent, and the keyboard goes back. Esc
   hides the field.
-- Move the pointer off the island and the field. The field closes after about 0.35 s, unless it has
-  text or the keyboard.
-- While the agent works, hovering the island shows the steps and the Stop and Pause buttons, not the field.
 - A question typed while the microphone records waits. The island says "Still listening. Press talk
   again to end the take."
 - The field needs the island. The island is hidden before the first question. It is also hidden after
   60 s with no activity (`KDE_AGENT_ISLAND_HIDE_S`; 0 = never). Activity is a message, a hover on the
   island or the field, a run or a take, a takeover, the cards, or the picture-in-picture. The timer does
   not run while any of these lasts, and it starts again when they end.
-- A hidden island does not open the field on hover. Send a question with the talk key to show the
+- A hidden island does not open the field. Send a question with the talk key to show the
   island again. `kde-agent toggle` shows it too, when there is a last answer.
 - Blur: KWin's blur behind the island, through `KWindowEffects::enableBlurBehind` (`blur.py`, ctypes on
   `/usr/lib/libKF6WindowSystem.so.6`), with a 55 % black tint and a hairline border. The same call is
@@ -931,7 +930,7 @@ wrapper's environment, the bridge). They run in temporary directories and never 
 
 `agent/` runs a second, small Pi for the desktop: the strata local model at thinking low, six shell
 and file tools, bladebro's browser tools, `desktop_script`, and one skill. The operator talks to it
-with one shortcut (`kde-agent talk`), or types under the island (hover it, see "Typing" in the
+with one shortcut (`kde-agent talk`), or types under the island (click it, see "Typing" in the
 overlay section). A terminal can ask with `kde-agent ask`. The terminal Pi and its full tool set are
 not changed.
 
@@ -1143,9 +1142,9 @@ Answers from the live run: "What is 2+2? Answer in one word." gave `Four` with n
 
 ### Limits
 
-- The keyboard focus of the field (a hover, a click, Enter, Esc) is checked offscreen only. The
-  field takes the keyboard only when it is open with it (`KeyboardInteractivityExclusive`, after a
-  click or `toggle`). A hover uses `KeyboardInteractivityOnDemand`. See "Checking it live".
+- The keyboard focus of the field (a click, Enter, Esc) is checked offscreen only. The field takes
+  the keyboard only when it is open with it (`KeyboardInteractivityExclusive`, after a click on the
+  island or `toggle`). See "Checking it live".
 - The daemon owns `pill-events.sock`. A terminal Pi takes it over only with `KDE_AGENT_PILL=on`.
 - The takeover countdown is written by the watcher to `/tmp/kde-agent/pill.sock`, whatever
   `KDE_AGENT_PILL_DIR` says.

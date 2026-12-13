@@ -563,9 +563,35 @@ class ShapeTests(IslandTestCase):
         self.assertTrue(self.island.busy(self.clock.now), "a fade in is running")
         self.run_frames(FADE_IN + ISLAND_SHAPE_S + 0.05)
         self.assertFalse(self.island.busy(self.clock.now))
-        self.island.set_hover(True, self.clock.now)
+        self.send("text", text="Four.")
+        self.status("done")
         self.frame()
-        self.assertTrue(self.island.busy(self.clock.now), "the expand is running")
+        self.assertTrue(self.island.busy(self.clock.now), "a shape change from a message (the answer) animates")
+
+    def test_a_hover_changes_the_shape_at_once(self) -> None:
+        self.status("acting")
+        self.send("step", text="one")
+        self.run_frames(FADE_IN + ISLAND_SHAPE_S + 0.05)
+        self.island.set_hover(True, self.clock.now)
+        frame = self.frame()
+        self.assertEqual(frame.shape_h, frame.target_h, "the expand has no animation")
+        self.assertGreater(frame.shape_h, ISLAND_LINE_H)
+        self.assertFalse(self.island.busy(self.clock.now))
+        self.island.set_hover(False, self.clock.now)
+        frame = self.frame()
+        self.assertEqual(frame.shape_h, ISLAND_LINE_H, "the collapse has no animation")
+
+    def test_hover_on_the_idle_line_with_no_answer_shows_the_last_steps(self) -> None:
+        self.status("acting")
+        self.send("step", text="one")
+        self.send("step", text="two")
+        self.status("done")
+        self.island.set_hover(True, self.clock.now)
+        frame = self.frame()
+        self.assertTrue(frame.expanded)
+        self.assertEqual(frame.rows, ["one", "two"])
+        self.assertEqual(frame.dot, "idle")
+        self.assertFalse(frame.active, "no play/pause or stop after the run")
 
 
 class OutlineTests(unittest.TestCase):

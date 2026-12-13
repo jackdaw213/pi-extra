@@ -11,7 +11,8 @@
 // edge clips it), so its top corners are off screen and square. Below the top panel (flushTop), there
 // is no bleed: the body starts at the window's top edge, and its top corners are rounded.
 // Clicks: only the island's rectangle (the window mask, set by overlay.py). Hover goes to
-// overlay.islandHover. Nothing takes the keyboard.
+// overlay.islandHover (the island shows its last steps). A click outside the buttons goes to overlay.islandClick
+// (the ask field opens under the island). Nothing here takes the keyboard.
 import QtQuick
 import QtQuick.Window
 import org.kde.layershell as LayerShell
@@ -136,6 +137,14 @@ Window {
             y: win.bleed
             width: body.width
             height: body.height - win.bleed
+
+            // A click on the island (under the buttons and the answer): the ask field opens.
+            MouseArea {
+                objectName: "islandClick"
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: overlay.islandClick()
+            }
 
             // The dot: a halo for the accent, a core for every state.
             Rectangle {

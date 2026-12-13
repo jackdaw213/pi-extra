@@ -161,10 +161,10 @@ class AskPanelQtTest(unittest.TestCase):
         self.send_pill({"kind": "ask", "state": "close"})
         self.assertEqual(self.ask_keys(), [])
 
-    # -- the pointer: hover opens the field, a click gives it the keyboard -------------------
+    # -- the pointer: a hover shows the steps only, a click on the island opens the field -------
 
     def show_island(self) -> None:
-        """An island that is not working (the answer is done), so a hover may open the field."""
+        """An island that is not working (the answer is done)."""
         self.send_pill({"kind": "status", "state": "done"})
         self.assertIsNotNone(self.overlay.surfaces.live.get(("island", self.overlay.app.screens()[0].name())))
 
@@ -174,50 +174,46 @@ class AskPanelQtTest(unittest.TestCase):
         self.overlay.render()
         pump(self.app, 0.05)
 
+    def click_island(self) -> None:
+        self.overlay.bridge.qobject.islandClick()
+        pump(self.app, 0.05)
+        self.overlay.render()
+        pump(self.app, 0.05)
+
     def wait_past_grace(self) -> None:
         pump(self.app, HOVER_LEAVE_S + 0.1)
         self.overlay.render()
         pump(self.app, 0.05)
 
-    def test_hovering_the_island_opens_the_field_without_the_keyboard(self):
+    def test_hovering_the_island_does_not_open_the_field(self):
         self.show_island()
         self.hover_island()
-        window = self.ask_window()
-        self.assertIsNotNone(window, "the pointer on the island opens the field")
-        self.assertFalse(window.property("editing"), "a hover never takes the keyboard")
-        self.assertTrue(self.overlay.island.hovered, "the island stays open over its field")
+        self.assertEqual(self.ask_keys(), [], "a hover only shows what the agent did")
+        self.assertTrue(self.overlay.island.hovered)
 
-    def test_no_field_opens_while_the_agent_works(self):
+    def test_a_click_on_the_island_opens_the_field_with_the_keyboard(self):
+        self.show_island()
+        self.hover_island()
+        self.click_island()
+        window = self.ask_window()
+        self.assertIsNotNone(window, "a click on the island opens the field")
+        self.assertTrue(window.property("editing"), "Enter and Esc work at once")
+
+    def test_a_click_opens_the_field_while_the_agent_works(self):
         self.send_pill({"kind": "status", "state": "thinking"})
         self.hover_island()
-        self.assertEqual(self.ask_keys(), [])
+        self.click_island()
+        self.assertEqual(len(self.ask_keys()), 1)
 
-    def test_a_click_on_the_field_gives_it_the_keyboard(self):
+    def test_the_island_stays_open_over_a_field_it_opened(self):
         self.show_island()
         self.hover_island()
-        self.overlay.bridge.qobject.askFocus()
-        pump(self.app, 0.05)
-        self.overlay.render()
-        self.assertTrue(self.ask_window().property("editing"))
-
-    def test_the_field_stays_while_the_pointer_moves_from_the_island_to_it(self):
-        self.show_island()
-        self.hover_island()
+        self.click_island()
         self.overlay.island_hover(False)
-        self.overlay.bridge.qobject.askHover(True)
+        self.overlay.ask_hover(True)
         self.wait_past_grace()
-        self.assertEqual(len(self.ask_keys()), 1, "the field is held by the pointer on it")
+        self.assertEqual(len(self.ask_keys()), 1)
         self.assertTrue(self.overlay.island.hovered, "the island does not collapse under the field")
-
-    def test_leaving_both_closes_the_field_and_tells_the_agent(self):
-        self.show_island()
-        self.hover_island()
-        self.overlay.island_hover(False)
-        self.overlay.ask_hover(False)  # the offscreen pointer may rest over the field: its leave is reported here
-        self.wait_past_grace()
-        self.assertEqual(self.ask_keys(), [])
-        self.assertEqual(self.received_event(), {"event": "ask_hide"})
-        self.assertFalse(self.overlay.island.hovered, "the island closes with its field")
 
     def test_a_destroyed_island_window_does_not_keep_the_pointer_on_it(self):
         # The island's window goes (a capture, a relayout) with the pointer on it: no leave event will come,
@@ -231,33 +227,33 @@ class AskPanelQtTest(unittest.TestCase):
         self.assertFalse(self.overlay._island_pointer)
         self.assertFalse(self.overlay.ask.hovered[ISLAND])
 
-    def test_typed_text_keeps_the_field_after_the_pointer_leaves(self):
+    def test_the_field_stays_after_the_pointer_leaves_both(self):
         self.show_island()
         self.hover_island()
-        self.overlay.bridge.qobject.askHasText(True)
+        self.click_island()
         self.overlay.island_hover(False)
         self.overlay.ask_hover(False)
         self.wait_past_grace()
-        self.assertEqual(len(self.ask_keys()), 1)
+        self.assertEqual(len(self.ask_keys()), 1, "a field with the keyboard waits for Enter, Esc or the idle time")
 
-    def test_enter_in_a_hover_field_sends_the_question(self):
+    def test_enter_sends_the_question(self):
         self.show_island()
-        self.hover_island()
-        self.overlay.bridge.qobject.askFocus()
+        self.click_island()
         self.overlay.bridge.qobject.askSubmit("2+2")
         pump(self.app, 0.05)
         self.overlay.render()
         self.assertEqual(self.received_event(), {"event": "ask", "text": "2+2"})
         self.assertEqual(self.ask_keys(), [])
 
-    def test_esc_hides_the_hover_field(self):
+    def test_esc_hides_the_field_and_releases_the_island(self):
         self.show_island()
-        self.hover_island()
+        self.click_island()
         self.overlay.bridge.qobject.askHide()
         pump(self.app, 0.05)
         self.overlay.render()
         self.assertEqual(self.received_event(), {"event": "ask_hide"})
         self.assertEqual(self.ask_keys(), [])
+        self.assertFalse(self.overlay.ask.from_island, "the field no longer holds the island open")
 
     def test_the_keyboard_is_taken_only_while_editing(self):
         """A game keeps the keyboard: the field asks for it only when it is open with the keyboard (editing).

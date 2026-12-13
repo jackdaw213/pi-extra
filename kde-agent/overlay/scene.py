@@ -294,7 +294,8 @@ def _typed_tail(text: str) -> str:
 # The Dynamic Island. One surface at the top centre. Its shape follows
 # what it shows: the current action (Line), the last steps (Line, on hover), the answer (after the
 # agent is done: up to a cap, then it scrolls), and the idle line with the last result's title
-# (after the answer closes; hover shows the answer again). Thinking is never shown, and text is
+# (after the answer closes; hover shows the answer again, or the last steps when there is no answer). A hover
+# changes the shape at once (no animation), so the island answers the pointer with no delay. Thinking is never shown, and text is
 # collected silently: it appears when the agent is done.
 
 HIDDEN = "hidden"
@@ -430,6 +431,12 @@ class Shape:
         self.to_w, self.to_h = width, height
         self.start = now
 
+    def snap(self, width: float, height: float) -> None:
+        """Go to this size now, with no animation."""
+        self.from_w, self.from_h = width, height
+        self.to_w, self.to_h = width, height
+        self.start = None
+
     def settled(self, now: float) -> bool:
         return self.start is None or now - self.start >= ISLAND_SHAPE_S - 1e-6
 
@@ -493,6 +500,8 @@ class Island:
         self.presence = 0.0
         self.shape = Shape(ISLAND_LINE_W, ISLAND_LINE_H)
         self._shown: Optional[IslandFrame] = None
+        # The next frame takes its size at once (a hover changed what shows).
+        self._snap = False
         self._sizes: dict[tuple[str, int], tuple[float, float]] = {}
 
     # -- inputs -------------------------------------------------------------
@@ -546,6 +555,7 @@ class Island:
         if hovered == self.hovered:
             return
         self.hovered = hovered
+        self._snap = True
         self.touch(now)
         # A follow-up take keeps the answer open: its hold starts again only when the take ends.
         if not hovered and self.phase == ANSWER and not self.follow:
@@ -712,6 +722,9 @@ class Island:
         if mode != HIDDEN or self._shown is None:
             self._shown = self._content(mode)
         content = self._shown
+        if self._snap and mode != HIDDEN:
+            self.shape.snap(content.target_w, content.target_h)
+        self._snap = False
         self.shape.aim(content.target_w, content.target_h, now)
         width, height = self.shape.value(now)
         return replace(
@@ -756,6 +769,8 @@ class Island:
         if mode == IDLE:
             if self.follow:
                 return self._plain(IDLE, ISLAND_FOLLOW_WORD, dot="accent", bold=True)
+            if self.hovered and self.steps:
+                return self._idle_steps_content()
             return self._plain(IDLE, self.title, dot="idle", bold=False)
         return IslandFrame(presence=0.0, mode=HIDDEN, target_w=ISLAND_LINE_W, target_h=ISLAND_LINE_H)
 
@@ -769,6 +784,23 @@ class Island:
             target_h=ISLAND_LINE_H,
             shape_w=ISLAND_LINE_W,
             shape_h=ISLAND_LINE_H,
+        )
+
+    def _idle_steps_content(self) -> IslandFrame:
+        """Hover on the idle line with no answer: the title and the last run's steps (no buttons)."""
+        height = ISLAND_LINE_H + ISLAND_LIST_ROWS * ISLAND_ROW_H + ISLAND_LIST_PAD
+        return IslandFrame(
+            mode=LINE,
+            expanded=True,
+            headline=self.title,
+            dot="idle",
+            bold=False,
+            rows=self.steps[-ISLAND_LIST_ROWS:],
+            step_serial=self.step_serial,
+            target_w=ISLAND_LINE_W,
+            target_h=height,
+            shape_w=ISLAND_LINE_W,
+            shape_h=height,
         )
 
     def _line_content(self) -> IslandFrame:

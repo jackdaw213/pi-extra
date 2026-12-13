@@ -20,9 +20,9 @@ wlroots). The launcher sets COMPUTER_USE_LINUX_INDICATOR_BIN to bin/computer-use
 (this folder). The pill comes from the KDE agent's daemon, or from a terminal Pi session with
 KDE_AGENT_PILL=on (pill_bridge.py).
 
-The ask field under the island (ask.py) opens when the pointer is on the island, and it takes the
-keyboard only after a click on it. The island hides after a quiet minute (KDE_AGENT_ISLAND_HIDE_S); a hidden
-island does not open the field on hover.
+A hover on the island shows its last steps (what the agent did and does) at once, with no animation. A click on
+the island opens the ask field under it (ask.py) with the keyboard: Enter sends, Esc hides. The island hides
+after a quiet minute (KDE_AGENT_ISLAND_HIDE_S).
 
 The sockets are bound first, before Qt loads, so a sender never waits for the windows. SIGTERM,
 SIGINT and SIGHUP end the loop cleanly and remove the socket files. The Qt platform theme is
@@ -324,6 +324,7 @@ class Bridge:
         ask_hover: Optional[Callable[[bool], None]] = None,
         ask_focus: Optional[Callable[[], None]] = None,
         ask_has_text: Optional[Callable[[bool], None]] = None,
+        island_click: Optional[Callable[[], None]] = None,
     ) -> None:
         from PySide6.QtCore import QObject, Slot
 
@@ -336,6 +337,11 @@ class Bridge:
             def islandHover(self, hovered: bool) -> None:  # noqa: N802 (QML name)
                 if island_hover is not None:
                     island_hover(hovered)
+
+            @Slot()
+            def islandClick(self) -> None:  # noqa: N802 (QML name)
+                if island_click is not None:
+                    island_click()
 
             @Slot()
             def islandClose(self) -> None:  # noqa: N802 (QML name)
@@ -456,6 +462,7 @@ class Overlay:
             ask_hover=self.ask_hover,
             ask_focus=self.ask_focus,
             ask_has_text=self.ask_has_text,
+            island_click=self.island_click,
         )
         self.engine.rootContext().setContextProperty("overlay", self.bridge.qobject)
         self.sprites = make_sprite_provider()
@@ -541,23 +548,26 @@ class Overlay:
         self.kick()
 
     def island_hover(self, hovered: bool) -> None:
-        """The pointer entered or left the island (its rectangle only).
-
-        Entering it opens the field under it, unless the agent works or the island is hidden. The island stays
-        open while a field the pointer opened is up, so the field does not move away from the pointer.
-        """
+        """The pointer entered or left the island (its rectangle only): the island shows its last steps (or the
+        last answer) at once. A hover never opens the ask field."""
         now = self.clock()
         self._island_pointer = hovered
-        # A hidden island (idle for a while, or before the first question) does not open the field.
-        may_open = hovered and not self.island.working and not self.island.hidden
-        self.ask.hover(ISLAND, hovered, now, may_open=may_open)
+        self.ask.hover(ISLAND, hovered, now)
         self._hold_island(now)
         self.kick()
 
+    def island_click(self) -> None:
+        """A click on the island (not on its buttons): the ask field opens under it with the keyboard."""
+        if self.island.hidden:
+            return
+        self.ask.open_from_island(self.clock())
+        self._hold_island(self.clock())
+        self.kick()
+
     def _hold_island(self, now: float) -> None:
-        """The island is open while the pointer is on it, or the pointer opened its field. Applied only when
-        that changes, so a close mark (close_answer) is not undone every frame."""
-        want = self._island_pointer or (self.ask.visible and self.ask.opened_by_hover)
+        """The island is open while the pointer is on it, or a click on it opened its field (so the field does not
+        move). Applied only when that changes, so a close mark (close_answer) is not undone every frame."""
+        want = self._island_pointer or (self.ask.visible and self.ask.from_island)
         if want != self._island_want:
             self._island_want = want
             self.island.set_hover(want, now)
@@ -904,7 +914,7 @@ class Overlay:
             specs[("ask", screen.name())] = Spec(
                 "AskPanel.qml",
                 screen,
-                initial={"marginTop": top, "marginLeft": left},
+                initial={"marginTop": top, "marginLeft": left, "editing": ask.editing},
                 props={
                     "marginTop": top,
                     "marginLeft": left,

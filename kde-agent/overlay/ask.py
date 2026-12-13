@@ -4,15 +4,16 @@ The field sits under the island. It opens in two ways:
 
 - Explicitly (`kde-agent toggle`, or {"kind": "ask", "state": "open"}). It takes the keyboard at once
   (editing: the window asks for Exclusive keyboard input).
-- By hover. The pointer enters the island (not while the agent works) or the field itself. It takes no
-  keyboard: the window has no keyboard focus until the operator clicks it (focus()). A game keeps the
-  keyboard while the field only shows.
+- By a click on the island (open_from_island). It takes the keyboard at once, the same as an explicit open.
+  The island stays open (its last steps show) while this field is up, so the field does not move.
+
+A hover does not open the field: the hover on the island only shows what the agent did and does.
 
 It closes:
 
 - After Enter (submitted), Esc (dismissed), the daemon's close or answer message (apply).
 - After the pointer has left both the island and the field, when the field has no text and no
-  keyboard focus. HOVER_LEAVE_S of grace lets the pointer cross the gap between them.
+  keyboard focus (not the case for the opens above; kept as a guard). HOVER_LEAVE_S of grace.
 - After EDIT_IDLE_S with no typing, when it has the keyboard, so a forgotten field gives the keyboard back.
 
 The question and the answer are the island's (scene.Island), not the field's.
@@ -51,8 +52,8 @@ class AskPanel:
         self.touched = clock()
         # True while the field takes the keyboard (Exclusive): opened explicitly, or clicked.
         self.editing = False
-        # True when the pointer opened the field (it then holds the island open, so the field does not move).
-        self.opened_by_hover = False
+        # True when a click on the island opened the field (it then holds the island open, so the field does not move).
+        self.from_island = False
         self.text = False
         self.hovered = {ISLAND: False, FIELD: False}
         self.leave_at: "float | None" = None
@@ -68,27 +69,32 @@ class AskPanel:
         if message.state == "open":
             self.mode = OPEN
             self.editing = True
-            self.opened_by_hover = False
+            self.from_island = False
             self.touched = now
             self.leave_at = None
         elif message.state in ("answer", "close"):
             self._close()
 
-    def hover(self, where: str, inside: bool, now: float, may_open: bool = False) -> None:
-        """The pointer entered (inside) or left (not inside) the island or the field.
+    def open_from_island(self, now: float) -> None:
+        """A click on the island: the field opens with the keyboard (Enter sends, Esc hides)."""
+        if self.mode == OPEN:
+            self.focus(now)
+            return
+        self.mode = OPEN
+        self.editing = True
+        self.from_island = True
+        self.text = False
+        self.touched = now
+        self.leave_at = None
 
-        Entering the island opens the field when `may_open` (the island is not working) and it is closed.
+    def hover(self, where: str, inside: bool, now: float) -> None:
+        """The pointer entered (inside) or left (not inside) the island or the field. It never opens the field.
+
         Leaving both, with nothing to keep the field open, starts the grace before it closes.
         """
         self.hovered[where] = inside
         if inside:
             self.leave_at = None
-            if self.mode == CLOSED and may_open:
-                self.mode = OPEN
-                self.editing = False
-                self.opened_by_hover = True
-                self.text = False
-                self.touched = now
         elif self.mode == OPEN and not self.anchored():
             self.leave_at = now + HOVER_LEAVE_S
 
@@ -155,7 +161,7 @@ class AskPanel:
     def _close(self) -> None:
         self.mode = CLOSED
         self.editing = False
-        self.opened_by_hover = False
+        self.from_island = False
         self.text = False
         self.leave_at = None
         # The field is gone, so no leave event will come for it.

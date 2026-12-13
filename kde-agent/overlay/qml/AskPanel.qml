@@ -2,11 +2,10 @@
 // answer are shown by the island (Island.qml), so this window exists only while the field is open.
 //
 // Keyboard: a game keeps it. The field asks for the keyboard only when it is open with the keyboard
-// (editing): opened by `kde-agent toggle`, or after the operator clicked it. Hover opens it without
-// the keyboard (OnDemand: the compositor gives focus on a click only). After Enter, or on Esc, the
-// keyboard goes back to the window below.
-// Hover: the field reports the pointer (overlay.askHover), so the island and the field stay open
-// together while the pointer moves between them. A click (overlay.askFocus) gives it the keyboard.
+// (editing): opened by `kde-agent toggle` or by a click on the island. A hover never opens it. After
+// Enter, or on Esc, the keyboard goes back to the window below.
+// Hover: the field reports the pointer (overlay.askHover). A click on it (overlay.askFocus) gives it the
+// keyboard again.
 // Clicks: the whole panel takes them (it has no transparent margin). Its blur (KWin, the same as the
 // island's) is set by overlay.py, with the panel's rounded outline.
 //
