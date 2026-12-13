@@ -303,6 +303,22 @@ class OverlayQtTest(unittest.TestCase):
         self.assertTrue(window.property("flushTop"))
         self.assertFalse(self.top_edge().property("gapped"), "the strip is whole again under the panel")
 
+    def test_a_margin_change_alone_renders_a_frame(self) -> None:
+        # Regression: a layer-shell margin applies on the next surface commit, and Qt commits only when it renders.
+        # A margin change with no other change rendered nothing, so the island stopped a few px into its move.
+        self.use_top(32)
+        window = self.start_island({"kind": "status", "state": "thinking"}, {"kind": "step", "text": "Open Dolphin"})
+        pump(self.app, 0.3)
+        frames = []
+        window.frameSwapped.connect(lambda: frames.append(1))
+        pump(self.app, 0.3)
+        frames.clear()
+        window.setProperty("marginTop", 7)
+        self.assertTrue(wait_for(self.app, lambda: bool(frames), 1.0), "no frame after a margin change")
+        frames.clear()
+        window.setProperty("marginLeft", window.property("marginLeft") + 1)
+        self.assertTrue(wait_for(self.app, lambda: bool(frames), 1.0), "no frame after a margin change")
+
     def test_the_move_to_the_top_edge_is_eased(self) -> None:
         self.addCleanup(self.overlay.fullscreen.report, "", False)
         self.use_top(32)

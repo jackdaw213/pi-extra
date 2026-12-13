@@ -827,6 +827,11 @@ the idle line. The KDE agent's field sends `ask` and `ask_hide` to the daemon (s
   hides (`hiddenChanged`), so the island moves with the panel: under it while it shows, at the top
   edge while it is hidden. The move takes 200 ms and eases out. This report wins over the two files;
   without it (no KWin script), the files give the offset.
+- **Each move step is drawn.** A layer-shell margin is double-buffered: KWin applies it on the next
+  surface commit, and Qt commits only when it renders a frame. So every window asks for a frame when
+  its margin changes (`onMarginTopChanged`, `onMarginLeftChanged`). Before this, a move with no other
+  change drew only its first step: after a quick show and hide of the panel, the island stopped a few
+  pixels down.
 - **Full screen.** While a full-screen window is active on the island's output, the island moves up
   to the top edge (0 px). When that window leaves full screen, or stops being the active window, the
   island moves back below the panel. The move takes 200 ms and eases out. Only the output with the

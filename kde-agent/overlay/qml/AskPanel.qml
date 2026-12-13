@@ -42,6 +42,10 @@ Window {
     LayerShell.Window.anchors: LayerShell.Window.AnchorTop | LayerShell.Window.AnchorLeft
     LayerShell.Window.margins.top: marginTop
     LayerShell.Window.margins.left: marginLeft
+    // A layer-shell margin is double-buffered: KWin applies it on the next surface commit, and Qt commits
+    // only when it renders. A margin change alone renders nothing, so ask for a frame.
+    onMarginTopChanged: win.update()
+    onMarginLeftChanged: win.update()
     LayerShell.Window.exclusionZone: -1
     LayerShell.Window.activateOnShow: win.editing
     LayerShell.Window.keyboardInteractivity: win.editing
