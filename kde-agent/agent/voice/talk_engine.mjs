@@ -7,7 +7,7 @@
  *
  *   node talk_engine.mjs --npm-root ~/.pi/agent/npm/node_modules --model <gguf> --vad <gguf>
  *       [--langid <gguf>] [--languages en,vi] [--language auto|xx] [--native-detect] [--threads 4]
- *       [--wav FILE | (microphone)] [--silence-ms 1000] [--no-speech-ms 8000] [--max-ms 30000]
+ *       [--wav FILE | (microphone)] [--silence-ms 2000] [--no-speech-ms 8000] [--max-ms 30000]
  *
  * Language (Pi Voice's rules): --language xx is fixed. On auto, a model whose catalog entry has native
  * detection (--native-detect) decides by itself; otherwise the voxlingua107 detector (--langid) picks
@@ -51,7 +51,7 @@ process.on("SIGUSR1", () => {
  * `silenceMs` of quiet), "no-speech" (nothing voiced for `noSpeechMs`), "max" (`maxMs` of audio).
  */
 export class Endpointer {
-  constructor({ startProb = 0.5, endProb = 0.35, onsetFrames = 2, silenceMs = 1000, noSpeechMs = 8000, maxMs = 30000 } = {}) {
+  constructor({ startProb = 0.5, endProb = 0.35, onsetFrames = 2, silenceMs = 2000, noSpeechMs = 8000, maxMs = 30000 } = {}) {
     this.startProb = startProb;
     this.endProb = endProb;
     this.onsetFrames = onsetFrames;
@@ -106,7 +106,7 @@ export function parseArgs(argv) {
     nativeDetect: false,
     threads: 4,
     wav: "",
-    silenceMs: 1000,
+    silenceMs: 2000,
     noSpeechMs: 8000,
     maxMs: 30000,
     ffmpeg: process.env.KDE_AGENT_FFMPEG || "ffmpeg",

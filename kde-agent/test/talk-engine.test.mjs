@@ -249,3 +249,13 @@ test("SIGUSR1 (a second press) keeps the take: it is transcribed at once", async
     npm.cleanup();
   }
 });
+
+test("by default a 1.5 s pause inside a sentence does not end the take; 2 s does", () => {
+  const e = new Endpointer();
+  const pause = Math.floor(1500 / FRAME_MS);
+  const middle = run(e, [...frames(0.9, 20), ...frames(0.02, pause), ...frames(0.9, 10)]);
+  assert.equal(middle.verdict, null, "a 1.5 s pause ended the take");
+  const end = run(e, frames(0.02, Math.ceil(2000 / FRAME_MS)));
+  assert.equal(end.verdict, "speech-end");
+  assert.equal(parseArgs(["--npm-root", "/n", "--model", "/m", "--vad", "/v"]).silenceMs, 2000);
+});

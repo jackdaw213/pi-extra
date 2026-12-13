@@ -93,6 +93,12 @@ class SettingsTests(unittest.TestCase):
         for value in ("off", "OFF", " 0 ", "false", "No"):
             self.assertFalse(talk.followup_on({"KDE_AGENT_FOLLOWUP": value}), value)
 
+    def test_a_take_ends_after_two_seconds_of_quiet_by_default(self):
+        # 1 s cut sentences in half at a short pause (operator, 2026-12-13).
+        for followup in (False, True):
+            argv = talk.talk_argv(self.env, followup=followup)
+            self.assertEqual(argv[argv.index("--silence-ms") + 1], "2000")
+
     def test_the_model_override_and_the_timing_overrides_win(self):
         env = dict(self.env, KDE_AGENT_STT_MODEL="/x/other.gguf", KDE_AGENT_TALK_SILENCE_MS="700", KDE_AGENT_STT_THREADS="2")
         argv = talk.talk_argv(env)

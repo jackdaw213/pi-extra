@@ -1202,7 +1202,7 @@ Answers are text only: nothing is spoken.
   follow-up. Silence ends the chain: no "did not hear" line comes. The answer stays for the rest of its hold, then the island
   shows the idle line.
   `KDE_AGENT_FOLLOWUP=off` turns the chain off. See "What a press does".
-- The take ends at the first pause after the speech (Silero, 1.0 s of quiet), after 8 s with no
+- The take ends at the first pause after the speech (Silero, 2.0 s of quiet, so a short pause inside a sentence does not end it), after 8 s with no
   speech, after 30 s, or when `kde-agent talk` runs again (SIGUSR1). Then the whole take is
   transcribed (4 threads) and sent to the agent as a question. The island shows "Listening…", "Hearing
   you…", "Munching…", then the usual thinking and answer.
@@ -1291,7 +1291,7 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
   (default: the model path in pi-voice.json, pi-voice's Silero model).
 - `KDE_AGENT_FOLLOWUP` (on; `off`, `0`, `false`, `no` turn it off), `KDE_AGENT_FOLLOWUP_MS` (6000): the
   follow-up take after an answer, and its no-speech window.
-- `KDE_AGENT_STT_THREADS` (4), `KDE_AGENT_TALK_SILENCE_MS` (1000), `KDE_AGENT_TALK_NO_SPEECH_MS`
+- `KDE_AGENT_STT_THREADS` (4), `KDE_AGENT_TALK_SILENCE_MS` (2000), `KDE_AGENT_TALK_NO_SPEECH_MS`
   (8000), `KDE_AGENT_TALK_MAX_MS` (30000), `KDE_AGENT_NODE`.
 - `KDE_AGENT_PIP_CORNER` (`br`), `KDE_AGENT_MEMORY`, `KDE_AGENT_DRY_RUN=1`.
 

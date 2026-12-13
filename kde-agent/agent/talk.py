@@ -37,7 +37,7 @@ PI_VOICE_PACKAGE = os.path.join("@earendil-works", "pi-voice")
 VAD_NAME = "silero-vad-v6.2-F32.gguf"
 SETTINGS_NAME = "pi-voice.json"
 DEFAULT_LANGUAGE = "auto"
-SILENCE_MS = 1000
+SILENCE_MS = 2000
 NO_SPEECH_MS = 8000
 # A follow-up take listens for less: the operator may have nothing more to ask.
 FOLLOWUP_MS = 6000
