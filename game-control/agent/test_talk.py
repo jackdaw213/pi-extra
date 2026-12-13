@@ -71,6 +71,28 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn("--native-detect", argv)
         self.assertNotIn("--wav", talk.talk_argv(self.env))
 
+    def test_a_follow_up_take_has_the_short_no_speech_window(self):
+        argv = talk.talk_argv(self.env, followup=True)
+        self.assertEqual(argv[argv.index("--no-speech-ms") + 1], "6000")
+        self.assertEqual(argv[argv.index("--no-speech-ms") + 1], str(talk.FOLLOWUP_MS))
+        normal = talk.talk_argv(self.env)
+        self.assertEqual(normal[normal.index("--no-speech-ms") + 1], "8000", "a press keeps the normal window")
+
+    def test_the_follow_up_window_is_set_by_the_environment(self):
+        env = dict(self.env, GAME_CONTROL_FOLLOWUP_MS="4500", GAME_CONTROL_TALK_NO_SPEECH_MS="9000")
+        argv = talk.talk_argv(env, followup=True)
+        self.assertEqual(argv[argv.index("--no-speech-ms") + 1], "4500")
+        normal = talk.talk_argv(env)
+        self.assertEqual(normal[normal.index("--no-speech-ms") + 1], "9000")
+
+    def test_the_follow_up_switch_is_on_by_default_and_off_for_the_four_words(self):
+        self.assertTrue(talk.followup_on({}), "on when the variable is not set")
+        self.assertTrue(talk.followup_on({"GAME_CONTROL_FOLLOWUP": ""}))
+        self.assertTrue(talk.followup_on({"GAME_CONTROL_FOLLOWUP": "on"}))
+        self.assertTrue(talk.followup_on({"GAME_CONTROL_FOLLOWUP": "1"}))
+        for value in ("off", "OFF", " 0 ", "false", "No"):
+            self.assertFalse(talk.followup_on({"GAME_CONTROL_FOLLOWUP": value}), value)
+
     def test_the_model_override_and_the_timing_overrides_win(self):
         env = dict(self.env, GAME_CONTROL_STT_MODEL="/x/other.gguf", GAME_CONTROL_TALK_SILENCE_MS="700", GAME_CONTROL_STT_THREADS="2")
         argv = talk.talk_argv(env)

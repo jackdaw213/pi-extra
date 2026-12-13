@@ -551,6 +551,8 @@ class Run:
 
     question: str
     source: str
+    # True when the question came from the microphone (kde-agent talk, not a file): its answer may be followed by a take.
+    mic: bool = False
     answer_parts: list[str] = field(default_factory=list)
     tools: list[str] = field(default_factory=list)
     error: Optional[str] = None

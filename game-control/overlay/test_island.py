@@ -23,6 +23,10 @@ from scene import (
     ISLAND_LINE_W,
     ISLAND_LIST_OPACITY,
     ISLAND_LIST_ROWS,
+    ISLAND_FOLLOW_H,
+    ISLAND_FOLLOW_WORD,
+    ISLAND_HIDE_ENV,
+    ISLAND_HIDE_S,
     ISLAND_ROW_H,
     ISLAND_SHAPE_S,
     LINE,
@@ -30,6 +34,7 @@ from scene import (
     Island,
     Shape,
     estimate_measure,
+    hide_seconds,
     rounded_outline,
 )
 
@@ -382,6 +387,121 @@ class VoiceStateTests(IslandTestCase):
             self.assertEqual(parse_pill(json.dumps({"kind": "status", "state": state}).encode()).state, state)
 
 
+class FollowUpTests(IslandTestCase):
+    """A follow-up take (status listening with followup=true) after an answer: the answer stays, a small line
+    says the take listens, and the answer's hold waits. Any other status ends it; idle ends it quietly."""
+
+    def answered(self, text: str = "Four.") -> None:
+        self.status("thinking")
+        self.send("text", text=text)
+        self.status("done")
+
+    def follow_up(self) -> None:
+        self.send("status", state="listening", followup=True)
+
+    def test_a_follow_up_keeps_the_answer_open_and_its_hold_waits(self) -> None:
+        self.answered()
+        self.follow_up()
+        self.run_frames(30.0)
+        frame = self.frame()
+        self.assertEqual(frame.mode, ANSWER, "the answer is still on the island")
+        self.assertEqual(frame.answer, "Four.")
+        self.assertTrue(frame.followup, "the small line for the take is shown")
+        self.assertTrue(self.island.working, "a take is work: the field does not open over it on hover")
+
+    def test_the_small_line_adds_its_height_under_the_answer(self) -> None:
+        self.answered()
+        plain = self.frame().target_h
+        self.follow_up()
+        self.assertAlmostEqual(self.frame().target_h, plain + ISLAND_FOLLOW_H)
+        self.assertFalse(self.frame().expanded)
+
+    def test_the_big_listening_line_does_not_replace_the_answer(self) -> None:
+        self.answered()
+        self.follow_up()
+        self.assertEqual(self.island.phase, ANSWER)
+        self.assertEqual(self.island.answer, "Four.")
+        self.assertNotEqual(self.frame().headline, "Listening\u2026")
+
+    def test_a_quiet_end_after_the_hold_goes_to_the_idle_line(self) -> None:
+        self.answered()
+        self.follow_up()
+        self.run_frames(30.0)
+        self.status("idle")
+        frame = self.frame()
+        self.assertEqual(frame.mode, IDLE)
+        self.assertFalse(frame.followup)
+        self.assertEqual(frame.headline, "Four.", "the idle line keeps the title")
+        self.assertFalse(self.island.working)
+
+    def test_a_quick_quiet_end_keeps_the_answer_for_the_rest_of_its_hold(self) -> None:
+        self.answered()
+        self.follow_up()
+        self.run_frames(2.0)
+        self.status("idle")
+        frame = self.frame()
+        self.assertEqual(frame.mode, ANSWER, "the answer stays until its hold ends")
+        self.assertFalse(frame.followup)
+        self.run_frames(30.0)
+        self.assertEqual(self.frame().mode, IDLE)
+
+    def test_speech_in_a_follow_up_takes_over_the_line(self) -> None:
+        self.answered()
+        self.follow_up()
+        self.status("hearing")
+        self.assertEqual(self.island.phase, LINE)
+        self.assertEqual(self.frame().headline, "Hearing you\u2026")
+        self.assertEqual(self.island.answer, "", "the normal flow: the old answer goes with the take")
+        self.assertFalse(self.frame().followup)
+
+    def test_a_follow_up_with_no_answer_on_the_island_shows_its_word_in_the_line(self) -> None:
+        self.assertEqual(self.island.phase, HIDDEN)
+        self.follow_up()
+        self.run_frames(FADE_IN)
+        frame = self.frame()
+        self.assertEqual(frame.mode, IDLE)
+        self.assertEqual(frame.headline, ISLAND_FOLLOW_WORD)
+        self.assertEqual(ISLAND_FOLLOW_WORD, "Listening for a follow-up\u2026")
+
+    def test_the_hover_does_not_start_the_hold_while_the_take_listens(self) -> None:
+        self.answered()
+        self.follow_up()
+        self.island.set_hover(True, self.clock.now)
+        self.island.set_hover(False, self.clock.now)
+        self.run_frames(30.0)
+        self.assertEqual(self.island._mode(), ANSWER)
+        self.assertIsNone(self.island.closes_at)
+
+    def test_the_close_mark_during_a_take_leaves_the_take_word_in_the_line(self) -> None:
+        self.answered()
+        self.follow_up()
+        self.island.close_answer()
+        self.assertEqual(self.frame().headline, ISLAND_FOLLOW_WORD)
+
+    def test_a_clear_or_a_new_run_ends_the_follow_up(self) -> None:
+        self.answered()
+        self.follow_up()
+        self.send("clear")
+        self.assertFalse(self.island.follow)
+        self.answered("Two.")
+        self.follow_up()
+        self.status("thinking")
+        self.assertFalse(self.island.follow)
+        self.assertEqual(self.island.answer, "", "a new run starts with an empty answer")
+
+    def test_a_follow_up_message_without_the_flag_is_a_plain_listening_state(self) -> None:
+        self.answered()
+        self.status("listening")
+        self.assertEqual(self.island.phase, LINE)
+        self.assertEqual(self.frame().headline, "Listening\u2026")
+
+    def test_the_wire_carries_the_followup_flag(self) -> None:
+        raw = {"kind": "status", "state": "listening", "followup": True}
+        self.assertIs(parse_pill(json.dumps(raw).encode()).followup, True)
+        self.assertIs(parse_pill(json.dumps({"kind": "status", "state": "listening"}).encode()).followup, False)
+        self.assertIs(parse_pill(json.dumps({"kind": "status", "state": "listening", "followup": "yes"}).encode()).followup, False)
+
+
 class ShapeTests(IslandTestCase):
     def test_a_shape_change_animates_in_about_200_ms_with_ease_out(self) -> None:
         shape = Shape(640.0, 36.0)
@@ -473,6 +593,182 @@ class OutlineTests(unittest.TestCase):
         points = rounded_outline(0, 0, 20, 10, 0, 50)
         for x, y in points:
             self.assertTrue(-1e-9 <= x <= 20 + 1e-9 and -1e-9 <= y <= 10 + 1e-9)
+
+
+class HideTimerTests(IslandTestCase):
+    """The island hides after GAME_CONTROL_ISLAND_HIDE_S (60) seconds with no activity. The timer waits while
+    activity lasts, and starts again when it ends. The next message shows the island again."""
+
+    def answered(self, text: str = "Four.") -> None:
+        self.status("thinking")
+        self.send("text", text=text)
+        self.status("done")
+
+    def test_the_default_is_sixty_seconds(self) -> None:
+        self.assertEqual(ISLAND_HIDE_S, 60.0)
+        self.assertEqual(Island().hide_after, 60.0)
+
+    def test_an_answered_island_hides_after_sixty_idle_seconds(self) -> None:
+        self.answered()
+        self.run_frames(59.0)
+        self.assertNotEqual(self.island.phase, HIDDEN, "59 s: still shown (the answer has closed into the idle line)")
+        self.assertEqual(self.island._mode(), IDLE)
+        self.run_frames(1.5)
+        self.assertEqual(self.island.phase, HIDDEN)
+        self.assertTrue(self.island.hidden)
+        self.run_frames(FADE_OUT + 0.01)
+        self.assertEqual(self.island.presence, 0.0, "the island fades out as it hides")
+
+    def test_the_timer_counts_from_the_done_message_not_from_the_answer_close(self) -> None:
+        self.answered()
+        self.run_frames(9.5)
+        self.assertEqual(self.island._mode(), IDLE, "the answer has closed")
+        self.run_frames(49.0)
+        self.assertNotEqual(self.island.phase, HIDDEN, "58.5 s after the done message")
+        self.run_frames(1.6)
+        self.assertTrue(self.island.hidden, "60 s after the done message, not 60 s after the close")
+
+    def test_zero_never_hides_the_island(self) -> None:
+        island = Island(hide_after=0)
+        island.apply(message("status", state="thinking"), self.clock.now)
+        island.apply(message("text", text="Four."), self.clock.now)
+        island.apply(message("status", state="done"), self.clock.now)
+        for _ in range(60 * 15):
+            self.clock.advance(1.0)
+            island.tick(self.clock.now, 1.0)
+        self.assertEqual(island.phase, IDLE, "the answer closed into the idle line, and stayed")
+        self.assertFalse(island.hidden)
+
+    def test_a_hover_holds_the_timer_and_leaving_restarts_it(self) -> None:
+        self.answered()
+        self.run_frames(50.0)
+        self.island.set_hover(True, self.clock.now)
+        self.run_frames(100.0)
+        self.assertFalse(self.island.hidden, "a hovered island stays")
+        self.island.set_hover(False, self.clock.now)
+        self.run_frames(59.0)
+        self.assertFalse(self.island.hidden, "leaving restarts the 60 s")
+        self.run_frames(1.5)
+        self.assertTrue(self.island.hidden)
+
+    def test_a_running_answer_or_take_holds_the_timer(self) -> None:
+        self.status("thinking")
+        self.step("Open Dolphin")
+        self.run_frames(200.0)
+        self.assertFalse(self.island.hidden, "a run that is on keeps the island")
+        self.send("text", text="Four.")
+        self.status("done")
+        self.run_frames(59.0)
+        self.assertFalse(self.island.hidden)
+        self.run_frames(1.5)
+        self.assertTrue(self.island.hidden)
+        self.status("listening")
+        self.run_frames(200.0)
+        self.assertFalse(self.island.hidden, "a take that listens keeps the island")
+
+    def test_a_follow_up_take_holds_the_timer_too(self) -> None:
+        self.answered()
+        self.send("status", state="listening", followup=True)
+        self.run_frames(120.0)
+        self.assertFalse(self.island.hidden)
+        self.send("status", state="idle")
+        self.run_frames(59.0)
+        self.assertFalse(self.island.hidden)
+        self.run_frames(1.5)
+        self.assertTrue(self.island.hidden)
+
+    def test_cards_a_picture_in_picture_or_the_ask_field_on_screen_hold_the_timer(self) -> None:
+        self.answered()
+        self.island.set_external(True, self.clock.now)
+        self.run_frames(150.0)
+        self.assertFalse(self.island.hidden, "an open field, a card strip or a picture-in-picture is activity")
+        self.island.set_external(False, self.clock.now)
+        self.run_frames(59.0)
+        self.assertFalse(self.island.hidden)
+        self.run_frames(1.5)
+        self.assertTrue(self.island.hidden)
+
+    def test_a_takeover_countdown_holds_the_timer(self) -> None:
+        self.answered()
+        self.send("takeover", seconds=30)
+        self.run_frames(120.0)
+        self.assertFalse(self.island.hidden)
+
+    def test_a_message_restarts_the_timer(self) -> None:
+        self.answered()
+        self.run_frames(50.0)
+        self.step("late step")
+        self.run_frames(50.0)
+        self.assertFalse(self.island.hidden)
+        self.run_frames(11.0)
+        self.assertTrue(self.island.hidden)
+
+    def test_the_next_message_shows_a_hidden_island_again(self) -> None:
+        self.answered()
+        self.run_frames(61.0)
+        self.assertTrue(self.island.hidden)
+        self.status("thinking")
+        self.assertFalse(self.island.hidden)
+        self.assertEqual(self.island._mode(), LINE)
+        self.run_frames(FADE_IN)
+        self.assertEqual(self.island.presence, 1.0)
+
+    def test_a_takeover_or_a_follow_up_shows_a_hidden_island_again(self) -> None:
+        self.answered()
+        self.run_frames(61.0)
+        self.send("takeover", seconds=5)
+        self.assertFalse(self.island.hidden, "a takeover shows the island")
+        self.run_frames(61.0)
+        self.assertFalse(self.island.hidden, "a countdown that runs is activity")
+        self.send("takeover", seconds=0)
+        self.run_frames(61.0)
+        self.assertTrue(self.island.hidden)
+        self.send("status", state="listening", followup=True)
+        self.assertFalse(self.island.hidden, "a follow-up take shows the island")
+
+    def test_the_ask_field_opened_after_a_hide_brings_back_the_idle_line(self) -> None:
+        self.answered()
+        self.run_frames(61.0)
+        self.assertTrue(self.island.hidden)
+        self.send("ask", state="open")
+        self.assertFalse(self.island.hidden)
+        self.assertEqual(self.island._mode(), IDLE)
+        self.assertEqual(self.frame().headline, "Four.")
+
+    def test_the_ask_field_before_any_question_does_not_show_an_empty_island(self) -> None:
+        self.send("ask", state="open")
+        self.assertTrue(self.island.hidden, "no title yet: the island stays hidden, as before the first question")
+
+    def test_a_hidden_island_does_not_come_back_from_a_hover_alone(self) -> None:
+        self.answered()
+        self.run_frames(61.0)
+        self.island.set_hover(True, self.clock.now)
+        self.assertEqual(self.island._mode(), HIDDEN, "the pointer alone does not show it")
+        self.assertTrue(self.island.hidden)
+
+    def test_the_hide_timer_is_the_same_for_the_first_question_and_the_answers(self) -> None:
+        # Before any question the island is hidden already (no timer needed); clear hides it at once.
+        self.assertTrue(self.island.hidden)
+        self.answered()
+        self.send("clear")
+        self.assertTrue(self.island.hidden)
+
+
+class HideEnvironmentTests(unittest.TestCase):
+    def test_the_variable_sets_the_hide_time(self) -> None:
+        self.assertEqual(hide_seconds({"GAME_CONTROL_ISLAND_HIDE_S": "120"}), 120.0)
+        self.assertEqual(hide_seconds({"GAME_CONTROL_ISLAND_HIDE_S": " 2.5 "}), 2.5)
+        self.assertEqual(ISLAND_HIDE_ENV, "GAME_CONTROL_ISLAND_HIDE_S")
+
+    def test_zero_means_never(self) -> None:
+        self.assertEqual(hide_seconds({"GAME_CONTROL_ISLAND_HIDE_S": "0"}), 0.0)
+        self.assertEqual(Island(hide_after=hide_seconds({"GAME_CONTROL_ISLAND_HIDE_S": "0"})).hide_after, 0.0)
+
+    def test_unset_empty_or_bad_values_give_the_default(self) -> None:
+        for env in ({}, {"GAME_CONTROL_ISLAND_HIDE_S": ""}, {"GAME_CONTROL_ISLAND_HIDE_S": "soon"},
+                    {"GAME_CONTROL_ISLAND_HIDE_S": "-5"}, {"GAME_CONTROL_ISLAND_HIDE_S": "inf"},
+                    {"GAME_CONTROL_ISLAND_HIDE_S": "nan"}):
+            self.assertEqual(hide_seconds(env), 60.0, env)
 
 
 class MeasureTests(unittest.TestCase):

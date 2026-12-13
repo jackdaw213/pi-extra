@@ -32,7 +32,10 @@ SERVICE = "org.kde.kglobalaccel"
 OBJECT = "/kglobalaccel"
 INTERFACE = "org.kde.KGlobalAccel"
 ACTION = "_launch"
+SET_PRESENT = 2  # KGlobalAccelD::SetShortcutFlag SetPresent: the key is active now, not only saved
 NO_AUTOLOADING = 4  # KGlobalAccelD::SetShortcutFlag NoAutoloading
+# Sent with every setShortcutKeys for our action. Without SET_PRESENT, kglobalaccel keeps the action inactive.
+SHORTCUT_FLAGS = SET_PRESENT | NO_AUTOLOADING
 PREFIX = "kde-agent install:"
 
 # Qt::KeyboardModifier bits and the key codes this installer can write (Qt 6 values).
@@ -456,8 +459,10 @@ def action_id(component: str, name: str) -> list[str]:
 
 
 def kga_install(bus: Bus, component: str, name: str, key_text: str, steal: bool) -> int:
-    """Register the action, take the key from other actions when asked, and make sure the key is active.
+    """Register the action, take the key from other actions when asked, and make the key active.
 
+    doRegister loads the saved key, but leaves it inactive. So the key is set on every run, with
+    SetPresent|NoAutoloading, also when the key was already loaded. The reply must name the key.
     Returns 0 when kglobalaccel has the key for this action, 1 when another action keeps it.
     """
     canon, code = require_key(key_text)
@@ -474,16 +479,15 @@ def kga_install(bus: Bus, component: str, name: str, key_text: str, steal: bool)
             remaining = [seq for seq in current if not same_key(seq, code)]
             bus.call("setForeignShortcutKeys", "asa(ai)", ["4", *other, *sequence_args(remaining)])
             bus.out(f"{PREFIX} took {canon} from {unique} (component {other_component})")
-    # doRegister loads the saved key from kglobalshortcutsrc. Set it only when that did not happen.
-    active = sequences(bus.call("shortcutKeys", "as", ["4", *aid]))
-    if any(same_key(seq, code) for seq in active):
-        bus.out(f"{PREFIX} kglobalaccel has {canon} for {name}")
-        return 0
-    reply = bus.call("setShortcutKeys", "asa(ai)u", ["4", *aid, *sequence_args([[code]]), str(NO_AUTOLOADING)])
+    loaded = any(same_key(seq, code) for seq in sequences(bus.call("shortcutKeys", "as", ["4", *aid])))
+    reply = bus.call("setShortcutKeys", "asa(ai)u", ["4", *aid, *sequence_args([[code]]), str(SHORTCUT_FLAGS)])
     if bus.dry_run:
         return 0
     if any(same_key(seq, code) for seq in sequences(reply)):
-        bus.out(f"{PREFIX} kglobalaccel set {canon} for {name}")
+        if loaded:
+            bus.out(f"{PREFIX} kglobalaccel has {canon} for {name}; set it active")
+        else:
+            bus.out(f"{PREFIX} kglobalaccel set {canon} for {name}")
         return 0
     bus.out(f"{PREFIX} kglobalaccel kept {canon} for another action; {name} did not get the key")
     return 1

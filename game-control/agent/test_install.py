@@ -80,6 +80,9 @@ if method == "shortcutKeys":
     aid = rest[1:5]
     if os.environ.get("FAKE_LIVE_CONFLICT") == "1" and aid[0] == "kwin":
         reply([[[[META_SPACE, 0, 0, 0]]]])
+    elif os.environ.get("FAKE_LOADED") == "1" and aid[0].endswith("kde-agent-talk.desktop"):
+        # doRegister loaded the saved key for our action (FAKE_LOADED): the key is there, maybe inactive.
+        reply([[[[META_SPACE, 0, 0, 0]]]])
     else:
         reply([[]])
     sys.exit(0)
@@ -305,6 +308,27 @@ class FreshInstallTests(InstallCase):
         self.assertIn("kglobalaccel set Meta+Space", result.stdout)
         self.assertIn("active now", result.stdout)
         self.assertIn("Test: press Meta+Space", result.stdout)
+
+    def test_the_key_is_set_with_set_present_and_no_autoloading(self) -> None:
+        """Only SetPresent|NoAutoloading (2|4 = 6) makes the key active: NoAutoloading alone left it inactive."""
+        self.write_config(mouse_tiler_key="Ctrl+Alt+Y")
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        set_call = self.busctl_call("setShortcutKeys")
+        self.assertEqual(set_call[-1], "6", "the flags argument is the last one of the call")
+        self.assertEqual(set_call[set_call.index("setShortcutKeys") + 1:set_call.index("setShortcutKeys") + 3], ["asa(ai)u", "4"])
+
+    def test_the_flags_are_sent_even_when_the_key_is_already_loaded(self) -> None:
+        """doRegister loads the saved key. The early "already loaded" return used to skip the flags, so the key stayed inactive."""
+        self.write_config(mouse_tiler_key="Ctrl+Alt+Y")
+        result = self.run_install(env=self.env(FAKE_LOADED="1"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        set_calls = [args for args in self.calls("busctl.log") if "setShortcutKeys" in args]
+        self.assertEqual(len(set_calls), 1, "setShortcutKeys is called even when the key was loaded")
+        self.assertEqual(set_calls[0][-1], "6")
+        self.assertIn(str(META_SPACE), set_calls[0])
+        self.assertIn("kglobalaccel has Meta+Space for KDE agent: talk; set it active", result.stdout)
+        self.assertIn("active now", result.stdout)
 
     def test_no_shortcuts_file_is_created_and_no_backup(self) -> None:
         result = self.run_install()
@@ -679,6 +703,11 @@ class HelperTests(unittest.TestCase):
                 (("services", "org.kde.konsole.desktop"), "_launch", "_launch"),
             ],
         )
+
+    def test_the_shortcut_flags_are_set_present_and_no_autoloading(self) -> None:
+        self.assertEqual(kde_install.SET_PRESENT, 2)
+        self.assertEqual(kde_install.NO_AUTOLOADING, 4)
+        self.assertEqual(kde_install.SHORTCUT_FLAGS, 6)
 
     def test_kconfig_escapes_round_trip(self) -> None:
         self.assertEqual(kde_install.kconfig_unescape("Alt+Tab\\tMeta+Tab"), "Alt+Tab\tMeta+Tab")

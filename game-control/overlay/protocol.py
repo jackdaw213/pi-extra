@@ -22,6 +22,9 @@ KDE agent (game-control/agent): one more kind, "ask", for the ask panel under th
   itself: idle, or the pointer left it with nothing in it).
   Voice input (kde-agent talk) shows its own states: "listening" (the microphone records), "hearing"
   (speech is heard) and "transcribing" (the take is transcribed). They are not run states: no buttons.
+  A follow-up take (the daemon listens again after an answer, with no key press) is {"kind": "status",
+  "state": "listening", "followup": true}. The answer stays open; the island shows a small line for it.
+  Any other status after that ends the follow-up; "idle" ends it quietly (nothing was heard).
 
 Guide (WP3b): the result cards and the picture-in-picture player.
   {"kind": "cards", "state": "show", "items": [{"n", "title", "channel", "duration", "thumb"}, ...]}
@@ -193,6 +196,8 @@ class PillMessage:
     items: list = field(default_factory=list)
     url: str = ""
     corner: str = ""
+    # A status "listening" that starts a follow-up take (the answer stays on the island).
+    followup: bool = False
 
 
 def _web_url(value: Any, limit: int) -> Optional[str]:
@@ -285,6 +290,7 @@ def parse_pill(data: bytes) -> Optional[PillMessage]:
         items=items,
         url=url,
         corner=corner,
+        followup=raw.get("followup") is True,
     )
 
 

@@ -17,7 +17,7 @@ import agentd
 import kde_agent
 import pi_command
 import talk
-from fixtures import DaemonThread, PillCapture, agent_environment, make_agent_dir, new_root, patched_environ
+from fixtures import DaemonThread, PillCapture, agent_environment, make_agent_dir, new_root, patched_environ, send_event, write_session
 from pill import PillTransport
 
 FAKE_TALK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_talk.py")
@@ -38,6 +38,9 @@ def cards_payload(count=5):
 
 
 class GuideDaemonCase(unittest.TestCase):
+    # The follow-up take is off here, so the voice tests see no take after their answer. FollowUpTests turns it on.
+    followup_setting = "off"
+
     def setUp(self):
         self.root = new_root()
         self.pill_dir = os.path.join(self.root, "pills")
@@ -47,6 +50,7 @@ class GuideDaemonCase(unittest.TestCase):
         self.env = agent_environment(self.root, self.pill_dir, extra={
             "GAME_CONTROL_DRY_RUN": "1",
             "GAME_CONTROL_MEMORY": self.memory_path,
+            "GAME_CONTROL_FOLLOWUP": self.followup_setting,
             "FAKE_TALK_LOG": os.path.join(self.root, "fake-talk.log"),
         })
         self.environ = patched_environ({k: self.env[k] for k in (
@@ -55,6 +59,9 @@ class GuideDaemonCase(unittest.TestCase):
         self.environ.__enter__()
         self.talk_mode = "text"
         self.talk_text = "2+2"
+        # Each follow-up take takes the next (mode, text) of this list; an empty list means a silent take.
+        self.followup_script = []
+        self.takes = []
         self.capture = PillCapture(self.pill_dir)
         self.control = os.path.join(self.pill_dir, "agent.sock")
         self.transport = PillTransport(self.pill_dir, runtime=os.path.join(self.root, "runtime"), autostart=False,
@@ -78,13 +85,20 @@ class GuideDaemonCase(unittest.TestCase):
         self.environ.__exit__(None, None, None)
         shutil.rmtree(self.root, ignore_errors=True)
 
-    def make_talk(self, env, wav):
+    def make_talk(self, env, wav, followup=False):
         argv = [sys.executable, FAKE_TALK]
         if wav:
             argv += ["--wav", wav]
+        if followup:
+            argv += ["--followup"]
         child = dict(env)
-        child["FAKE_TALK_MODE"] = self.talk_mode
-        child["FAKE_TALK_TEXT"] = self.talk_text
+        if followup:
+            mode, text = self.followup_script.pop(0) if self.followup_script else ("silent", "")
+        else:
+            mode, text = self.talk_mode, self.talk_text
+        child["FAKE_TALK_MODE"] = mode
+        child["FAKE_TALK_TEXT"] = text
+        self.takes.append({"followup": followup, "wav": wav, "mode": mode})
         return talk.TalkSession(argv, child, os.path.join(self.pill_dir, "talk.log"))
 
     def wait_ping(self, timeout=5.0):
@@ -299,7 +313,8 @@ class TalkKeyTests(GuideDaemonCase):
         self.send({"cmd": "stop"})
         worker.join(10)
 
-    def test_a_press_after_an_answer_starts_a_follow_up_take(self):
+    def test_a_press_after_an_answer_starts_a_new_take(self):
+        # With the follow-up off (the base case), a press after an answer is the only way to ask again.
         self.talk_text = "2+2"
         first = self.send({"cmd": "talk", "wav": None}, timeout=30)
         self.assertEqual(first["answer"], "4")
@@ -336,6 +351,228 @@ class TalkKeyTests(GuideDaemonCase):
         result = self.send({"cmd": "talk", "wav": None}, timeout=5)
         self.assertEqual(result["ok"], False)
         self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "status" and m.get("state") == "error" and "transcription model" in m.get("text", "") for m in ms)))
+
+
+class FollowUpCase(GuideDaemonCase):
+    """Shared helpers: a microphone question, the takes the daemon started, the daemon's log lines."""
+
+    def setUp(self):
+        super().setUp()
+        self.logged = []
+        self.agent.log = self.logged.append
+
+    def ask_by_voice(self, text="2+2"):
+        self.talk_text = text
+        return self.send({"cmd": "talk", "wav": None}, timeout=30)
+
+    def ask(self, text):
+        """A typed question (the ask field, or `kde-agent ask`): it is answered and it waits for the answer."""
+        return self.send({"cmd": "ask", "text": text}, timeout=20)
+
+    def sessions_dir(self):
+        return pi_command.session_dir(self.env["GAME_CONTROL_AGENT_HOME"])
+
+    def prompts(self):
+        return [r["message"].rsplit("Operator says: ", 1)[-1] for r in self.fake_pi_log() if r.get("type") == "prompt"]
+
+    def follow_up_status(self):
+        return self.send({"cmd": "status"})["follow_up"]
+
+    def pill_status(self, state, followup=None):
+        def match(message):
+            return (message.get("kind") == "status" and message.get("state") == state
+                    and (followup is None or message.get("followup") is followup))
+        return self.capture.wait_for(lambda ms: any(match(m) for m in ms))
+
+
+class FollowUpTests(FollowUpCase):
+    """The follow-up take: after a microphone answer the daemon listens again, with no key press."""
+
+    followup_setting = "on"
+
+    def test_a_voice_answer_starts_a_follow_up_take_by_itself(self):
+        self.followup_script = [("wait", "")]
+        result = self.ask_by_voice("2+2")
+        self.assertEqual(result["answer"], "4")
+        self.assertTrue(self.wait_until(lambda: len(self.takes) == 2), "the daemon started the take, no key press")
+        self.assertEqual([take["followup"] for take in self.takes], [False, True])
+        self.assertTrue(self.pill_status("listening", followup=True), "the island is told of a follow-up take")
+        self.assertTrue(self.wait_until(self.follow_up_status), "status shows the follow-up take")
+        self.assertEqual(self.send({"cmd": "status"})["talk"], True)
+        self.assertEqual(self.prompts(), ["2+2"], "the take asks nothing yet")
+        self.assertIn("follow-up take started, pid", " ".join(self.logged))
+        self.send({"cmd": "stop"})
+
+    def test_a_follow_up_keeps_the_answer_and_shows_no_big_listening_line(self):
+        self.followup_script = [("wait", "")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.pill_status("listening", followup=True))
+        self.capture.drain()
+        done_at = max(i for i, m in enumerate(self.capture.messages) if m.get("kind") == "status" and m.get("state") == "done")
+        after = self.capture.messages[done_at + 1:]
+        self.assertFalse(any(m.get("kind") == "clear" for m in after), "the answer is not cleared")
+        self.assertFalse(any(m.get("kind") == "status" and m.get("state") == "listening" and not m.get("followup") for m in after),
+                         "no plain listening state replaces the answer")
+        self.assertTrue(any(m.get("kind") == "status" and m.get("state") == "listening" and m.get("followup") is True for m in after))
+        self.send({"cmd": "stop"})
+
+    def test_a_quiet_follow_up_ends_quietly_and_no_more_takes_start(self):
+        self.ask_by_voice("2+2")  # the follow-up script is empty: a silent take
+        self.assertTrue(self.wait_until(lambda: len(self.takes) == 2))
+        self.assertTrue(self.pill_status("idle"), "the island goes to its idle line")
+        time.sleep(0.3)
+        self.assertEqual(len(self.takes), 2, "nothing heard: no further take")
+        self.assertFalse(any(m.get("kind") == "status" and m.get("text") == "I did not hear a question." for m in self.capture.messages))
+        self.assertFalse(self.follow_up_status())
+        self.assertEqual(self.prompts(), ["2+2"], "no question was asked from the silent take")
+        self.assertIn("follow-up take ended: nothing heard", " ".join(self.logged))
+
+    def test_speech_in_a_follow_up_is_asked_and_the_chain_goes_on_until_silence(self):
+        self.followup_script = [("text", "bash"), ("silent", "")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(lambda: len(self.takes) == 3), "the answer to the follow-up starts a third take")
+        self.assertEqual([take["followup"] for take in self.takes], [False, True, True])
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "ask" and m.get("state") == "answer" and m.get("text") == "bash" for m in ms)))
+        self.assertTrue(self.wait_until(lambda: self.prompts() == ["2+2", "bash"]))
+        self.assertTrue(self.wait_until(lambda: not self.follow_up_status()))
+        time.sleep(0.2)
+        self.assertEqual(len(self.takes), 3, "the silent take ends the chain")
+        self.assertIn("follow-up take heard 4 characters", " ".join(self.logged))
+
+    def test_kde_agent_stop_cancels_a_follow_up_without_a_question(self):
+        self.followup_script = [("wait", "")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(self.follow_up_status))
+        reply = self.send({"cmd": "stop"})
+        self.assertEqual((reply["ok"], reply["stopped"], reply["follow_up"]), (True, False, True))
+        self.assertTrue(self.wait_until(lambda: not self.follow_up_status()))
+        self.assertEqual(self.prompts(), ["2+2"], "the cancelled take asked nothing")
+        self.assertTrue(self.pill_status("idle"))
+        self.assertIn("follow-up take cancelled: kde-agent stop", " ".join(self.logged))
+
+    def test_the_pill_stop_cancels_a_follow_up_too(self):
+        self.followup_script = [("wait", "")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(self.follow_up_status))
+        send_event(self.pill_dir, {"event": "stop"})
+        self.assertTrue(self.wait_until(lambda: not self.follow_up_status()))
+        self.assertEqual(self.prompts(), ["2+2"])
+
+    def test_a_typed_question_cancels_a_follow_up_and_is_asked_alone(self):
+        self.followup_script = [("wait", "bash")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(self.follow_up_status))
+        typed = self.ask("3+3")
+        self.assertEqual((typed["ok"], typed["answer"]), (True, "you asked: 3+3"))
+        self.assertFalse(self.follow_up_status(), "the typed question cancelled the take")
+        time.sleep(0.2)
+        self.assertEqual(self.prompts(), ["2+2", "3+3"], "the cancelled take's words were not asked")
+        self.assertEqual(len(self.takes), 2, "a typed answer starts no follow-up")
+
+    def test_a_typed_question_starts_no_follow_up(self):
+        self.ask("2+2")
+        time.sleep(0.2)
+        self.assertEqual(self.takes, [])
+
+    def test_a_key_press_ends_a_follow_up_and_its_words_are_asked(self):
+        self.followup_script = [("hang", "bash")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(lambda: len(self.takes) == 2))
+        self.assertEqual(self.send({"cmd": "talk", "wav": None}), {"ok": True, "talk": "stopping"})
+        self.assertTrue(self.wait_until(lambda: self.prompts() == ["2+2", "bash"]), "the words of the take are asked")
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "ask" and m.get("state") == "answer" and m.get("text") == "bash" for m in ms)))
+        self.assertTrue(self.wait_until(lambda: len(self.takes) == 3), "the answer to it is a voice answer: a follow-up follows")
+
+    def test_a_key_press_with_nothing_said_ends_the_follow_up_quietly(self):
+        self.followup_script = [("wait", "")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(lambda: len(self.takes) == 2))
+        self.assertEqual(self.send({"cmd": "talk", "wav": None}), {"ok": True, "talk": "stopping"})
+        self.assertTrue(self.wait_until(lambda: not self.follow_up_status()))
+        time.sleep(0.2)
+        self.assertEqual(self.prompts(), ["2+2"])
+        self.assertEqual(len(self.takes), 2)
+
+    def test_a_new_conversation_cancels_a_follow_up(self):
+        self.followup_script = [("wait", "")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(self.follow_up_status))
+        self.assertEqual(self.send({"cmd": "new"})["ok"], True)
+        self.assertFalse(self.follow_up_status())
+        self.assertEqual(self.prompts(), ["2+2"])
+
+    def test_a_conversation_change_cancels_a_follow_up(self):
+        self.followup_script = [("wait", "")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(self.follow_up_status))
+        target = write_session(self.sessions_dir(), "1a2b3c4d-0000", ["old"], name="Old one")
+        self.assertEqual(self.send({"cmd": "resume", "query": "old one"})["switched"], True)
+        self.assertFalse(self.follow_up_status())
+        self.assertTrue(self.wait_until(lambda: self.send({"cmd": "status"})["session"]["file"] == target))
+
+    def test_quit_cancels_a_follow_up_and_the_daemon_stops(self):
+        self.followup_script = [("wait", "")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(self.follow_up_status))
+        self.assertEqual(self.send({"cmd": "quit"})["quitting"], True)
+        self.assertTrue(self.daemon.join(10))
+        self.assertIsNone(self.agent.talk)
+        self.assertIn("follow-up take cancelled: quit", " ".join(self.logged))
+
+    def test_talk_check_problems_start_no_follow_up_and_only_the_log_says_so(self):
+        checks = []
+
+        def check(env):
+            checks.append(1)
+            return [] if len(checks) == 1 else ["the voice-activity model is not found: /x.silero"]
+
+        self.agent.talk_check = check
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(lambda: len(checks) == 2))
+        time.sleep(0.2)
+        self.assertEqual(len(self.takes), 1, "no follow-up take")
+        self.assertFalse(any(m.get("kind") == "status" and m.get("state") == "error" for m in self.capture.messages), "silent on the island")
+        self.assertIn("follow-up take not started: the voice-activity model is not found", " ".join(self.logged))
+
+    def test_a_failed_answer_starts_no_follow_up(self):
+        self.ask_by_voice("error")
+        time.sleep(0.2)
+        self.assertEqual(len(self.takes), 1)
+
+    def test_a_wav_answer_starts_no_follow_up(self):
+        wav = os.path.join(self.root, "q.wav")
+        with open(wav, "wb") as handle:
+            handle.write(b"RIFF")
+        result = self.send({"cmd": "talk", "wav": wav}, timeout=30)
+        self.assertEqual(result["answer"], "4")
+        time.sleep(0.2)
+        self.assertEqual(len(self.takes), 1, "a file is a check: no microphone opens after it")
+
+    def test_the_follow_up_is_started_with_the_follow_up_flag_and_the_short_window(self):
+        argv = self.agent._spawn_talk(self.env, None, True).argv
+        self.assertEqual(argv[argv.index("--no-speech-ms") + 1], "6000")
+        argv = self.agent._spawn_talk(self.env, None, False).argv
+        self.assertEqual(argv[argv.index("--no-speech-ms") + 1], "8000")
+
+    def test_the_chain_leaves_a_follow_up_running_when_its_take_waits(self):
+        self.followup_script = [("text", "bash"), ("wait", "")]
+        self.ask_by_voice("2+2")
+        self.assertTrue(self.wait_until(lambda: self.prompts() == ["2+2", "bash"]))
+        self.assertTrue(self.wait_until(lambda: len(self.takes) == 3))
+        self.assertTrue(self.wait_until(self.follow_up_status))
+        self.send({"cmd": "stop"})
+
+
+class FollowUpOffTests(FollowUpCase):
+    followup_setting = "no"
+
+    def test_the_switch_off_starts_no_follow_up(self):
+        result = self.ask_by_voice("2+2")
+        self.assertEqual(result["answer"], "4")
+        time.sleep(0.3)
+        self.assertEqual(len(self.takes), 1)
+        self.assertFalse(self.pill_status("listening", followup=True))
+        self.assertFalse(self.follow_up_status())
 
 
 class MemoryInPromptTests(GuideDaemonCase):

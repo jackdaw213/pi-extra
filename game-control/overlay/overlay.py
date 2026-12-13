@@ -21,7 +21,8 @@ wlroots). The launcher sets COMPUTER_USE_LINUX_INDICATOR_BIN to bin/computer-use
 GAME_CONTROL_PILL=on (pill_bridge.py).
 
 The ask field under the island (ask.py) opens when the pointer is on the island, and it takes the
-keyboard only after a click on it.
+keyboard only after a click on it. The island hides after a quiet minute (GAME_CONTROL_ISLAND_HIDE_S); a hidden
+island does not open the field on hover.
 
 The sockets are bound first, before Qt loads, so a sender never waits for the windows. SIGTERM,
 SIGINT and SIGHUP end the loop cleanly and remove the socket files. The Qt platform theme is
@@ -32,6 +33,9 @@ Environment:
   GAME_CONTROL_KDE_DIR           where the writable XDG copies go (default /tmp/game-control/kde-xdg)
   GAME_CONTROL_ISLAND_TOP        the island's top offset in px (0 = flush with the top edge); default: the top panel's
                                  thickness. When set, the offset is fixed: it never moves for a full-screen window
+  GAME_CONTROL_ISLAND_HIDE_S     seconds with no activity before the island hides (default 60; 0 = never). Activity:
+                                 a message, a hover, a run or a take, a takeover, cards, a picture-in-picture or the
+                                 ask field. The next message or talk press shows the island again
   GAME_CONTROL_OVERLAY_OFFSCREEN=1  tests only: run on the offscreen Qt platform, no Wayland
 """
 
@@ -96,6 +100,7 @@ from scene import (  # noqa: E402
     Island,
     Rect,
     bounding_box,
+    hide_seconds,
     output_index,
     rounded_outline,
 )
@@ -399,7 +404,7 @@ class Overlay:
         self.app = app
         self.clock = time.monotonic
         self.indicator = Indicator(self.clock)
-        self.island = Island(measure=make_measure())
+        self.island = Island(measure=make_measure(), hide_after=hide_seconds(os.environ))
         # The Plasma config folder the panel's thickness is read from (the real one: run() passes it before Qt's XDG copies).
         self.config = config if config is not None else config_home(os.environ, os.path.expanduser("~"))
         # GAME_CONTROL_ISLAND_TOP set: the offset is fixed. It never moves, and the config is not watched.
@@ -538,12 +543,14 @@ class Overlay:
     def island_hover(self, hovered: bool) -> None:
         """The pointer entered or left the island (its rectangle only).
 
-        Entering it opens the field under it, unless the agent works. The island stays open while a field the
-        pointer opened is up, so the field does not move away from the pointer.
+        Entering it opens the field under it, unless the agent works or the island is hidden. The island stays
+        open while a field the pointer opened is up, so the field does not move away from the pointer.
         """
         now = self.clock()
         self._island_pointer = hovered
-        self.ask.hover(ISLAND, hovered, now, may_open=hovered and not self.island.working)
+        # A hidden island (idle for a while, or before the first question) does not open the field.
+        may_open = hovered and not self.island.working and not self.island.hidden
+        self.ask.hover(ISLAND, hovered, now, may_open=may_open)
         self._hold_island(now)
         self.kick()
 
@@ -664,12 +671,14 @@ class Overlay:
         self.indicator.tick(now)
         if self._island_pointer and not any(key[0] == "island" for key in self.surfaces.live):
             self._forget_island_pointer(now)
-        self.island.tick(now, now - self.last_render)
         if self.ask.tick(now) is not None:
             # The field closed itself (idle, or nothing holds it): the agent is told it is closed.
             self._send_event(encode_ask_hide())
         self._hold_island(now)
         self.cards.tick(now)
+        # Cards, a picture-in-picture and the ask field keep the island on screen (its idle timer waits).
+        self.island.set_external(self.cards.visible or self.pip.active or self.ask.visible, now)
+        self.island.tick(now, now - self.last_render)
         self.last_render = now
         if self.gate.suspended:
             if self.surfaces.clear():
@@ -936,6 +945,7 @@ class Overlay:
                     "stepSerial": island.step_serial,
                     "answer": island.answer,
                     "closable": island.close,
+                    "followup": island.followup,
                     "paused": island.paused,
                     "running": island.active,
                     "blurred": self.blur.available,

@@ -17,6 +17,8 @@ Environment (defaults in this file):
   GAME_CONTROL_STT_THREADS    CPU threads of the transcription (4)
   GAME_CONTROL_NODE           the node binary (default: node on PATH)
   GAME_CONTROL_TALK_SILENCE_MS, GAME_CONTROL_TALK_NO_SPEECH_MS, GAME_CONTROL_TALK_MAX_MS
+  GAME_CONTROL_FOLLOWUP       the follow-up take after a voice answer: on (default), or off, 0, false, no
+  GAME_CONTROL_FOLLOWUP_MS    the no-speech window of a follow-up take (6000)
 """
 
 from __future__ import annotations
@@ -37,6 +39,9 @@ SETTINGS_NAME = "pi-voice.json"
 DEFAULT_LANGUAGE = "auto"
 SILENCE_MS = 1000
 NO_SPEECH_MS = 8000
+# A follow-up take listens for less: the operator may have nothing more to ask.
+FOLLOWUP_MS = 6000
+FOLLOWUP_OFF = ("off", "0", "false", "no")
 MAX_MS = 30000
 THREADS = 4
 MAX_LINE = 64_000
@@ -132,9 +137,19 @@ def node_binary(env: dict[str, str]) -> str:
     return env.get("GAME_CONTROL_NODE", "").strip() or shutil.which("node") or "node"
 
 
-def talk_argv(env: dict[str, str], wav: Optional[str] = None) -> list[str]:
-    """The engine's command line. `wav` replaces the microphone (tests and checks)."""
+def followup_on(env: dict[str, str]) -> bool:
+    """Whether a voice answer is followed by a follow-up take (GAME_CONTROL_FOLLOWUP; on by default)."""
+    return env.get("GAME_CONTROL_FOLLOWUP", "").strip().lower() not in FOLLOWUP_OFF
+
+
+def talk_argv(env: dict[str, str], wav: Optional[str] = None, followup: bool = False) -> list[str]:
+    """The engine's command line. `wav` replaces the microphone (tests and checks). A follow-up take
+    gets the shorter no-speech window (GAME_CONTROL_FOLLOWUP_MS)."""
     settings = stt_settings(env)
+    if followup:
+        no_speech = env.get("GAME_CONTROL_FOLLOWUP_MS", "").strip() or str(FOLLOWUP_MS)
+    else:
+        no_speech = env.get("GAME_CONTROL_TALK_NO_SPEECH_MS", "").strip() or str(NO_SPEECH_MS)
     argv = [
         node_binary(env), ENGINE,
         "--npm-root", settings.npm_root,
@@ -144,7 +159,7 @@ def talk_argv(env: dict[str, str], wav: Optional[str] = None) -> list[str]:
         "--language", settings.language,
         "--threads", env.get("GAME_CONTROL_STT_THREADS", "").strip() or str(THREADS),
         "--silence-ms", env.get("GAME_CONTROL_TALK_SILENCE_MS", "").strip() or str(SILENCE_MS),
-        "--no-speech-ms", env.get("GAME_CONTROL_TALK_NO_SPEECH_MS", "").strip() or str(NO_SPEECH_MS),
+        "--no-speech-ms", no_speech,
         "--max-ms", env.get("GAME_CONTROL_TALK_MAX_MS", "").strip() or str(MAX_MS),
     ]
     if settings.langid and os.path.exists(settings.langid):

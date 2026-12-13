@@ -717,7 +717,8 @@ already set wins.
 - Every window is click-through (an empty input region). Nothing takes focus.
 - The overlay hides when idle and exits after ten idle minutes. One instance runs per session.
 - Every window is anti-aliased: the sprite is a bitmap with analytic edges, rounded rectangles are
-  anti-aliased and the surfaces use 4x multisampling. Nothing pulses except the press and the ring.
+  anti-aliased and the surfaces use 4x multisampling. Nothing pulses except the press, the ring and the
+  follow-up dot of the island.
 - Fades happen once: in when content arrives, out when idle. A steady overlay does not redraw.
 
 ### Dynamic Island
@@ -726,7 +727,8 @@ The status pill is now the Dynamic Island: one surface at the top
 centre, under the top panel (or at the top edge while a full-screen window is active), whose shape
 follows what it shows. `scene.py` (`Island`) decides the state and the size; `qml/Island.qml` draws it.
 
-- **Hidden**: nothing before the first question, and after `kde-agent new` (a `clear`).
+- **Hidden**: nothing before the first question, after `kde-agent new` (a `clear`), and after 60 s with
+  no activity (`GAME_CONTROL_ISLAND_HIDE_S`). A message, a talk press or `kde-agent toggle` shows it again.
 - **Line** (640 x 36 px): the current action in bold, with an accent dot. Before the first step it
   says "Thinking…", then "Working…" while a tool runs. Paused: an amber dot, "Paused" or the
   countdown "Paused — resuming in N s".
@@ -736,16 +738,18 @@ follows what it shows. `scene.py` (`Island`) decides the state and the size; `qm
 - **Answer** (after the agent is done): the question as the title, a close mark (✕), and the text.
   It is as wide as its text, up to 900 px, and as tall as its text, up to 35 % of the screen height
   (504 px on a 1440 px screen); longer text scrolls inside. It closes after 8 s plus 1 s per line (at
-  most 30 s). Hover holds it open. Thinking is never shown, and the streaming text is collected
-  silently: the answer appears when the run is done.
+  most 30 s). Hover holds it open. A follow-up take holds it open too. Thinking is never shown, and
+  the streaming text is collected silently: the answer appears when the run is done.
 - **Idle line** (after the answer closes): the last result's title, dim. Hover shows the last answer
   again.
 - **Error**: a red dot and the short error line for 15 s, then the idle line with "Failed: …".
 - **Voice** (`kde-agent talk`): "Listening…" while the microphone records, "Hearing you…" once speech is
   heard, and "Munching…" while the take is transcribed. A take has no pause or stop button. Then the
-  answer comes as usual ("Thinking…", the steps, the answer).
+  answer comes as usual ("Thinking…", the steps, the answer). After an answer to a microphone question,
+  a follow-up take starts by itself. The answer stays, and a small line under it says "Listening for a
+  follow-up…", with a pulsing dot.
 - Shape changes animate about 200 ms (ease-out). Opacity changes only on show and hide, and on the
-  step list's fade (the older steps fade).
+  step list's fade (the older steps fade). The follow-up dot pulses while a take listens.
 - Pointer: only the island's rounded outline takes the pointer (the window's input region, set again
   on every shape change). Everything else is click-through.
 - Keyboard: nothing takes it except the ask field (`overlay/ask.py`, `qml/AskPanel.qml`). A hover
@@ -764,8 +768,12 @@ follows what it shows. `scene.py` (`Island`) decides the state and the size; `qm
 - While the agent works, hovering the island shows the steps and the Stop and Pause buttons, not the field.
 - A question typed while the microphone records waits. The island says "Still listening. Press talk
   again to end the take."
-- The field needs the island. Before the first question the island is hidden, so hover it after the
-  first `kde-agent talk` or question.
+- The field needs the island. The island is hidden before the first question. It is also hidden after
+  60 s with no activity (`GAME_CONTROL_ISLAND_HIDE_S`; 0 = never). Activity is a message, a hover on the
+  island or the field, a run or a take, a takeover, the cards, or the picture-in-picture. The timer does
+  not run while any of these lasts, and it starts again when they end.
+- A hidden island does not open the field on hover. Send a question with the talk key to show the
+  island again. `kde-agent toggle` shows it too, when there is a last answer.
 - Blur: KWin's blur behind the island, through `KWindowEffects::enableBlurBehind` (`blur.py`, ctypes on
   `/usr/lib/libKF6WindowSystem.so.6`), with a 55 % black tint and a hairline border. The same call is
   made for the ask field. Outside a KDE session (or without the library) the island uses a darker,
@@ -802,8 +810,10 @@ a running script works the same), `{"kind": "text", "text": ...}` (collected, no
 `{"kind": "takeover", "seconds": N}` (0 ends it), `{"kind": "clear"}`, and `{"kind": "ask", ...}` for the
 question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go back as
 `{"event": "stop" | "pause" | "resume"}` to `pill-events.sock`. With no listener the click is dropped.
-The voice input sends `{"kind": "status", "state": "listening" | "hearing" | "transcribing"}`. The KDE agent's
-field sends `ask` and `ask_hide` to the daemon (see "KDE agent").
+The voice input sends `{"kind": "status", "state": "listening" | "hearing" | "transcribing"}`. A follow-up
+take sends `{"kind": "status", "state": "listening", "followup": true}`: the answer stays, and a small line
+shows the take. Any other status ends the take. `idle` ends it with nothing heard: the answer closes into
+the idle line. The KDE agent's field sends `ask` and `ask_hide` to the daemon (see "KDE agent").
 
 #### Position: under the top panel, or at the top edge
 
@@ -866,6 +876,8 @@ field sends `ask` and `ask_hide` to the daemon (see "KDE agent").
 - `GAME_CONTROL_PILL_AUTOSTART=1`: the pill bridge starts the overlay when a message finds none.
 - `GAME_CONTROL_ISLAND_TOP=<px>`: the island's top offset (0 = flush with the top edge). Default: the
   top panel's thickness (see "Position: under the top panel").
+- `GAME_CONTROL_ISLAND_HIDE_S=<s>`: seconds with no activity before the island hides (default 60; 0 =
+  never). See "Typing".
 - `GAME_CONTROL_OVERLAY_OFFSCREEN=1`: tests only. The offscreen Qt platform, no Wayland.
 - `GAME_CONTROL_AGENT=1`: set by the KDE agent for its Pi process. This extension then starts no
   pill bridge; the agent daemon owns the pill (see "KDE agent").
@@ -938,6 +950,8 @@ It does this:
 - Writes the key to `~/.config/kglobalshortcutsrc`, in `[services][net.local.kde-agent-talk.desktop]`.
 - Tells kglobalaccel about the change over D-Bus. Nothing restarts. If kglobalaccel does not answer,
   the key works after the next login.
+- Sets the key active on every run. kglobalaccel loads a saved key, but does not activate it, so the
+  installer sends the flags SetPresent and NoAutoloading (6). Without SetPresent the key does nothing.
 - Removes the old `.desktop` entries that run this checkout's `kde-agent`, such as
   `net.local.kde-agent.desktop`. It prints each removal.
 - Copies `kglobalshortcutsrc` to `kglobalshortcutsrc.kde-agent.bak` before it edits the file.
@@ -983,14 +997,26 @@ the shortcut file. Set it in System Settings.
 
 What a press does:
 
-- **Idle, or after a finished answer:** the daemon starts if it is not running, the island shows
-  "Listening…", and the microphone opens at once. An open ask field closes. Speak. The take ends at the first pause ("Hearing
-  you…" while you speak). Then "Munching…" while the take is transcribed, then the answer. After a
-  finished answer, the press starts a follow-up in the same conversation.
+- **Idle:** the daemon starts if it is not running. The island shows "Listening…", and the microphone
+  opens at once. An open ask field closes. Speak. The take ends at the first pause ("Hearing you…" while
+  you speak). Then "Munching…" while the take is transcribed, then the answer.
+- **After an answer to a microphone question:** the island starts a follow-up take by itself. You do not
+  press the key. The answer stays on the island. A small line under it says "Listening for a follow-up…".
+  Speak within 6 s (`GAME_CONTROL_FOLLOWUP_MS`). The agent answers your words in the same conversation.
+  Then the next follow-up take starts. When you say nothing, the take ends and no more takes start. The
+  answer stays for the rest of its hold time, then the island shows the idle line.
 - **While the microphone records:** a press ends the take now. What was said is kept: it is
   transcribed and asked.
+- **While a follow-up take listens:** a press ends the take now. What was said is kept, as above. When
+  nothing was said, the take ends with no question.
 - **While an answer runs:** nothing new starts. The island says "Still working. Click Stop to cancel."
 - **While the take is transcribed:** a press changes nothing. The take is already ending.
+- **While a follow-up take listens:** a typed question, `kde-agent stop`, `kde-agent new` or a change of
+  conversation ends the take with no question. A typed question and a `kde-agent talk --wav` answer
+  do not start a follow-up take.
+
+The follow-up is on by default. Set `GAME_CONTROL_FOLLOWUP=off` to turn it off (`0`, `false` and `no`
+do the same).
 
 `kde-agent toggle` still shows or hides the ask field for scripts. No shortcut needs it.
 
@@ -1009,7 +1035,7 @@ lasts until `kde-agent new`, a question that starts with "new conversation", or 
     kde-agent pip choose N [--corner C]        play card N in a corner (picture-in-picture)
     kde-agent pip play URL | pause | resume | close | corner C
     kde-agent remember "fact" | forget KEY | memory
-    kde-agent stop                stop the answer that runs (the pill's Stop does the same)
+    kde-agent stop                stop the answer that runs, or the follow-up take that listens (the pill's Stop does the same)
     kde-agent new                 start a new conversation
     kde-agent sessions [--json]   the recent conversations, newest first (at most 15); * is the current one
     kde-agent resume ID|WORDS     go back to an earlier conversation (after the current answer ends)
@@ -1072,7 +1098,7 @@ names, facts only), and the quick-question recipe (a read-only screenshot of the
 
 ### Stop
 
-- Pill: Stop. The answer ends (aborted), the conversation stays.
+- Pill: Stop. The answer ends (aborted), the conversation stays. A follow-up take that listens ends with no question.
 - `kde-agent stop`: the same.
 - `kde-agent new`: refused while an answer runs. Stop first.
 - `kde-agent quit`: stops the daemon and its Pi process. The next command starts them again.
@@ -1096,6 +1122,8 @@ daemon), `pi.log` (the Pi process's stderr). The overlay's `pill.sock` is the sh
 - `GAME_CONTROL_PIP_CORNER`: the picture-in-picture corner when a command does not name one (default `br`).
 - `GAME_CONTROL_IDLE_NEW_S`: seconds without an answer before the next question starts a new conversation
   (default 600; 0 turns it off).
+- `GAME_CONTROL_FOLLOWUP`: `off`, `0`, `false` or `no` turns off the follow-up take after a microphone
+  answer (default: on). `GAME_CONTROL_FOLLOWUP_MS`: the follow-up's no-speech window (default 6000).
 - `GAME_CONTROL_TERMINAL_CMD`: the command `kde-agent terminal` runs instead of Konsole (words; `{session}`
   and `{home}` are replaced). Tests use it to record the launch; the default is host-run + Konsole.
 - `GAME_CONTROL_DRY_RUN=1`: a test run. The picture-in-picture is recorded but never sent to the overlay.
@@ -1160,6 +1188,11 @@ Answers are text only: nothing is spoken.
   (cohere-transcribe-2.0-nano), Pi Voice's Silero voice-activity model, its language detector
   (voxlingua107, limited to the preferred languages `en` and `vi`, as Pi Voice does for Auto) and its
   recorder (`@handy-computer/recorder`, the default microphone at 16 kHz). Nothing of Pi Voice runs.
+- Follow-up takes: after each answer to a microphone question, the daemon starts a take with no key press.
+  It waits `GAME_CONTROL_FOLLOWUP_MS` (6000) for speech. Speech is asked, and the answer starts the next
+  follow-up. Silence ends the chain: no "did not hear" line comes. The answer stays for the rest of its hold, then the island
+  shows the idle line.
+  `GAME_CONTROL_FOLLOWUP=off` turns the chain off. See "What a press does".
 - The take ends at the first pause after the speech (Silero, 1.0 s of quiet), after 8 s with no
   speech, after 30 s, or when `kde-agent talk` runs again (SIGUSR1). Then the whole take is
   transcribed (4 threads) and sent to the agent as a question. The island shows "Listening…", "Hearing
@@ -1225,6 +1258,7 @@ The pill keeps its own kinds and states. The guide adds:
 | `cards` | `state` show or hide, `items` | the daemon (`kde-agent cards`, `search --show`) |
 | `pip` | `state` play, pause, resume, close, corner; `url`, `text`, `corner` | the daemon (`kde-agent pip`) |
 
+A follow-up take sends `listening` with `followup: true`: the island keeps the answer and shows a small line.
 The voice input has its own status states: `listening`, `hearing` and `transcribing` (the island shows
 Listening…, Hearing you…, Munching…). They are not run states: no pause or stop button.
 The agent's thinking stream is not sent to the pill any more; the pill shows steps (`mapping.py`
@@ -1246,6 +1280,8 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
 - `GAME_CONTROL_NPM_ROOT`: the node_modules of the Pi packages (default `<agent dir>/npm/node_modules`).
 - `GAME_CONTROL_STT_MODEL`, `GAME_CONTROL_STT_VAD`: override the transcription and VAD models
   (default: the model path in pi-voice.json, pi-voice's Silero model).
+- `GAME_CONTROL_FOLLOWUP` (on; `off`, `0`, `false`, `no` turn it off), `GAME_CONTROL_FOLLOWUP_MS` (6000): the
+  follow-up take after an answer, and its no-speech window.
 - `GAME_CONTROL_STT_THREADS` (4), `GAME_CONTROL_TALK_SILENCE_MS` (1000), `GAME_CONTROL_TALK_NO_SPEECH_MS`
   (8000), `GAME_CONTROL_TALK_MAX_MS` (30000), `GAME_CONTROL_NODE`.
 - `GAME_CONTROL_PIP_CORNER` (`br`), `GAME_CONTROL_MEMORY`, `GAME_CONTROL_DRY_RUN=1`.
@@ -1262,7 +1298,8 @@ turns a `kde-agent` bash call into a human step, and a successful call adds no e
 ### Checking it live (main agent)
 
 1. Bind `kde-agent talk` to a shortcut. Press it, say "find a guide for building a nether portal",
-   pause. The island shows Listening…, Munching…, then the five cards and the answer.
+   pause. The island shows Listening…, Munching…, then the five cards and the answer. Say nothing for
+   6 s: the small follow-up line goes. After the rest of the answer's hold, the island shows the idle line.
 2. Say "video three". The picture-in-picture plays bottom right. Check that the game keeps its focus
    and its input (type in the game during playback).
 3. `kde-agent pip corner tl`, `pip pause`, `pip resume`, `pip close`.

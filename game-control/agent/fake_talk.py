@@ -5,6 +5,7 @@ FAKE_TALK_MODE (set by the test):
   "silent"  a take with no speech: done with an empty text
   "error"   the engine fails: an error event
   "hang"    the take runs until SIGUSR1 (the second `kde-agent talk`), then it is done with FAKE_TALK_TEXT
+  "wait"    no speech: the take runs until SIGUSR1, then it is done with FAKE_TALK_TEXT (empty: nothing heard)
 
 Every call appends its argv to FAKE_TALK_LOG (one JSON line). It never opens a microphone or a model.
 """
@@ -44,6 +45,14 @@ def main() -> int:
         return 1
     if mode == "silent":
         out({"event": "done", "text": "", "language": "", "seconds": 8.0, "end": "no-speech"})
+        return 0
+    if mode == "wait":
+        deadline = time.monotonic() + 20
+        while not stop["requested"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if text:
+            out({"event": "transcribing"})
+        out({"event": "done", "text": text, "language": "en" if text else "", "seconds": 6.0, "end": "stopped"})
         return 0
     if mode == "hang":
         out({"event": "speech"})  # the handler is installed: a test may press again from here on

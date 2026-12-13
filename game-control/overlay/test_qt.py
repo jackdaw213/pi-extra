@@ -437,6 +437,54 @@ class OverlayQtTest(unittest.TestCase):
         self.assertTrue(wait_for(self.app, lambda: window.property("mode") == "idle", 2.0))
         self.assertEqual(window.property("headline"), "What is 2+2?", "the idle line keeps the title")
 
+    def test_a_follow_up_shows_its_line_under_the_answer_until_the_take_ends(self) -> None:
+        window = self.start_island(
+            {"kind": "status", "state": "thinking"},
+            {"kind": "text", "text": "Four."},
+            {"kind": "status", "state": "done"},
+        )
+        self.assertTrue(wait_for(self.app, lambda: window.property("mode") == "answer", 2.0))
+        self.assertIs(window.property("followup"), False)
+        self.pill({"kind": "status", "state": "listening", "followup": True})
+        self.assertTrue(wait_for(self.app, lambda: window.property("followup") is True, 2.0))
+        line = self.qml_item(window, "islandFollowLine")
+        self.assertIsNotNone(line)
+        self.assertTrue(wait_for(self.app, lambda: line.property("visible") is True, 2.0))
+        self.assertEqual(window.property("mode"), "answer", "the answer stays; the big listening line does not come")
+        self.assertEqual(window.property("answer"), "Four.")
+        self.pill({"kind": "status", "state": "idle"})
+        self.assertTrue(wait_for(self.app, lambda: line.property("visible") is False, 2.0), "a quiet end: the line goes")
+        self.assertEqual(window.property("mode"), "answer", "the answer keeps the rest of its hold")
+
+    def test_the_island_hides_after_a_quiet_time_and_an_open_field_holds_it(self) -> None:
+        self.start_island(
+            {"kind": "status", "state": "thinking"},
+            {"kind": "text", "text": "Four."},
+            {"kind": "status", "state": "done"},
+        )
+        self.overlay.island.hide_after = 0.6  # the real setting is 60 s; the timer is the same
+        self.pill({"kind": "ask", "state": "open"})
+        self.assertTrue(wait_for(self.app, lambda: self.overlay.ask.visible, 2.0))
+        pump(self.app, 1.5)
+        self.assertFalse(self.overlay.island.hidden, "an open ask field keeps the island")
+        self.assertIsNotNone(self.island_window())
+        self.pill({"kind": "ask", "state": "close"})
+        self.assertTrue(wait_for(self.app, lambda: self.overlay.island.hidden, 3.0), "the island hides after the quiet time")
+        self.assertTrue(wait_for(self.app, lambda: self.island_window() is None, 3.0), "its window goes with the fade")
+
+    def test_a_hidden_island_does_not_open_the_ask_field_on_hover(self) -> None:
+        self.start_island(
+            {"kind": "status", "state": "thinking"},
+            {"kind": "text", "text": "Four."},
+            {"kind": "status", "state": "done"},
+        )
+        self.pill({"kind": "clear"})
+        self.assertTrue(wait_for(self.app, lambda: self.overlay.island.presence <= 0.001, 3.0))
+        self.overlay.island_hover(True)
+        self.overlay.render()
+        self.assertFalse(self.overlay.ask.visible, "the pointer alone does not open the field on a hidden island")
+        self.overlay.island_hover(False)
+
     def test_hover_on_the_idle_line_shows_the_last_answer_again(self) -> None:
         window = self.start_island(
             {"kind": "status", "state": "thinking"},

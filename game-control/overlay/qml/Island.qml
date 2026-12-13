@@ -5,6 +5,7 @@
 // Shapes: a line (36 px, the current action), the line on hover (the last steps and the play/pause
 // and stop buttons), the answer (the close mark, the text, scrolled inside when it is longer than the
 // cap), the idle line (dim, the last result's title) and the red error line. No thinking text.
+// While a follow-up take listens, the answer has a small line under its text: a pulsing dot and the words.
 //
 // The top corners: with no panel above the island, the body starts 16 px above the window (the screen
 // edge clips it), so its top corners are off screen and square. Below the top panel (flushTop), there
@@ -42,6 +43,8 @@ Window {
     property bool paused: false
     property bool running: false
     property bool blurred: false
+    // A follow-up take listens under the answer (scene.py sets it): the small line at the bottom.
+    property bool followup: false
     property color tint: "#c08af0"
     // Set by overlay.py: the island sits below a panel (its top offset is above 0), so there is no bleed.
     property bool flushTop: false
@@ -49,6 +52,7 @@ Window {
     readonly property int bleed: flushTop ? 0 : 16
     readonly property int headerHeight: 36
     readonly property int textPad: 20
+    readonly property int footHeight: win.followup ? 24 : 0
     readonly property color amber: "#f2c14e"
     readonly property color red: "#e5534b"
 
@@ -326,7 +330,7 @@ Window {
                 x: win.textPad
                 y: win.headerHeight + 8
                 width: win.targetW - 2 * win.textPad
-                height: Math.max(0, content.height - win.headerHeight - 8 - 12)
+                height: Math.max(0, content.height - win.headerHeight - 8 - 12 - win.footHeight)
                 contentWidth: width
                 contentHeight: answerText.paintedHeight
                 clip: true
@@ -341,6 +345,46 @@ Window {
                     wrapMode: Text.WordWrap
                     color: Qt.rgba(1, 1, 1, 0.92)
                     font.pixelSize: 18
+                }
+            }
+
+            // The follow-up line: a pulsing dot and the words, under the answer, while a take listens.
+            // The pulse is the only animation here (the Python frame loop does not run for it).
+            Item {
+                id: followLine
+                objectName: "islandFollowLine"
+                visible: win.mode === "answer" && win.followup
+                x: win.textPad
+                y: content.height - 12 - 24
+                width: win.targetW - 2 * win.textPad
+                height: 24
+
+                Rectangle {
+                    id: followDot
+                    x: 0
+                    y: 8
+                    width: 8
+                    height: 8
+                    radius: 4
+                    antialiasing: true
+                    color: win.tint
+                    SequentialAnimation on opacity {
+                        running: followLine.visible
+                        loops: Animation.Infinite
+                        NumberAnimation { from: 1.0; to: 0.25; duration: 600; easing.type: Easing.InOutSine }
+                        NumberAnimation { from: 0.25; to: 1.0; duration: 600; easing.type: Easing.InOutSine }
+                    }
+                }
+                Text {
+                    x: 16
+                    y: 0
+                    width: followLine.width - 16
+                    height: 24
+                    verticalAlignment: Text.AlignVCenter
+                    elide: Text.ElideRight
+                    text: "Listening for a follow-up\u2026"
+                    color: Qt.rgba(1, 1, 1, 0.6)
+                    font.pixelSize: 14
                 }
             }
         }

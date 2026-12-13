@@ -27,6 +27,11 @@ Guide and voice (WP3b): cards and picture-in-picture are kept here and forwarded
 question. Answers are text only. The pill gets short action steps (step datagrams), not the thinking
 stream.
 
+Follow-up takes: after an answer to a microphone question ends normally, the daemon listens again by
+itself (a follow-up take, GAME_CONTROL_FOLLOWUP_MS of no-speech window). Heard speech is asked and
+chains to the next follow-up. Silence ends the chain. A key press ends the take and keeps the words;
+`stop`, `new`, `quit`, a conversation change and a typed question cancel it without a question.
+
 Single-threaded: one select loop drives the control socket, the pill events, the Pi pipes and the talk
 engine's output.
 """
@@ -154,7 +159,7 @@ class Agent:
         paths: Optional[pi_command.AgentPaths] = None,
         rpc_factory: Optional[Callable[[list[str], str, dict[str, str], str], RpcProcess]] = None,
         log: Optional[Callable[[str], None]] = None,
-        talk_factory: Optional[Callable[[dict[str, str], Optional[str]], talk.TalkSession]] = None,
+        talk_factory: Optional[Callable[[dict[str, str], Optional[str], bool], talk.TalkSession]] = None,
         talk_check: Optional[Callable[[dict[str, str]], list[str]]] = None,
     ) -> None:
         self.env = env
@@ -170,6 +175,10 @@ class Agent:
         self.talk_check = talk_check or (lambda env: talk.missing_stt_files(talk.stt_settings(env)))
         self.talk: Optional[talk.TalkSession] = None
         self.talk_conn: Optional[Conn] = None
+        # The take on the air: a follow-up (after an answer, no key press) and whether it is a microphone take.
+        self.talk_followup = False
+        self.talk_mic = False
+        self.followup_enabled = talk.followup_on(env)
         self.talk_deadline: Optional[float] = None
         self.talk_kill_deadline: Optional[float] = None
         self.cards: list[dict] = []
@@ -206,8 +215,8 @@ class Agent:
     def _spawn_rpc(self, argv: list[str], cwd: str, env: dict[str, str], stderr_path: str) -> RpcProcess:
         return RpcProcess(argv, cwd, env, stderr_path)
 
-    def _spawn_talk(self, env: dict[str, str], wav: Optional[str]) -> talk.TalkSession:
-        return talk.TalkSession(talk.talk_argv(env, wav), env, os.path.join(self.directory, TALK_LOG_NAME))
+    def _spawn_talk(self, env: dict[str, str], wav: Optional[str], followup: bool = False) -> talk.TalkSession:
+        return talk.TalkSession(talk.talk_argv(env, wav, followup), env, os.path.join(self.directory, TALK_LOG_NAME))
 
     def ensure_pi(self) -> Optional[str]:
         """Start the Pi child when it is not running. Returns an error text, or None when it runs."""
@@ -296,12 +305,15 @@ class Agent:
 
     # -- asks ----------------------------------------------------------------
 
-    def start_ask(self, text: str, reply: Optional[Conn], source: str) -> None:
+    def start_ask(self, text: str, reply: Optional[Conn], source: str, mic: bool = False) -> None:
         question = text.strip()
         if not question:
             if reply:
                 reply.reply({"ok": False, "error": "the question is empty"})
             return
+        if self.talk is not None and self.talk_followup:
+            # A question asked while a follow-up take listens ends that take. Nothing from it is asked.
+            self.cancel_followup("a question was asked")
         if self.talk is not None:
             # A typed question while the microphone records: the take is the question, so this one waits.
             if reply:
@@ -324,14 +336,14 @@ class Agent:
             return
         rest = conversations.new_conversation_rest(question)
         if rest is not None:
-            self.begin_conversation(rest, reply, source, NEW_CONVERSATION_NOTE)
+            self.begin_conversation(rest, reply, source, NEW_CONVERSATION_NOTE, mic)
             return
         if self.idle_expired(time.monotonic()):
-            self.begin_conversation(question, reply, source, IDLE_NEW_NOTE)
+            self.begin_conversation(question, reply, source, IDLE_NEW_NOTE, mic)
             return
-        self.begin_question(question, reply, source)
+        self.begin_question(question, reply, source, mic)
 
-    def begin_question(self, question: str, reply: Optional[Conn], source: str) -> None:
+    def begin_question(self, question: str, reply: Optional[Conn], source: str, mic: bool = False) -> None:
         """Send one question to Pi as a run. The caller has checked that no run or change is in the way."""
         error = self.ensure_pi()
         if error:
@@ -339,7 +351,7 @@ class Agent:
             if reply:
                 reply.reply({"ok": False, "error": error})
             return
-        self.run = Run(question=question, source=source)
+        self.run = Run(question=question, source=source, mic=mic)
         if reply is not None:
             self.run_waiters.append(reply)
         self.pill_send("clear")
@@ -347,7 +359,7 @@ class Agent:
         self.pill_send("status", state="thinking")
         self.send_command({"type": "prompt", "message": self.prompt_for(question)}, self._on_prompt_response)
 
-    def begin_conversation(self, rest: str, reply: Optional[Conn], source: str, note: str) -> None:
+    def begin_conversation(self, rest: str, reply: Optional[Conn], source: str, note: str, mic: bool = False) -> None:
         """A new conversation, then (when there is one) its first question. `rest` is "" for the reset alone."""
 
         def started(error: Optional[str]) -> None:
@@ -360,7 +372,7 @@ class Agent:
                 if reply is not None:
                     reply.reply({"ok": True, "question": "", "answer": NEW_CONVERSATION_NOTE, "tools": [], "aborted": False, "error": None})
                 return
-            self.begin_question(rest, reply, source)
+            self.begin_question(rest, reply, source, mic)
             # After the question's own clear: a clear wipes the island's steps.
             self.note(note)
 
@@ -407,6 +419,8 @@ class Agent:
         for conn in waiters:
             conn.reply(result)
         self.log(f"run settled: {state}, tools {run.tools}")
+        if run.mic and state == "done":
+            self.start_followup()
         # A queued resume or terminal waits for this: the state read first (the session file is current then).
         self.refresh_state()
 
@@ -486,6 +500,7 @@ class Agent:
         if name == "stop":
             self.set_pause(False)
             self.stop_run()
+            self.cancel_followup("the pill's stop")
         elif name == "pause":
             self.set_pause(True)
         elif name == "resume":
@@ -524,7 +539,9 @@ class Agent:
             stopped = self.stop_run()
             if stopped:
                 self.set_pause(False)
-            conn.reply({"ok": True, "stopped": stopped})
+            # `follow_up` is True when a follow-up take was cancelled (it has no answer to stop).
+            follow_up = self.cancel_followup("kde-agent stop")
+            conn.reply({"ok": True, "stopped": stopped, "follow_up": follow_up})
         elif cmd == "new":
             self.handle_new(conn)
         elif cmd == "sessions":
@@ -570,7 +587,7 @@ class Agent:
             conn.reply({"ok": False, "error": f"no such file: {wav}"})
             return
         try:
-            session = self.talk_factory(self.env, wav)
+            session = self.talk_factory(self.env, wav, False)
             session.start(time.monotonic())
         except (OSError, ValueError) as err:
             self.pill_send("status", state="error", text=f"the talk did not start: {err}")
@@ -578,6 +595,8 @@ class Agent:
             return
         self.talk = session
         self.talk_conn = conn
+        self.talk_followup = False
+        self.talk_mic = wav is None
         self.talk_deadline = time.monotonic() + TALK_WAIT_S
         self.talk_kill_deadline = None
         self.log(f"talk started, pid {session.pid}{' (wav ' + wav + ')' if wav else ''}")
@@ -606,7 +625,13 @@ class Agent:
             self.pill_send("status", state="transcribing")
         elif name == "done":
             text = event.get("text") if isinstance(event.get("text"), str) else ""
+            followup, mic = self.talk_followup, self.talk_mic
             self.finish_talk()
+            if not text.strip() and followup:
+                # Nothing heard after an answer: the take ends quietly, and no further take starts.
+                self.log("follow-up take ended: nothing heard")
+                self.pill_send("status", state="idle")
+                return
             if not text.strip():
                 self.pill_send("status", state="done", text="I did not hear a question.")
                 conn, self.talk_conn = self.talk_conn, None
@@ -614,8 +639,9 @@ class Agent:
                     conn.reply({"ok": False, "error": "no speech heard", "question": "", "answer": "", "tools": [], "aborted": False})
                 return
             conn, self.talk_conn = self.talk_conn, None
-            self.log(f"talk heard {len(text)} characters ({event.get('language') or 'language ?'})")
-            self.start_ask(text, conn, source="voice")
+            label = "follow-up take heard" if followup else "talk heard"
+            self.log(f"{label} {len(text)} characters ({event.get('language') or 'language ?'})")
+            self.start_ask(text, conn, source="voice", mic=mic)
         elif name == "error":
             self.end_talk(error=str(event.get("error") or "the voice input failed"))
 
@@ -624,8 +650,54 @@ class Agent:
         self.talk = None
         self.talk_deadline = None
         self.talk_kill_deadline = None
+        self.talk_followup = False
+        self.talk_mic = False
         if session is not None:
             session.close()
+
+    def start_followup(self) -> None:
+        """After a microphone answer: listen again for a follow-up question, with no key press.
+
+        Not started when it is off, a take or an answer is on, a conversation change waits, or the voice
+        input reports a problem. Only the log says why: the island keeps the answer.
+        """
+        if not self.followup_enabled or self.quit_started or self.talk is not None or self.run is not None:
+            return
+        if self.deferred is not None:
+            return
+        problems = self.talk_check(self.env)
+        if problems:
+            self.log("follow-up take not started: " + "; ".join(problems))
+            return
+        try:
+            session = self.talk_factory(self.env, None, True)
+            session.start(time.monotonic())
+        except (OSError, ValueError) as err:
+            self.log(f"follow-up take not started: {err}")
+            return
+        self.talk = session
+        self.talk_conn = None
+        self.talk_followup = True
+        self.talk_mic = True
+        self.talk_deadline = time.monotonic() + TALK_WAIT_S
+        self.talk_kill_deadline = None
+        self.log(f"follow-up take started, pid {session.pid}")
+        # Not "listening" over the answer: the island keeps the answer and shows a small line for the take.
+        self.pill_send("status", state="listening", followup=True)
+
+    def cancel_followup(self, reason: str) -> bool:
+        """End a running follow-up take now, with no question. The island goes to its idle line.
+
+        Returns False when no follow-up take runs (a microphone take is never cancelled here).
+        """
+        if self.talk is None or not self.talk_followup:
+            return False
+        session = self.talk
+        session.kill()
+        self.finish_talk()
+        self.log(f"follow-up take cancelled: {reason}")
+        self.pill_send("status", state="idle")
+        return True
 
     def end_talk(self, error: str) -> None:
         """Stop the take with an error: the pill shows it, and the waiting `talk` command gets it."""
@@ -829,6 +901,7 @@ class Agent:
         if self.session_busy or self.deferred is not None:
             conn.reply({"ok": False, "error": CHANGING_NOTE})
             return
+        self.cancel_followup("kde-agent new")
 
         def done(error: Optional[str]) -> None:
             if error:
@@ -884,6 +957,7 @@ class Agent:
         if conversations.same_file(target.path, self.session_file):
             conn.reply({"ok": True, "switched": False, "session": conversations.as_json(target, self.session_file), "note": "already in this conversation"})
             return
+        self.cancel_followup("the conversation changes")
         if self.change_waits():
             self.deferred = {"op": "resume", "session": target}
             conn.reply({"ok": True, "switched": False, "deferred": True, "session": conversations.as_json(target, self.session_file), "note": "the conversation changes when this answer ends"})
@@ -902,6 +976,7 @@ class Agent:
                 conn.reply({"ok": False, "error": found.error, "candidates": [conversations.as_json(s, self.session_file) for s in found.candidates]})
                 return
             path = found.session.path
+        self.cancel_followup("the conversation changes")
         if self.change_waits():
             # No query: the current conversation, read when the answer has settled (path None). One change waits
             # at a time: the last request wins.
@@ -959,6 +1034,7 @@ class Agent:
             "pill_dir": self.directory,
             "pill_queue": len(self.pill.queue),
             "talk": self.talk is not None,
+            "follow_up": self.talk_followup,
             "cards": [{key: card[key] for key in ("n", "title", "channel", "duration")} for card in self.cards],
             "pip": self.pip_state(),
             "memory": self.memory_file,
@@ -973,6 +1049,7 @@ class Agent:
             return
         if self.run is not None:
             self.stop_run()  # the abort goes out first: once quit has started, Pi's input takes nothing more
+        self.cancel_followup("quit")
         self.quit_started = True
         self.quit_requested = True
         if self.rpc is not None:

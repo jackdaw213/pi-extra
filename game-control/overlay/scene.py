@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
-from typing import Callable, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 from protocol import IndicatorEvent, PillMessage, agent_color
 
@@ -335,9 +335,29 @@ ISLAND_ACTIVE = ("thinking", "acting", "paused")
 # The voice states of kde-agent talk: the take is listening, hearing speech, or transcribing.
 ISLAND_TALK = ("listening", "hearing", "transcribing")
 ISLAND_TALK_WORDS = {"listening": "Listening\u2026", "hearing": "Hearing you\u2026", "transcribing": "Munching\u2026"}
+# A follow-up take listens under the answer (a small line, 24 px) or, with no answer, in the idle line.
+ISLAND_FOLLOW_WORD = "Listening for a follow-up\u2026"
+ISLAND_FOLLOW_H = 24.0
 ISLAND_LIST_OPACITY = (0.15, 0.35, 0.60, 1.00)
+# The island hides after this many seconds with no activity (GAME_CONTROL_ISLAND_HIDE_S; 0 = never hide).
+ISLAND_HIDE_S = 60.0
+ISLAND_HIDE_ENV = "GAME_CONTROL_ISLAND_HIDE_S"
 
 Measure = Callable[[str, float], tuple[float, float]]
+
+
+def hide_seconds(env: Mapping[str, str]) -> float:
+    """The idle time before the island hides. Unset, empty, not a number, or negative: the default (60 s)."""
+    raw = env.get(ISLAND_HIDE_ENV, "").strip()
+    if not raw:
+        return ISLAND_HIDE_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return ISLAND_HIDE_S
+    if not math.isfinite(value) or value < 0:
+        return ISLAND_HIDE_S
+    return value
 
 
 def estimate_measure(text: str, width: float) -> tuple[float, float]:
@@ -435,6 +455,7 @@ class IslandFrame:
     shape_w: float = ISLAND_LINE_W
     shape_h: float = ISLAND_LINE_H
     busy: bool = False
+    followup: bool = False
 
 
 class Island:
@@ -444,8 +465,14 @@ class Island:
     the real font's metrics; the default estimates them.
     """
 
-    def __init__(self, measure: Optional[Measure] = None) -> None:
+    def __init__(self, measure: Optional[Measure] = None, hide_after: float = ISLAND_HIDE_S) -> None:
         self.measure = measure or estimate_measure
+        # The island hides after this much time with no activity. 0 never hides it.
+        self.hide_after = max(0.0, float(hide_after))
+        # When the island was last active (a message, a hover, a take, the field or a card on screen).
+        self.idle_since: Optional[float] = None
+        # Cards, a picture-in-picture or the ask field is on screen (the overlay says so, see set_external).
+        self.external = False
         self.phase = HIDDEN
         self.status = ""
         self.takeover = 0
@@ -458,6 +485,9 @@ class Island:
         self.title = ""
         self.hovered = False
         self.closes_at: Optional[float] = None
+        # A follow-up take listens: the answer stays open (no hold) and a small line shows the take.
+        self.follow = False
+        self.follow_since: Optional[float] = None
         self.cap_h = ISLAND_CAP_DEFAULT
         self.last_message_at: Optional[float] = None
         self.presence = 0.0
@@ -470,16 +500,21 @@ class Island:
     def apply(self, message: PillMessage, now: float) -> None:
         """One pill message. Kinds the island does not show (thinking, cards, pip) are ignored."""
         self.last_message_at = now
+        if message.kind in ("status", "step", "text", "takeover", "clear", "ask"):
+            self.touch(now)
         if message.kind == "clear":
             self.reset()
         elif message.kind == "status":
-            self._status(message.state, message.text, now)
+            self._status(message.state, message.text, now, message.followup)
         elif message.kind == "step":
             self._step(message.text)
         elif message.kind == "text":
             self.answer = (self.answer + message.text)[-ISLAND_TEXT_CHARS:]
         elif message.kind == "takeover":
             self._takeover(message.seconds)
+        elif message.kind == "ask" and message.state == "open" and self.phase == HIDDEN and self.title:
+            # `kde-agent toggle` after the island hid: the idle line (the last title) comes back with the field.
+            self.phase = IDLE
         elif message.kind == "ask" and message.state == "answer" and message.text.strip():
             self.question = message.text.strip()[:ISLAND_TITLE_CHARS]
 
@@ -495,12 +530,25 @@ class Island:
         self.answer = ""
         self.title = ""
         self.closes_at = None
+        self.follow = False
+
+    def touch(self, now: float) -> None:
+        """Activity now: the idle timer starts again from here."""
+        self.idle_since = now
+
+    def set_external(self, busy: bool, now: float) -> None:
+        """Cards, a picture-in-picture or the ask field is on screen. A change restarts the idle timer."""
+        if busy != self.external:
+            self.external = busy
+            self.touch(now)
 
     def set_hover(self, hovered: bool, now: float) -> None:
         if hovered == self.hovered:
             return
         self.hovered = hovered
-        if not hovered and self.phase == ANSWER:
+        self.touch(now)
+        # A follow-up take keeps the answer open: its hold starts again only when the take ends.
+        if not hovered and self.phase == ANSWER and not self.follow:
             self.closes_at = now + self._hold()
 
     def close_answer(self) -> None:
@@ -524,11 +572,27 @@ class Island:
         """A run or a take is on: the island shows work (the field does not open over it)."""
         return self.status in ISLAND_ACTIVE or self.status in ISLAND_TALK
 
+    @property
+    def hidden(self) -> bool:
+        """The island is hidden: the ask field does not open from a hover (until a message shows the island)."""
+        return self.phase == HIDDEN
+
+    @property
+    def active(self) -> bool:
+        """Activity that keeps the island on screen: a run or a take, a hover, a takeover, cards, a picture-in-picture
+        or the ask field. While it lasts, the idle timer does not run."""
+        return self.working or self.hovered or self.takeover > 0 or self.external
+
     def set_cap(self, height: float) -> None:
         """The answer cap: 35 % of the screen height of the output the island is on."""
         self.cap_h = max(ISLAND_LINE_H * 3, float(height))
 
-    def _status(self, state: str, text: str, now: float) -> None:
+    def _status(self, state: str, text: str, now: float, followup: bool = False) -> None:
+        if state == "listening" and followup:
+            self._follow_listen(now)
+            return
+        was_follow = self.follow
+        self.follow = False  # any other status ends a follow-up take
         if state in ISLAND_ACTIVE or state in ISLAND_TALK:
             if state != "paused":
                 self.takeover = 0  # a new state ends a takeover countdown
@@ -562,6 +626,27 @@ class Island:
             self.takeover = 0
             if self.phase in (LINE, ERROR):
                 self.phase = IDLE if self.title else HIDDEN
+            elif was_follow and self.phase == ANSWER:
+                # A follow-up take heard nothing: the answer keeps the rest of its hold (counted from the
+                # start of the take), then closes into the idle line. A hover keeps it open as before.
+                rest = (self.follow_since if self.follow_since is not None else now) + self._hold()
+                if rest <= now:
+                    self.phase = IDLE
+                    self.closes_at = None
+                elif not self.hovered:
+                    self.closes_at = rest
+
+    def _follow_listen(self, now: float) -> None:
+        """A follow-up take listens after an answer. The answer stays (its hold is paused) and a small line
+        says so. With no answer on the island, the idle line says so instead."""
+        self.follow = True
+        self.follow_since = now
+        self.status = "listening"
+        self.takeover = 0
+        self.error_until = None
+        self.closes_at = None
+        if self.phase in (HIDDEN, LINE, ERROR):
+            self.phase = IDLE
 
     def _step(self, text: str) -> None:
         label = text.strip()[:ISLAND_STEP_CHARS]
@@ -585,7 +670,7 @@ class Island:
     # -- time ---------------------------------------------------------------
 
     def tick(self, now: float, dt: float) -> None:
-        """Timers (stale runs, the answer's hold, the error's hold) and the fade in and out."""
+        """Timers (stale runs, the answer's hold, the error's hold, the idle hide) and the fade in and out."""
         if self.working and self.last_message_at is not None and now - self.last_message_at > PILL_STALE:
             # A Pi that died mid-turn: the line stops claiming work.
             self.status = "idle"
@@ -598,10 +683,23 @@ class Island:
         if self.phase == ERROR and self.error_until is not None and now >= self.error_until:
             self.phase = IDLE if self.title else HIDDEN
             self.error_until = None
+        self._quiet(now)
         if self._mode() != HIDDEN:
             self.presence = min(1.0, self.presence + dt / FADE_IN)
         else:
             self.presence = max(0.0, self.presence - dt / FADE_OUT)
+
+    def _quiet(self, now: float) -> None:
+        """Hide the island after hide_after seconds with no activity. The timer restarts when activity ends."""
+        if self.idle_since is None:
+            self.idle_since = now
+        if self.active:
+            self.idle_since = now
+            return
+        if self.hide_after > 0 and self.phase != HIDDEN and now - self.idle_since >= self.hide_after:
+            self.phase = HIDDEN
+            self.closes_at = None
+            self.error_until = None
 
     def busy(self, now: float) -> bool:
         """Only a fade or a shape change needs fast frames."""
@@ -651,10 +749,13 @@ class Island:
                 target_h=height,
                 shape_w=width,
                 shape_h=height,
+                followup=self.follow,
             )
         if mode == ERROR:
             return self._plain(ERROR, self.error, dot="red", bold=True)
         if mode == IDLE:
+            if self.follow:
+                return self._plain(IDLE, ISLAND_FOLLOW_WORD, dot="accent", bold=True)
             return self._plain(IDLE, self.title, dot="idle", bold=False)
         return IslandFrame(presence=0.0, mode=HIDDEN, target_w=ISLAND_LINE_W, target_h=ISLAND_LINE_H)
 
@@ -713,7 +814,8 @@ class Island:
         natural, _ = self._size(self.answer, wrap)
         width = min(ISLAND_ANSWER_W, max(ISLAND_LINE_W, math.ceil(natural) + 2 * ISLAND_TEXT_PAD + 4))
         _, text_h = self._size(self.answer, width - 2 * ISLAND_TEXT_PAD)
-        height = min(self.cap_h, ISLAND_LINE_H + ISLAND_BODY_TOP + text_h + ISLAND_BODY_BOTTOM)
+        foot = ISLAND_FOLLOW_H if self.follow else 0.0
+        height = min(self.cap_h, ISLAND_LINE_H + ISLAND_BODY_TOP + text_h + ISLAND_BODY_BOTTOM + foot)
         return width, text_h, height
 
     def _size(self, text: str, width: float) -> tuple[float, float]:
