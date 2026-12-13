@@ -20,9 +20,10 @@ wlroots). The launcher sets COMPUTER_USE_LINUX_INDICATOR_BIN to bin/computer-use
 (this folder). The pill comes from the KDE agent's daemon, or from a terminal Pi session with
 KDE_AGENT_PILL=on (pill_bridge.py).
 
-A hover on the island shows its last steps (what the agent did and does). A click on
-the island opens the ask field under it (ask.py) with the keyboard: Enter sends, Esc hides. The island hides
-after a quiet minute (KDE_AGENT_ISLAND_HIDE_S).
+A hover on the island shows its last steps (what the agent did and does). While a run works, the line
+shows its counter ("Step 3 · 12 s") and the model's last remark (a short text before a tool call).
+A click on the island opens the ask field under it (ask.py) with the keyboard: Enter sends, Esc hides.
+The island hides after a quiet minute (KDE_AGENT_ISLAND_HIDE_S).
 
 The sockets are bound first, before Qt loads, so a sender never waits for the windows. SIGTERM,
 SIGINT and SIGHUP end the loop cleanly and remove the socket files. The Qt platform theme is
@@ -125,6 +126,8 @@ OFFSCREEN_ENV = "KDE_AGENT_OVERLAY_OFFSCREEN"
 LAYER_SHELL_MISSING = "Failed to initialize layer-shell integration"
 SIDES = ("top", "bottom", "left", "right")
 FRAME_BUSY_MS = 16
+# The rest frame. The island's counter changes once a second, so a frame at least every second shows it
+# (this is 250 ms: a new second reaches the window within a quarter second).
 FRAME_REST_MS = 250
 HOLD_POLL_MS = 40
 EXIT_CHECK_MS = 5_000
@@ -974,6 +977,8 @@ class Overlay:
                     "bold": island.bold,
                     "rows": list(island.rows),
                     "stepSerial": island.step_serial,
+                    "counter": island.counter,
+                    "remark": island.remark,
                     "answer": island.answer,
                     "closable": island.close,
                     "followup": island.followup,

@@ -243,12 +243,12 @@ class PillForEventTests(unittest.TestCase):
 
     def test_a_tool_start_acts_and_records_the_tool(self):
         messages, notes = m.pill_for_event({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "ls"}}, None, False)
-        self.assertEqual(messages, [{"kind": "status", "state": "acting"}, {"kind": "step", "text": "Listing files in this folder"}])
+        self.assertEqual(messages, [{"kind": "status", "state": "acting"}, {"kind": "step", "text": "Listing files in this folder", "tool": True}])
         self.assertEqual(notes, {"tool": "bash"})
 
     def test_paused_keeps_the_status(self):
         messages, _ = m.pill_for_event({"type": "tool_execution_start", "toolName": "bash", "args": {}}, None, True)
-        self.assertEqual(messages, [{"kind": "step", "text": "Running a command"}])
+        self.assertEqual(messages, [{"kind": "step", "text": "Running a command", "tool": True}])
 
     def test_a_tool_end_reports_done_or_failed(self):
         messages, _ = m.pill_for_event({"type": "tool_execution_end", "toolName": "read", "isError": True}, None, False)
@@ -339,3 +339,82 @@ class ToolArgsFromStartTests(unittest.TestCase):
         self.assertEqual([x for x in messages if x["kind"] == "step"], [])
         messages, _ = m.pill_for_event({"type": "tool_execution_end", "toolCallId": "zy", "toolName": "bash", "isError": True}, m.Run(question="q", source="pill"), False)
         self.assertEqual([x for x in messages if x["kind"] == "step"], [{"kind": "step", "text": "Running a command failed"}])
+
+
+class RemarkTests(unittest.TestCase):
+    """The remark: the text an assistant message writes before its tool call. Shown under the island's headline."""
+
+    def test_a_message_with_text_and_a_tool_call_is_a_remark(self):
+        message = {"role": "assistant", "content": [{"type": "text", "text": "The stream failed, I try again."}, {"type": "toolCall", "id": "t", "name": "bash", "arguments": {}}]}
+        messages, notes = m.pill_for_event({"type": "message_end", "message": message}, None, False)
+        self.assertEqual(messages, [{"kind": "remark", "text": "The stream failed, I try again."}])
+        self.assertEqual(notes, {})
+
+    def test_the_final_answer_gives_no_remark(self):
+        message = {"role": "assistant", "content": [{"type": "text", "text": "Four."}], "stopReason": "stop"}
+        self.assertEqual(m.pill_for_event({"type": "message_end", "message": message}, None, False), ([], {}))
+
+    def test_a_tool_call_with_no_text_gives_no_remark(self):
+        message = {"role": "assistant", "content": [{"type": "toolCall", "id": "t", "name": "bash", "arguments": {}}]}
+        self.assertEqual(m.pill_for_event({"type": "message_end", "message": message}, None, False), ([], {}))
+
+    def test_thinking_is_not_part_of_the_remark(self):
+        message = {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "the stream may have failed"},
+            {"type": "text", "text": "Trying again."},
+            {"type": "toolCall", "id": "t", "name": "read", "arguments": {"path": "a.txt"}},
+        ]}
+        self.assertEqual(m.remark_from_message(message), "Trying again.")
+
+    def test_a_user_or_a_broken_message_gives_no_remark(self):
+        tool = {"type": "toolCall", "id": "t", "name": "bash", "arguments": {}}
+        self.assertEqual(m.remark_from_message({"role": "user", "content": [{"type": "text", "text": "hi"}, tool]}), "")
+        self.assertEqual(m.remark_from_message({"role": "assistant", "content": "plain"}), "")
+        self.assertEqual(m.remark_from_message(None), "")
+        self.assertEqual(m.remark_from_message({"role": "assistant", "content": [{"type": "text", "text": 5}, tool]}), "")
+
+    def test_the_remark_does_not_change_the_answer(self):
+        run = m.Run(question="q", source="cli")
+        message = {"role": "assistant", "content": [{"type": "text", "text": "Trying again."}, {"type": "toolCall", "id": "t", "name": "bash", "arguments": {}}]}
+        m.pill_for_event({"type": "message_end", "message": message}, run, False)
+        self.assertEqual(run.answer, "", "the answer is the streamed text only, as before")
+
+    def test_a_tool_step_is_flagged_and_a_failure_step_is_not(self):
+        messages, _ = m.pill_for_event({"type": "tool_execution_start", "toolName": "read", "args": {"path": "/a/b.txt"}}, None, False)
+        self.assertIn({"kind": "step", "text": "Reading b.txt (a/)", "tool": True}, messages)
+        messages, _ = m.pill_for_event({"type": "tool_execution_end", "toolName": "read", "isError": True, "args": {"path": "/a/b.txt"}}, None, False)
+        self.assertEqual([x for x in messages if x["kind"] == "step"], [{"kind": "step", "text": "Reading b.txt (a/) failed"}])
+
+    def test_remark_text_keeps_the_last_line_and_the_lines_before_it_while_they_fit(self):
+        self.assertEqual(m.remark_text("Let me check.\n\n  The   log says\tit failed twice. "), "Let me check. The log says it failed twice.")
+        self.assertEqual(m.remark_text("a" * 100 + "\n" + "b" * 100), "b" * 100, "the line before would not fit: only the last one")
+        self.assertEqual(m.remark_text("   \n\t\n"), "")
+        self.assertEqual(m.remark_text(""), "")
+
+    def test_a_long_last_line_is_cut_at_a_word_with_an_ellipsis(self):
+        # 300 characters of words: the cut comes at the last space that fits, so 26 whole words and the ellipsis.
+        self.assertEqual(m.remark_text("word " * 60), "word " * 26 + "word\u2026")
+
+    def test_a_long_line_with_no_space_is_cut_in_code_points(self):
+        text = m.remark_text("x" * 300)
+        self.assertEqual(text, "x" * 139 + "\u2026")
+        emoji = m.remark_text("\U0001F642" * 150)
+        self.assertEqual(len(emoji), m.REMARK_CHARS, "counted in characters, not in UTF-16 units")
+        self.assertTrue(emoji.endswith("\u2026"))
+
+    def test_control_characters_are_dropped(self):
+        self.assertEqual(m.remark_text("Ok\x07 go on"), "Ok go on")
+
+    def test_the_shared_cases_give_the_remarks_of_pill_ts(self):
+        """test/remark-cases.json: the same rows as test/pill.test.mjs reads. Both must give the same remark."""
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test", "remark-cases.json")
+        with open(path, encoding="utf-8") as handle:
+            rows = json.load(handle)
+        self.assertGreater(len(rows), 8)
+        for row in rows:
+            self.assertEqual(m.remark_text(row["text"]), row["remark"], repr(row["text"])[:60])
+            self.assertLessEqual(len(row["remark"]), m.REMARK_CHARS)
+
+
+if __name__ == "__main__":
+    unittest.main()

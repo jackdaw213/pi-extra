@@ -10,8 +10,10 @@ upstream computer-use-linux-indicator (agent-sh/computer-use-linux, src/indicato
 Pill (the contract between Pi, the KDE agent and the overlay):
 
 - in, on $KDE_AGENT_PILL_DIR/pill.sock (default /tmp/kde-agent/pill.sock):
-  {"kind": "status" | "thinking" | "text" | "step" | "takeover" | "clear",
-   "state": ..., "text": ..., "seconds": ..., "source": ...}
+  {"kind": "status" | "thinking" | "text" | "step" | "remark" | "takeover" | "clear",
+   "state": ..., "text": ..., "seconds": ..., "source": ..., "tool": ...}
+  A "step" with "tool": true is a tool call: it counts toward the island's "Step N". Other steps do not.
+  A "remark" is the short text the model writes before a tool call (at most 200 characters on the wire).
 - out, to $KDE_AGENT_PILL_DIR/pill-events.sock: {"event": "stop" | "pause" | "resume"}
   A missing listener is not an error.
 
@@ -70,7 +72,8 @@ PILL_SOCKET_NAME = "pill.sock"
 PILL_EVENTS_SOCKET_NAME = "pill-events.sock"
 
 MAX_DATAGRAM = 16_384
-PILL_KINDS = ("status", "thinking", "text", "step", "takeover", "clear", "ask", "cards", "pip")
+PILL_KINDS = ("status", "thinking", "text", "step", "remark", "takeover", "clear", "ask", "cards", "pip")
+PILL_REMARK_CHARS = 200
 PILL_STATES = ("idle", "thinking", "acting", "paused", "done", "error", "stopped", "listening", "hearing", "transcribing")
 CARDS_STATES = ("show", "hide")
 PIP_STATES = ("play", "pause", "resume", "close", "corner", "size")
@@ -209,6 +212,8 @@ class PillMessage:
     corner: str = ""
     # A status "listening" that starts a follow-up take (the answer stays on the island).
     followup: bool = False
+    # A step that is a tool call (it counts toward the island's "Step N").
+    tool: bool = False
     # A picture-in-picture "size" message: the width in pixels (the height follows, see pip_height).
     width: int = 0
 
@@ -280,6 +285,8 @@ def parse_pill(data: bytes) -> Optional[PillMessage]:
     text = raw.get("text", "")
     if not isinstance(text, str):
         text = ""
+    if kind == "remark":
+        text = text[:PILL_REMARK_CHARS]
     source = raw.get("source", "extension")
     if not isinstance(source, str):
         source = "extension"
@@ -321,6 +328,7 @@ def parse_pill(data: bytes) -> Optional[PillMessage]:
         corner=corner,
         followup=raw.get("followup") is True,
         width=width,
+        tool=kind == "step" and raw.get("tool") is True,
     )
 
 

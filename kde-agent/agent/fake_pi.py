@@ -6,6 +6,7 @@ daemon put the operator's memory in front of it):
 
   "2+2"       text "4"
   "bash"      one bash tool call, then text
+  "remark"    a sentence and a bash tool call in one assistant message, then a tool-free answer
   "desktop"   one desktop_script call with a log line, then text
   "thinking"  a thinking delta, then text
   "error"     the assistant message ends with an error
@@ -114,6 +115,17 @@ def run(question: str, lines) -> None:
         out({"type": "tool_execution_start", "toolCallId": "k1", "toolName": "bash", "args": {"command": "kde-agent pip choose 9"}})
         out({"type": "tool_execution_end", "toolCallId": "k1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "kde-agent: no card 9 (the pill shows 5)"}]}, "isError": True})
         finish("Card nine is not there.")
+    elif question == "remark":
+        # The model writes a sentence before its tool call (a remark), then the tool runs, then the answer.
+        delta("text_delta", "The stream failed, I try again.")
+        out({"type": "message_end", "message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "the stream failed"},
+            {"type": "text", "text": "The stream failed, I try again."},
+            {"type": "toolCall", "id": "r1", "name": "bash", "arguments": {"command": "ls /tmp/x"}},
+        ], "stopReason": "toolUse"}})
+        out({"type": "tool_execution_start", "toolCallId": "r1", "toolName": "bash", "args": {"command": "ls /tmp/x"}})
+        out({"type": "tool_execution_end", "toolCallId": "r1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "3 files"}]}, "isError": False})
+        finish("Second try worked.")
     elif question == "desktop":
         out({"type": "tool_execution_start", "toolCallId": "t2", "toolName": "desktop_script", "args": {"windows": ["KCalc"], "code": "x"}})
         result = "ok (12 ms)\nvalue: 1\nlogs:\nstep one\nstep two"

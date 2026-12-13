@@ -264,7 +264,7 @@ def render_all(outdir: str) -> list[str]:
     try:
         scene.send_pill({"kind": "status", "state": "thinking", "source": "agent"})
         scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
-        scene.send_pill({"kind": "step", "text": "Searching videos for nether portal", "source": "agent"})
+        scene.send_pill({"kind": "step", "text": "Searching videos for nether portal", "tool": True, "source": "agent"})
         scene.settle_island()
         island_picture(scene, "01-island-line")
     finally:
@@ -274,7 +274,7 @@ def render_all(outdir: str) -> list[str]:
     scene = Scene()
     try:
         scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
-        scene.send_pill({"kind": "step", "text": "Create folder folder4", "source": "agent"})
+        scene.send_pill({"kind": "step", "text": "Create folder folder4", "tool": True, "source": "agent"})
         scene.send_pill({"kind": "takeover", "seconds": 4, "source": "takeover"})
         scene.settle_island()
         island_picture(scene, "02-island-paused")
@@ -286,7 +286,7 @@ def render_all(outdir: str) -> list[str]:
     try:
         scene.send_pill({"kind": "status", "state": "acting", "source": "agent"})
         for text in ("Open Dolphin", "Create folder folder4", "Open the folder", "Searching videos for nether portal"):
-            scene.send_pill({"kind": "step", "text": text, "source": "agent"})
+            scene.send_pill({"kind": "step", "text": text, "tool": True, "source": "agent"})
         scene.settle_island()
         scene.overlay.island_hover(True)
         scene.advance(1.0)
@@ -356,6 +356,100 @@ def render_all(outdir: str) -> list[str]:
         scene.send_pill({"kind": "status", "state": "error", "text": "The model returned an error: quota exceeded", "source": "agent"})
         scene.settle_island()
         island_picture(scene, "09-island-error")
+    finally:
+        scene.close()
+
+    def settle_line(scene: Scene) -> None:
+        """The line without a hover, the shape settled. The fake clock moves only a little (0.2 s), so a counter
+        read at a chosen time keeps its second."""
+        scene.overlay.island_hover(False)
+        scene.advance(0.2, step=0.05)
+        scene.pump(0.45)
+
+    def pill(scene: Scene, kind: str, **fields) -> None:
+        scene.send_pill({"kind": kind, "source": "agent", **fields})
+
+    # 13. the counter: "Step 3 · 12 s", twelve seconds into the run, after three tool steps.
+    scene = Scene()
+    try:
+        pill(scene, "status", state="thinking")
+        for text in ("Open Dolphin", "Create folder folder4", "Searching videos for nether portal"):
+            scene.advance(3.0, step=0.05)
+            pill(scene, "status", state="acting")
+            pill(scene, "step", text=text, tool=True)
+        scene.advance(3.5, step=0.05)  # 12.5 s after the run started (the steps came at 3, 6 and 9 s)
+        settle_line(scene)
+        island_picture(scene, "13-island-counter")
+    finally:
+        scene.close()
+
+    # 14. the remark: the model's sentence before its tool call, one dim line under the headline (the line is taller).
+    scene = Scene()
+    try:
+        pill(scene, "status", state="thinking")
+        pill(scene, "remark", text="The stream failed, I try again.")
+        pill(scene, "status", state="acting")
+        scene.advance(4.0, step=0.05)
+        pill(scene, "step", text="Reading notes.txt (a/)", tool=True)
+        scene.advance(0.5, step=0.05)  # 4.5 s after the run started: "Step 1 · 4 s"
+        settle_line(scene)
+        island_picture(scene, "14-island-remark")
+    finally:
+        scene.close()
+
+    # 15. the remark in the hover view: the remark, the last four steps (the newest at the bottom), the buttons.
+    scene = Scene()
+    try:
+        pill(scene, "status", state="thinking")
+        for text in ("Open Dolphin", "Create folder folder4", "Open the folder"):
+            scene.advance(2.0, step=0.05)
+            pill(scene, "status", state="acting")
+            pill(scene, "step", text=text, tool=True)
+        scene.advance(2.0, step=0.05)
+        pill(scene, "status", state="thinking")
+        pill(scene, "remark", text="Four steps should do it. I search for the guide next.")
+        scene.advance(2.0, step=0.05)
+        pill(scene, "status", state="acting")
+        pill(scene, "step", text="Searching videos for nether portal", tool=True)
+        scene.advance(0.5, step=0.05)
+        scene.overlay.island_hover(True)
+        scene.advance(1.0, step=0.05)
+        scene.pump(0.45)
+        island_picture(scene, "15-island-remark-expanded")
+    finally:
+        scene.close()
+
+    # 16. a long label with the counter: the label is cut at the counter's left edge; the counter is whole.
+    # Twelve tool steps and 65 s: "Step 12 · 1 m 05 s".
+    scene = Scene()
+    try:
+        pill(scene, "status", state="thinking")
+        for number in range(11):
+            scene.advance(5.0, step=0.05)
+            pill(scene, "status", state="acting")
+            pill(scene, "step", text=f"Reading chapter {number + 1} of the guide", tool=True)
+        scene.advance(10.0, step=0.05)  # the twelfth step comes at 65 s
+        label = "Copying the monthly report folder to the backup disk on the NAS"[:60]  # a label is at most 60
+        pill(scene, "status", state="acting")
+        pill(scene, "step", text=label, tool=True)
+        scene.advance(0.5, step=0.05)  # 65.5 s after the run started
+        settle_line(scene)
+        island_picture(scene, "16-island-counter-cut-label")
+    finally:
+        scene.close()
+
+    # 17. a long remark: one line, elided at the right, under a short step.
+    scene = Scene()
+    try:
+        pill(scene, "status", state="thinking")
+        remark = "I could not find the file in the first folder, so I now look in the second folder with the old exports."
+        assert len(remark) <= 140, len(remark)  # the daemon sends at most 140 characters
+        pill(scene, "remark", text=remark)
+        pill(scene, "status", state="acting")
+        pill(scene, "step", text="Listing files in exports/", tool=True)
+        scene.advance(1.0, step=0.05)
+        settle_line(scene)
+        island_picture(scene, "17-island-remark-elided")
     finally:
         scene.close()
     return written

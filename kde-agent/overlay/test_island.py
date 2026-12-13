@@ -27,12 +27,15 @@ from scene import (
     ISLAND_FOLLOW_WORD,
     ISLAND_HIDE_ENV,
     ISLAND_HIDE_S,
+    ISLAND_REMARK_H,
     ISLAND_ROW_H,
     ISLAND_SHAPE_S,
     LINE,
     PILL_STALE,
     Island,
     Shape,
+    counter_text,
+    elapsed_text,
     estimate_measure,
     hide_seconds,
     rounded_outline,
@@ -803,6 +806,215 @@ class MeasureTests(unittest.TestCase):
         width, height = estimate_measure("Four.", 860.0)
         self.assertAlmostEqual(width, 5 * 9.0)
         self.assertAlmostEqual(height, 22.0)
+
+
+
+class CounterTextTests(unittest.TestCase):
+    """The counter's text: the time in whole seconds, minutes from one minute on, the step part from the first tool step."""
+
+    def test_the_time_is_whole_seconds_then_minutes_and_seconds(self) -> None:
+        self.assertEqual(elapsed_text(0), "0 s")
+        self.assertEqual(elapsed_text(0.9), "0 s")
+        self.assertEqual(elapsed_text(12.4), "12 s")
+        self.assertEqual(elapsed_text(59.9), "59 s")
+        self.assertEqual(elapsed_text(60), "1 m 00 s")
+        self.assertEqual(elapsed_text(65.2), "1 m 05 s")
+        self.assertEqual(elapsed_text(125.7), "2 m 05 s")
+        self.assertEqual(elapsed_text(-3), "0 s", "a clock that runs backwards shows zero")
+
+    def test_the_step_part_comes_from_the_first_tool_step(self) -> None:
+        self.assertEqual(counter_text(0, 12), "12 s", "before the first tool step: the time only")
+        self.assertEqual(counter_text(3, 12), "Step 3 \u00b7 12 s")
+        self.assertEqual(counter_text(12, 65), "Step 12 \u00b7 1 m 05 s")
+
+
+class CounterTests(IslandTestCase):
+    """The line's counter while a run works: "Step N · time", counted from the run's start."""
+
+    def counter(self) -> str:
+        return self.frame().counter
+
+    def test_a_run_shows_the_time_then_the_steps_it_has_taken(self) -> None:
+        self.status("thinking")
+        self.run_frames(0.5)
+        self.assertEqual(self.counter(), "0 s", "before the first tool step only the time")
+        self.run_frames(0.6)
+        self.status("acting")
+        self.send("step", text="Open Dolphin", tool=True)
+        self.run_frames(0.4)
+        self.assertEqual(self.counter(), "Step 1 · 1 s")
+
+    def test_only_tool_steps_are_counted(self) -> None:
+        self.status("acting")
+        self.send("step", text="Open Dolphin", tool=True)
+        self.send("step", text="Reading a file failed")  # a failed tool's step, or a note: not a tool call
+        self.send("step", text="Still working. Click Stop to cancel.")
+        self.send("step", text="Open Dolphin", tool=True)
+        self.assertEqual(self.counter(), "Step 2 · 0 s")
+
+    def test_the_counter_moves_once_a_second(self) -> None:
+        self.status("thinking")
+        self.run_frames(1.05)
+        self.assertEqual(self.counter(), "1 s")
+        self.run_frames(1.0)
+        self.assertEqual(self.counter(), "2 s")
+        self.run_frames(58.0)
+        self.assertEqual(self.counter(), "1 m 00 s")
+
+    def test_the_counter_is_there_while_thinking_acting_and_paused(self) -> None:
+        for state in ("thinking", "acting", "paused"):
+            self.status(state)
+            self.assertNotEqual(self.counter(), "", state)
+        self.status("acting")
+        self.send("takeover", seconds=4)
+        self.assertIn("Paused", self.frame().headline)
+        self.assertNotEqual(self.counter(), "", "a takeover countdown is a paused run")
+
+    def test_it_is_not_there_for_a_take_an_idle_line_or_an_answer(self) -> None:
+        for state in ("listening", "hearing", "transcribing"):
+            self.status(state)
+            self.assertEqual(self.counter(), "", state)
+        self.status("thinking")
+        self.send("text", text="Four.")
+        self.status("done")
+        self.assertEqual(self.island._mode(), ANSWER)
+        self.assertEqual(self.frame().counter, "", "the answer has no counter")
+        self.island.close_answer()
+        self.assertEqual(self.island._mode(), IDLE)
+        self.assertEqual(self.frame().counter, "")
+
+    def test_the_hover_view_has_the_counter_too(self) -> None:
+        self.status("acting")
+        self.send("step", text="one", tool=True)
+        self.island.set_hover(True, self.clock.now)
+        self.run_frames(ISLAND_SHAPE_S + 0.05)
+        frame = self.frame()
+        self.assertTrue(frame.expanded)
+        self.assertEqual(frame.counter, "Step 1 \u00b7 0 s")
+
+    def test_a_new_run_starts_the_count_and_the_clock_again(self) -> None:
+        self.status("thinking")
+        self.send("step", text="one", tool=True)
+        self.send("step", text="two", tool=True)
+        self.run_frames(7.5)
+        self.assertEqual(self.counter(), "Step 2 \u00b7 7 s")
+        self.send("clear")
+        self.status("thinking")
+        self.assertEqual(self.counter(), "0 s")
+        self.send("step", text="three", tool=True)
+        self.assertEqual(self.counter(), "Step 1 \u00b7 0 s")
+
+    def test_a_new_run_after_an_answer_starts_at_zero_even_without_a_clear(self) -> None:
+        self.status("thinking")
+        self.send("step", text="one", tool=True)
+        self.run_frames(3.0)
+        self.status("done")
+        self.run_frames(1.0)
+        self.status("thinking")
+        self.run_frames(0.2)
+        self.assertEqual(self.counter(), "0 s")
+
+    def test_a_stale_run_shows_no_counter(self) -> None:
+        self.status("acting")
+        self.run_frames(PILL_STALE + 1.0)
+        self.assertEqual(self.island.status, "idle")
+        self.assertEqual(self.island._counter(self.clock.now), "", "a Pi that died mid-turn does not count on")
+
+    def test_the_counter_of_a_run_is_kept_while_the_island_is_hovered(self) -> None:
+        self.status("thinking")
+        self.island.set_hover(True, self.clock.now)
+        self.run_frames(3.05)
+        frame = self.frame()
+        self.assertTrue(frame.expanded)
+        self.assertEqual(frame.counter, "3 s")
+
+
+class RemarkTests(IslandTestCase):
+    """The model's short text before a tool call: one dim line under the headline, LINE mode only."""
+
+    TEXT = "The stream failed, I try again."
+
+    def test_a_remark_is_a_second_line_that_grows_the_line_by_one_line(self) -> None:
+        self.status("acting")
+        self.send("step", text="Open Dolphin", tool=True)
+        self.send("remark", text=self.TEXT)
+        self.run_frames(FADE_IN + ISLAND_SHAPE_S + 0.05)
+        frame = self.frame()
+        self.assertEqual(frame.mode, LINE)
+        self.assertEqual(frame.remark, self.TEXT)
+        self.assertEqual(frame.headline, "Open Dolphin", "the headline is still the current action")
+        self.assertAlmostEqual(frame.target_h, ISLAND_LINE_H + ISLAND_REMARK_H)
+        self.assertEqual(frame.target_w, ISLAND_LINE_W)
+
+    def test_the_latest_remark_replaces_the_one_before(self) -> None:
+        self.status("acting")
+        self.send("remark", text="First try.")
+        self.send("remark", text="Second try.")
+        self.assertEqual(self.frame().remark, "Second try.")
+
+    def test_a_remark_is_cleaned_and_an_empty_one_changes_nothing(self) -> None:
+        self.status("acting")
+        self.send("remark", text="  The log\n\n  says   it failed. ")
+        self.assertEqual(self.frame().remark, "The log says it failed.")
+        self.send("remark", text="   ")
+        self.assertEqual(self.frame().remark, "The log says it failed.", "an empty remark keeps the last one")
+
+    def test_the_remark_is_not_shown_in_the_answer_or_the_idle_line(self) -> None:
+        self.status("thinking")
+        self.send("remark", text=self.TEXT)
+        self.send("text", text="Four.")
+        self.status("done")
+        self.assertEqual(self.island._mode(), ANSWER)
+        self.assertEqual(self.frame().remark, "")
+        self.island.close_answer()
+        self.assertEqual(self.island._mode(), IDLE)
+        self.assertEqual(self.frame().remark, "")
+
+    def test_a_clear_removes_the_remark(self) -> None:
+        self.status("acting")
+        self.send("remark", text=self.TEXT)
+        self.send("clear")
+        self.assertEqual(self.island.remark, "")
+        self.status("thinking")
+        self.assertEqual(self.frame().remark, "")
+
+    def test_a_new_run_removes_the_remark_of_the_last_one(self) -> None:
+        self.status("thinking")
+        self.send("remark", text=self.TEXT)
+        self.send("text", text="Four.")
+        self.status("done")
+        self.run_frames(0.1)
+        self.status("thinking")  # a new run without a clear
+        self.run_frames(0.1)
+        self.assertEqual(self.frame().remark, "")
+        self.assertEqual(self.frame().target_h, ISLAND_LINE_H)
+
+    def test_the_expanded_line_shows_the_remark_above_the_last_steps(self) -> None:
+        self.status("acting")
+        for name in ("one", "two", "three", "four", "five"):
+            self.send("step", text=name, tool=True)
+        self.send("remark", text=self.TEXT)
+        self.island.set_hover(True, self.clock.now)
+        self.run_frames(ISLAND_SHAPE_S + 0.05)
+        frame = self.frame()
+        self.assertTrue(frame.expanded)
+        self.assertEqual(frame.remark, self.TEXT)
+        self.assertEqual(frame.rows, ["two", "three", "four", "five"])
+        expanded_h = ISLAND_LINE_H + ISLAND_REMARK_H + ISLAND_LIST_ROWS * ISLAND_ROW_H + 10
+        self.assertAlmostEqual(frame.target_h, expanded_h)
+
+    def test_a_remark_is_activity_so_the_idle_timer_waits(self) -> None:
+        self.status("done")  # no answer: the idle line
+        self.run_frames(0.1)
+        self.clock.advance(59.0)
+        self.send("remark", text=self.TEXT)
+        self.run_frames(2.0)
+        self.assertFalse(self.island.hidden, "a remark is a message: the island stays")
+
+    def test_the_wire_accepts_a_remark_and_the_tool_flag(self) -> None:
+        self.assertEqual(parse_pill(json.dumps({"kind": "remark", "text": "Again."}).encode()).text, "Again.")
+        self.assertIs(parse_pill(json.dumps({"kind": "step", "text": "x", "tool": True}).encode()).tool, True)
+        self.assertIs(parse_pill(json.dumps({"kind": "step", "text": "x"}).encode()).tool, False)
 
 
 if __name__ == "__main__":

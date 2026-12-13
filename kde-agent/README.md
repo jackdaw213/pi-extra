@@ -732,9 +732,18 @@ follows what it shows. `scene.py` (`Island`) decides the state and the size; `qm
 - **Line** (640 x 36 px): the current action in bold, with an accent dot. Before the first step it
   says "Thinking…", then "Working…" while a tool runs. Paused: an amber dot, "Paused" or the
   countdown "Paused — resuming in N s".
-- **Hover on the line** (expands): the state word, the last four steps (100, 60, 35 and 15 % from the
-  newest at the bottom; a new step slides the list up in 200 ms), and two icon buttons: play/pause (a
-  single toggle: pause while the agent runs, play while paused) and stop (a square).
+- **Counter** (on the right of the line, dim): "Step N · 12 s" while a run works (thinking, acting or
+  paused). N is the number of tool steps in this run. The time counts from the start of the run. Before
+  the first tool step the counter shows only the time: "12 s". From one minute on: "1 m 05 s". The counter
+  updates each second. The label is cut before the counter, never the counter. A take shows no counter.
+- **Remark** (a dim second line under the headline, elided at the right): the model's latest short text
+  before a tool call (see "Remarks" below). The line grows by one line while a remark shows. The remark
+  shows in the line and in the hover view only, not in the answer or the idle line. A new run or a clear
+  removes the remark.
+- **Hover on the line** (expands): the state word, the remark (if there is one), the last four steps (100,
+  60, 35 and 15 % from the newest at the bottom; a new step slides the list up in 200 ms), and two icon
+  buttons: play/pause (a single toggle: pause while the agent runs, play while paused) and stop (a square).
+  The counter stays on the right of the header.
 - **Answer** (after the agent is done): the question as the title, a close mark (✕), and the text.
   It is as wide as its text, up to 900 px, and as tall as its text, up to 35 % of the screen height
   (504 px on a 1440 px screen); longer text scrolls inside. It closes after 8 s plus 1 s per line (at
@@ -802,9 +811,28 @@ a label.
 `test/tool-labels.json` holds the shared cases. `test/pill.test.mjs` and `agent/test_mapping.py`
 both read it, so the two rule sets stay the same.
 
+Each tool step is sent with `"tool": true`. The island counts these steps for "Step N". A step from a
+failed tool, or a note from the daemon, has no flag, so it is not counted.
+
+#### Remarks
+
+A remark is the text that the model writes before it calls a tool. For example: "The stream failed, I
+try again." `mapping.py` (the KDE agent) and `pill.ts` (the terminal Pi) send it when the assistant
+message ends. The rules are the same in both:
+
+- Only a message with text and at least one tool call gives a remark. The final answer has no tool
+  call, so it gives no remark. It waits for done, as before. The thinking gives no remark.
+- The remark is the last non-empty line. The lines before it are added while the whole text fits in
+  140 characters. Whitespace is collapsed.
+- A last line longer than 140 characters is cut at a word. The text ends with "…".
+
+`test/remark-cases.json` holds the shared cases. `test/pill.test.mjs` and `agent/test_mapping.py` both read it.
+
 Messages (JSON datagrams to `$KDE_AGENT_PILL_DIR/pill.sock`, default `/tmp/kde-agent`, mode 0700):
 `{"kind": "status", "state": ...}`, `{"kind": "step", "text": ...}` (an action label; `step` from inside
-a running script works the same), `{"kind": "text", "text": ...}` (collected, not shown until done),
+a running script works the same; `"tool": true` marks a tool call, which counts toward "Step N"),
+`{"kind": "remark", "text": ...}` (the model's short text before a tool call, at most 200 characters; the
+line shows the latest one, see "Remarks"), `{"kind": "text", "text": ...}` (collected, not shown until done),
 `{"kind": "takeover", "seconds": N}` (0 ends it), `{"kind": "clear"}`, and `{"kind": "ask", ...}` for the
 question's title. `{"kind": "thinking"}` is accepted and ignored. The clicks go back as
 `{"event": "stop" | "pause" | "resume"}` to `pill-events.sock`. With no listener the click is dropped.
@@ -858,8 +886,10 @@ the idle line. The KDE agent's field sends `ask` and `ask_hide` to the daemon (s
 
 - `pill.ts` maps Pi's events to island messages. `agent_start` clears the island and shows thinking.
   Thinking is not shown; text deltas are collected and shown when the run is done. `tool_execution_start`
-  gives acting and the tool's action label (`toolLabel`), and a failed `tool_execution_end` a step line
-  (`failureStep`). `agent_settled` gives done, or stopped when the run was aborted.
+  gives acting and the tool's action label (`toolLabel`), with `tool: true` for the counter. A failed
+  `tool_execution_end` gives a step line (`failureStep`). `message_end` of an assistant message with text
+  and a tool call gives a remark (`remarkFromMessage`, `remarkText`; see "Remarks"). `agent_settled` gives
+  done, or stopped when the run was aborted.
 - Stop aborts the turn (`ctx.abort()`) and restarts the desktop REPL. Pause sets the operator
   pause: `desktop_script` refuses new runs with `PAUSED_MESSAGE` until Resume, and the flag file
   `/tmp/kde-agent/pause` makes a running script wait before its next input.
@@ -914,7 +944,9 @@ the idle line. The KDE agent's field sends `ask` and `ask_hide` to the daemon (s
   session check is forced (the tests use a fake library, see `test_blur.py`).
 - `python3 overlay/shots.py OUTDIR` renders the review scenes to PNG offscreen (cursor, glide,
   ripple, keycaps, typing line, edge halo, the island's line, paused line, expanded steps, short and
-  capped answers with scroll, idle line and its hover, error, the buttons).
+  capped answers with scroll, idle line and its hover, error, the buttons). The island scenes 13 to 17
+  are the counter ("Step 3 · 12 s"), the remark under the line, the hover view with a remark, a long label
+  with the counter ("Step 12 · 1 m 05 s"), and a long remark that is elided.
 - Pause holds a running script before its next input. Only Stop ends it.
 - `~/.cache/kde-agent/bin/computer-use-linux` is shared by all checkouts. The extension that
   loads last writes it.
@@ -923,18 +955,19 @@ the idle line. The KDE agent's field sends `ask` and `ask_hide` to the daemon (s
 
 ### Tests
 
-From this folder, `npm test` runs `test/pill.test.mjs` (the labels and the clicks), the launcher tests,
+From this folder, `npm test` runs `test/pill.test.mjs` (the labels, the clicks, the remarks), the launcher tests,
 and `python3 -m unittest discover -s overlay`. The Python tests cover the protocol, the capture
 handshake, the animation state, the sprite (`test_sprite.py`), the environment rules and the socket
 files (`test_environment.py`), the island's state machine and geometry (`test_island.py`: the lines, the
-answer, the hold, the cap, the animation, the outlines), the blur helper with a fake library
-(`test_blur.py`), the ask field (`test_ask.py`), the top panel's thickness and the island's offset
-from temporary config files (`test_panel.py`), the overlay in-process on the offscreen Qt platform
-(`test_qt.py`, `test_ask_qt.py`: the steady opacity, the sprite, the island's windows, the bridge calls,
-the buttons, the mask and the blur re-applied on each shape change, the offset under the panel, the
-glow gap and the stacking), and the processes (the command
-line, one instance, the capture reply over a real socket, startup datagrams, SIGTERM cleanup, the
-wrapper's environment, the bridge). They run in temporary directories and never touch a live overlay.
+counter and its text, the run's clock, the remark, the answer, the hold, the cap, the animation, the
+outlines), the blur helper with a fake library (`test_blur.py`), the ask field (`test_ask.py`), the top
+panel's thickness and the island's offset from temporary config files (`test_panel.py`), the overlay
+in-process on the offscreen Qt platform (`test_qt.py`, `test_ask_qt.py`: the steady opacity, the counter
+and the remark in the window, the counter's update each second, the sprite, the island's windows, the
+bridge calls, the buttons, the mask and the blur re-applied on each shape change, the offset under the
+panel, the glow gap and the stacking), and the processes (the command line, one instance, the capture reply
+over a real socket, startup datagrams, SIGTERM cleanup, the wrapper's environment, the bridge). They run in
+temporary directories and never touch a live overlay.
 
 ## KDE agent: a desktop Pi with an ask field
 
@@ -1175,10 +1208,12 @@ Answers from the live run: "What is 2+2? Answer in one word." gave `Four` with n
 
 ### Tests
 
-`agent/`: `test_mapping.py` (events to pill messages, and the label tables), `test_pi_command.py` (the command line, the
+`agent/`: `test_mapping.py` (events to pill messages, the label tables, the remark rules and their shared cases),
+`test_pi_command.py` (the command line, the
 override, the session folder), `test_conversations.py` (the new-conversation phrase, the session files,
 the name match, the terminal command), `test_agentd.py` (the daemon with `fake_pi.py` and real sockets:
-sessions, resume, terminal, the phrase, the pause), `test_cli.py` (the CLI starts a real daemon process).
+sessions, resume, terminal, the phrase, the pause, a remark before a tool call), `test_cli.py` (the CLI starts a
+real daemon process).
 `overlay/test_ask.py` and `test_ask_qt.py` (the panel, offscreen Qt). `test/agent-mode.test.mjs` (no
 bridge in agent mode). `test/session-name.test.mjs` (the naming over RPC). None of them reaches the desktop,
 the model or a terminal window.

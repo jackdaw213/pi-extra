@@ -17,7 +17,7 @@ register("./hooks.mjs", import.meta.url);
 const PAUSE_DIR = mkdtempSync(join(tmpdir(), "gc-pill-pause-"));
 process.env.KDE_AGENT_STATE_DIR = PAUSE_DIR;
 const pill = await import("../pill.ts");
-const { PillClient, clipText, parsePillEvent, registerPill, shapeMessage, toolLabel, bashLabel, failureStep, isChildSession, PILL_OWNER_KEY, PILL_STEP_CHARS, PILL_TEXT_CHARS, LABEL_CHARS } = pill;
+const { PillClient, clipText, parsePillEvent, registerPill, shapeMessage, toolLabel, bashLabel, failureStep, isChildSession, PILL_OWNER_KEY, PILL_STEP_CHARS, PILL_TEXT_CHARS, LABEL_CHARS, REMARK_CHARS, remarkText, remarkFromMessage } = pill;
 const desktop = await import("../desktop-script.ts");
 const { Type } = await import("./typebox-stub.mjs");
 
@@ -635,6 +635,65 @@ describe("the pill is off by default in a terminal session (KDE_AGENT_PILL)", ()
 		await pi.emit("agent_start", {}, sessionCtx("terminal"));
 		assert.equal(children.length, 1);
 		assert.equal(sentLines(children).at(0).kind, "clear");
+		controller.dispose();
+	});
+});
+
+describe("the remark and the tool flag (the same rules as agent/mapping.py)", () => {
+	test("the shared cases (test/remark-cases.json) give the same remarks as agent/mapping.py", () => {
+		const rows = JSON.parse(readFileSync(join(HERE, "remark-cases.json"), "utf8"));
+		assert.ok(rows.length > 8);
+		for (const row of rows) {
+			assert.equal(remarkText(row.text), row.remark, JSON.stringify(row.text).slice(0, 60));
+		}
+	});
+
+	test("a remark is at most REMARK_CHARS characters, counted in code points", () => {
+		assert.equal(REMARK_CHARS, 140);
+		assert.equal(Array.from(remarkText("\u{1F642}".repeat(150))).length, 140);
+		assert.equal(Array.from(remarkText("x".repeat(300))).length, 140);
+		assert.ok(remarkText("word ".repeat(60)).endsWith("\u2026"));
+	});
+
+	test("a message gives a remark only when it has text and a tool call", () => {
+		const tool = { type: "toolCall", id: "t", name: "bash", arguments: {} };
+		assert.equal(remarkFromMessage({ role: "assistant", content: [{ type: "text", text: "The stream failed." }, tool] }), "The stream failed.");
+		assert.equal(remarkFromMessage({ role: "assistant", content: [{ type: "text", text: "Four." }] }), "", "the final answer has no tool call");
+		assert.equal(remarkFromMessage({ role: "assistant", content: [tool] }), "", "a tool call with no text");
+		assert.equal(remarkFromMessage({ role: "user", content: [{ type: "text", text: "hi" }, tool] }), "");
+		assert.equal(remarkFromMessage({ role: "assistant", content: [{ type: "thinking", thinking: "hmm" }, { type: "text", text: "Again." }, tool] }), "Again.", "thinking is not in it");
+		assert.equal(remarkFromMessage(null), "");
+		assert.equal(remarkFromMessage({ role: "assistant", content: "plain" }), "");
+	});
+
+	test("only a tool step is flagged; the flag survives the shaping, a plain step has none", () => {
+		assert.deepEqual(shapeMessage({ kind: "step", text: "Open Dolphin", tool: true }), { kind: "step", text: "Open Dolphin", tool: true, source: "extension" });
+		assert.deepEqual(shapeMessage({ kind: "step", text: "Open Dolphin" }), { kind: "step", text: "Open Dolphin", source: "extension" });
+		assert.deepEqual(shapeMessage({ kind: "remark", text: "Again." }), { kind: "remark", text: "Again.", source: "extension" });
+	});
+
+	test("a turn sends the remark before the tool step, and the final answer sends none", async () => {
+		const { pi, children, ctx, controller } = controllerFixture();
+		await pi.emit("agent_start", {}, ctx);
+		await pi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "The stream failed, I try again." }, { type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls x" } }] } }, ctx);
+		await pi.emit("tool_execution_start", { toolName: "bash", args: { command: "ls x" }, toolCallId: "c1" });
+		await pi.emit("tool_execution_end", { toolName: "bash", isError: false, toolCallId: "c1" });
+		await pi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Second try worked." }] } }, ctx);
+		await pi.emit("agent_settled", { aborted: false }, ctx);
+		const lines = sentLines(children);
+		const remarks = lines.filter((l) => l.kind === "remark");
+		assert.deepEqual(remarks.map((l) => l.text), ["The stream failed, I try again."]);
+		const step = lines.find((l) => l.kind === "step");
+		assert.equal(step.text, "Listing files in x");
+		assert.equal(step.tool, true, "the tool step is flagged");
+		assert.ok(lines.indexOf(remarks[0]) < lines.indexOf(step), "the remark comes first");
+		controller.dispose();
+	});
+
+	test("with the overlay off, a message end sends nothing", async () => {
+		const { pi, children, ctx, controller } = controllerFixture({ enabled: false });
+		await pi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "x" }, { type: "toolCall", id: "c" }] } }, ctx);
+		assert.equal(children.length, 0);
 		controller.dispose();
 	});
 });

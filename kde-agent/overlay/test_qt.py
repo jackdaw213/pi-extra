@@ -453,6 +453,53 @@ class OverlayQtTest(unittest.TestCase):
         self.assertTrue(wait_for(self.app, lambda: window.property("mode") == "idle", 2.0))
         self.assertEqual(window.property("headline"), "What is 2+2?", "the idle line keeps the title")
 
+    def test_the_counter_and_the_remark_reach_the_island_window(self) -> None:
+        window = self.start_island(
+            {"kind": "status", "state": "acting"},
+            {"kind": "step", "text": "Open Dolphin", "tool": True},
+            {"kind": "remark", "text": "The stream failed, I try again."},
+        )
+        self.assertEqual(window.property("remark"), "The stream failed, I try again.")
+        self.assertTrue(wait_for(self.app, lambda: window.property("counter").startswith("Step 1 \u00b7 "), 2.0))
+        counter = self.qml_item(window, "islandCounter")
+        headline = self.qml_item(window, "islandHeadline")
+        remark = self.qml_item(window, "islandRemark")
+        self.assertTrue(counter.property("visible"))
+        self.assertTrue(remark.property("visible"))
+        self.assertLessEqual(headline.property("x") + headline.property("width"), counter.property("x"), "the label is cut before the counter")
+        self.assertLessEqual(counter.property("x") + counter.property("width"), 640 - 16 + 0.5, "the counter sits inside the line, at its right")
+        self.assertTrue(wait_for(self.app, lambda: abs(window.property("shapeH") - 60) < 1, 2.0), "the line grows by one line for the remark")
+
+    def test_the_counter_reaches_the_window_once_a_second(self) -> None:
+        window = self.start_island({"kind": "status", "state": "thinking"})
+        self.assertTrue(wait_for(self.app, lambda: window.property("counter") == "1 s", 3.0), "the frame loop shows each new second")
+
+    def test_the_remark_is_not_shown_in_the_answer(self) -> None:
+        window = self.start_island(
+            {"kind": "status", "state": "thinking"},
+            {"kind": "remark", "text": "Trying again."},
+            {"kind": "text", "text": "Four."},
+            {"kind": "status", "state": "done"},
+        )
+        self.assertTrue(wait_for(self.app, lambda: window.property("mode") == "answer", 2.0))
+        self.assertEqual(window.property("remark"), "")
+        self.assertFalse(self.qml_item(window, "islandCounter").property("visible"), "the answer has no counter")
+
+    def test_hover_shows_the_remark_above_the_last_steps(self) -> None:
+        window = self.start_island(
+            {"kind": "status", "state": "acting"},
+            {"kind": "step", "text": "one", "tool": True},
+            {"kind": "remark", "text": "Trying again."},
+        )
+        steps = self.qml_item(window, "islandSteps")
+        self.assertEqual(steps.property("y"), 36 + 24, "the steps start under the remark line, which shows before any hover")
+        self.overlay.bridge.qobject.islandHover(True)
+        self.overlay.render()
+        self.assertTrue(wait_for(self.app, lambda: window.property("expanded") is True, 2.0))
+        self.assertTrue(wait_for(self.app, lambda: abs(window.property("shapeH") - (36 + 24 + 4 * 24 + 10)) < 1, 2.0))
+        self.assertEqual(steps.property("y"), 36 + 24, "the steps start under the remark")
+        self.assertEqual(self.qml_item(window, "islandRemark").property("visible"), True)
+
     def test_a_follow_up_shows_its_line_under_the_answer_until_the_take_ends(self) -> None:
         window = self.start_island(
             {"kind": "status", "state": "thinking"},

@@ -1,8 +1,9 @@
 /**
  * The status pill: what Pi reports to the overlay's pill, and the clicks that come back.
  *
- * Pi side (registerPill): the turn starts and ends, thinking and text deltas, tool steps, the
- * desktop_script log lines (via desktop-script.ts hooks). The pill shows them (overlay/pill.qml).
+ * Pi side (registerPill): the turn starts and ends, thinking and text deltas, tool steps (counted on the
+ * island), the remark (the text an assistant message writes before its tool calls), the desktop_script log
+ * lines (via desktop-script.ts hooks). The island shows them (overlay/qml/Island.qml).
  *
  * Overlay side: overlay/pill_bridge.py runs as a child process. Node has no unix datagram
  * sockets, so the bridge owns the two sockets: JSON lines in (messages), JSON lines out (clicks).
@@ -44,7 +45,7 @@ const PILL_EVENTS = ["stop", "pause", "resume"] as const;
 
 export type PillEvent = (typeof PILL_EVENTS)[number];
 export type PillState = "idle" | "thinking" | "acting" | "paused" | "done" | "error" | "stopped";
-export type PillKind = "status" | "thinking" | "text" | "step" | "takeover" | "clear";
+export type PillKind = "status" | "thinking" | "text" | "step" | "remark" | "takeover" | "clear";
 
 /** One message for the pill (the contract is in overlay/protocol.py). */
 export interface PillMessage {
@@ -53,6 +54,8 @@ export interface PillMessage {
 	text?: string;
 	seconds?: number;
 	source?: string;
+	/** A step that is a tool call: the island counts it ("Step N"). */
+	tool?: boolean;
 }
 
 /** The last `max` characters (code points) of a text, without carriage returns or control characters. */
@@ -66,6 +69,7 @@ export function clipText(text: string, max: number): string {
 export function shapeMessage(message: PillMessage): PillMessage {
 	const shaped: PillMessage = { kind: message.kind, source: "extension" };
 	if (message.state !== undefined) shaped.state = message.state;
+	if (message.tool === true) shaped.tool = true;
 	if (message.text !== undefined) {
 		const short = message.kind === "step" || message.kind === "status";
 		shaped.text = clipText(message.text, short ? PILL_STEP_CHARS : PILL_TEXT_CHARS);
@@ -93,6 +97,8 @@ export function parsePillEvent(line: string): PillEvent | null {
 
 /** Labels are at most this many characters: the head of the text is what reads. */
 export const LABEL_CHARS = 60;
+/** A remark is at most this many characters, with "…" when it is cut (agent/mapping.py REMARK_CHARS). */
+export const REMARK_CHARS = 140;
 const RESULT_LINE_CHARS = 160;
 const PATTERN_CHARS = 24;
 const BLADEBRO = "mcp__bladebro__";
@@ -326,6 +332,54 @@ function interpreterLabel(args: string[]): string | undefined {
 	const script = positionals(args)[0];
 	if (script === "-") return "Running an inline script";
 	return script === undefined ? undefined : label(`Running ${baseName(script)}`);
+}
+
+/** The head of a text in at most `max` characters. Cut, it ends with "…" and at a word when it can. */
+function cutAtWord(text: string, max: number): string {
+	const chars = Array.from(text);
+	if (chars.length <= max) return text;
+	let head = chars.slice(0, max - 1);
+	const space = head.lastIndexOf(" ");
+	if (space > 0) head = head.slice(0, space);
+	return `${head.join("").trimEnd()}\u2026`;
+}
+
+/**
+ * The remark of a text the model wrote before its tool calls: the last non-empty line, and the lines
+ * before it while the whole still fits in REMARK_CHARS. Whitespace is collapsed; a last line that is too
+ * long is cut at a word, with "…". The same rules as agent/mapping.py (remark_text).
+ */
+export function remarkText(text: string): string {
+	const lines = text
+		.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+		.replace(/\r/g, "\n")
+		.split("\n")
+		.map((line) => line.split(/\s+/).filter((word) => word !== "").join(" "))
+		.filter((line) => line !== "");
+	let picked = "";
+	for (let i = lines.length - 1; i >= 0; i -= 1) {
+		const candidate = picked === "" ? lines[i] : `${lines[i]} ${picked}`;
+		if (Array.from(candidate).length > REMARK_CHARS) break;
+		picked = candidate;
+	}
+	if (picked !== "" || lines.length === 0) return picked;
+	return cutAtWord(lines[lines.length - 1], REMARK_CHARS);
+}
+
+/**
+ * The remark of a finished assistant message that has text AND a tool call; "" for any other message
+ * (a message with no tool call is the final answer). Only its text blocks count, not its thinking.
+ */
+export function remarkFromMessage(message: unknown): string {
+	if (!message || typeof message !== "object") return "";
+	const m = message as { role?: unknown; content?: unknown };
+	if (m.role !== "assistant" || !Array.isArray(m.content)) return "";
+	const blocks = m.content as Array<{ type?: unknown; text?: unknown } | null>;
+	if (!blocks.some((b) => !!b && typeof b === "object" && b.type === "toolCall")) return "";
+	const texts = blocks
+		.filter((b): b is { type: string; text: string } => !!b && typeof b === "object" && b.type === "text" && typeof b.text === "string")
+		.map((b) => b.text);
+	return remarkText(texts.join("\n"));
 }
 
 /** The label of one command (its first word is the program), or undefined when no rule names it. */
@@ -692,6 +746,8 @@ export interface PillController {
 	step(text: string): void;
 	toolStarted(toolName: string, args: unknown, callId?: string): void;
 	toolEnded(toolName: string, ok: boolean, callId?: string, result?: unknown): void;
+	/** A finished assistant message: its text before a tool call is a remark (no tool call, no remark). */
+	messageEnded(message: unknown): void;
 	/** A takeover countdown (seconds > 0), or its end (0). */
 	takeover(seconds: number): void;
 	turnSettled(aborted: boolean): void;
@@ -793,7 +849,11 @@ export function registerPill(pi: ExtensionAPI, options: PillOptions): PillContro
 			const text = toolLabel(toolName, args);
 			if (callId !== undefined) labels.set(callId, text);
 			if (!paused) status("acting");
-			send({ kind: "step", text });
+			send({ kind: "step", text, tool: true });
+		},
+		messageEnded(message) {
+			const remark = remarkFromMessage(message);
+			if (remark !== "") send({ kind: "remark", text: remark });
 		},
 		toolEnded(toolName, ok, callId, result) {
 			const text = (callId !== undefined ? labels.get(callId) : undefined) ?? toolLabel(toolName, undefined);
@@ -830,6 +890,10 @@ export function registerPill(pi: ExtensionAPI, options: PillOptions): PillContro
 		const update = (event as { assistantMessageEvent?: { type?: string; delta?: string } }).assistantMessageEvent;
 		if (update?.type === "thinking_delta") controller.thinking(update.delta ?? "");
 		else if (update?.type === "text_delta") controller.text(update.delta ?? "");
+	});
+	pi.on("message_end", async (event, ctx) => {
+		noteSession(ctx);
+		controller.messageEnded((event as { message?: unknown }).message);
 	});
 	pi.on("tool_execution_start", async (event, ctx) => {
 		noteSession(ctx);

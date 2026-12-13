@@ -19,6 +19,7 @@ from protocol import (
     CAPTURE_REPLY_EMPTY,
     CAPTURE_REPLY_SHOWN,
     HELP,
+    PILL_KINDS,
     UsageError,
     agent_color,
     encode_event,
@@ -399,6 +400,30 @@ class IndicatorAnimationTest(unittest.TestCase):
     def test_an_agent_colour_reaches_the_frame(self) -> None:
         self.click()
         self.assertEqual(self.ind.frame(self.clock.now).color, (0xE0, 0x8A, 0x67))
+
+
+
+class RemarkDatagramTest(unittest.TestCase):
+    """The remark kind (the model's short text before a tool call) and the tool flag of a step."""
+
+    def test_a_remark_is_a_known_kind_with_its_text(self) -> None:
+        message = parse_pill(b'{"kind":"remark","text":"The stream failed, I try again.","source":"agent"}')
+        self.assertEqual((message.kind, message.text), ("remark", "The stream failed, I try again."))
+        self.assertIn("remark", PILL_KINDS)
+
+    def test_a_remark_is_at_most_200_characters(self) -> None:
+        message = parse_pill(json.dumps({"kind": "remark", "text": "r" * 900}).encode())
+        self.assertEqual(len(message.text), 200)
+
+    def test_a_remark_without_text_is_kept_empty(self) -> None:
+        self.assertEqual(parse_pill(b'{"kind":"remark"}').text, "")
+        self.assertEqual(parse_pill(b'{"kind":"remark","text":7}').text, "")
+
+    def test_a_tool_step_says_so_with_tool_true_only(self) -> None:
+        self.assertIs(parse_pill(b'{"kind":"step","text":"Open Dolphin","tool":true}').tool, True)
+        self.assertIs(parse_pill(b'{"kind":"step","text":"Open Dolphin"}').tool, False)
+        self.assertIs(parse_pill(b'{"kind":"step","text":"Open Dolphin","tool":"yes"}').tool, False, "only a JSON true counts")
+        self.assertIs(parse_pill(b'{"kind":"remark","text":"x","tool":true}').tool, False, "the flag is for steps")
 
 
 if __name__ == "__main__":

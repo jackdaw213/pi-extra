@@ -295,7 +295,8 @@ def _typed_tail(text: str) -> str:
 # what it shows: the current action (Line), the last steps (Line, on hover), the answer (after the
 # agent is done: up to a cap, then it scrolls), and the idle line with the last result's title
 # (after the answer closes; hover shows the answer again, or the last steps when there is no answer). Thinking is never shown, and text is
-# collected silently: it appears when the agent is done.
+# collected silently: it appears when the agent is done. While a run works, the line also shows a counter
+# ("Step 3 · 12 s") and the model's last remark (one dim line under the headline).
 
 HIDDEN = "hidden"
 LINE = "line"
@@ -305,6 +306,8 @@ ERROR = "error"
 
 ISLAND_LINE_W = 640.0
 ISLAND_LINE_H = 36.0
+# The remark: one dim line under the headline (LINE mode only). The line grows by this much while there is one.
+ISLAND_REMARK_H = 24.0
 ISLAND_ANSWER_W = 900.0
 ISLAND_SIDE = 16.0  # transparent window margin on each side of the widest shape
 ISLAND_SHADOW = 16.0  # transparent window margin under the island (its shadow)
@@ -344,6 +347,26 @@ ISLAND_HIDE_S = 60.0
 ISLAND_HIDE_ENV = "KDE_AGENT_ISLAND_HIDE_S"
 
 Measure = Callable[[str, float], tuple[float, float]]
+
+
+def elapsed_text(seconds: float) -> str:
+    """A run's time: "12 s", and from one minute on "1 m 05 s". Whole seconds, counted down from the start."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total} s"
+    minutes, rest = divmod(total, 60)
+    return f"{minutes} m {rest:02d} s"
+
+
+def counter_text(tool_steps: int, seconds: float) -> str:
+    """The line's counter: "Step 3 \u00b7 12 s". Before the first tool step, only the time: "12 s"."""
+    time = elapsed_text(seconds)
+    return f"Step {tool_steps} \u00b7 {time}" if tool_steps > 0 else time
+
+
+def collapse(text: str) -> str:
+    """Whitespace runs become one space, and the ends are cut."""
+    return " ".join(text.split())
 
 
 def hide_seconds(env: Mapping[str, str]) -> float:
@@ -456,6 +479,9 @@ class IslandFrame:
     shape_h: float = ISLAND_LINE_H
     busy: bool = False
     followup: bool = False
+    # The line's counter ("Step 3 \u00b7 12 s", dim, at the right) and the remark under the headline ("" = none).
+    counter: str = ""
+    remark: str = ""
 
 
 class Island:
@@ -480,6 +506,11 @@ class Island:
         self.error_until: Optional[float] = None
         self.steps: list[str] = []
         self.step_serial = 0
+        # The run's clock and its tool steps: the counter. None and 0 until a run starts.
+        self.run_started: Optional[float] = None
+        self.tool_steps = 0
+        # The model's short text before a tool call (the latest one of the run). "" = none.
+        self.remark = ""
         self.question = ""
         self.answer = ""
         self.title = ""
@@ -500,14 +531,16 @@ class Island:
     def apply(self, message: PillMessage, now: float) -> None:
         """One pill message. Kinds the island does not show (thinking, cards, pip) are ignored."""
         self.last_message_at = now
-        if message.kind in ("status", "step", "text", "takeover", "clear", "ask"):
+        if message.kind in ("status", "step", "remark", "text", "takeover", "clear", "ask"):
             self.touch(now)
         if message.kind == "clear":
             self.reset()
         elif message.kind == "status":
             self._status(message.state, message.text, now, message.followup)
         elif message.kind == "step":
-            self._step(message.text)
+            self._step(message.text, message.tool)
+        elif message.kind == "remark":
+            self._remark(message.text)
         elif message.kind == "text":
             self.answer = (self.answer + message.text)[-ISLAND_TEXT_CHARS:]
         elif message.kind == "takeover":
@@ -526,6 +559,9 @@ class Island:
         self.error = ""
         self.error_until = None
         self.steps = []
+        self.run_started = None
+        self.tool_steps = 0
+        self.remark = ""
         self.question = ""
         self.answer = ""
         self.title = ""
@@ -599,11 +635,16 @@ class Island:
             self.status = state
             self.error_until = None
             if self.phase != LINE:
-                # A new run (or take): its steps and text start empty.
+                # A new run (or take): its steps, text, remark and counter start empty, and its clock starts now.
                 self.phase = LINE
                 self.closes_at = None
                 self.steps = []
                 self.answer = ""
+                self.remark = ""
+                self.tool_steps = 0
+                self.run_started = now
+            elif self.run_started is None:
+                self.run_started = now
         elif state in ("done", "stopped"):
             self.status = state
             self.takeover = 0
@@ -648,12 +689,20 @@ class Island:
         if self.phase in (HIDDEN, LINE, ERROR):
             self.phase = IDLE
 
-    def _step(self, text: str) -> None:
+    def _step(self, text: str, tool: bool = False) -> None:
+        if tool:
+            self.tool_steps += 1
         label = text.strip()[:ISLAND_STEP_CHARS]
         if not label:
             return
         self.steps = (self.steps + [label])[-ISLAND_STEP_KEEP:]
         self.step_serial += 1
+
+    def _remark(self, text: str) -> None:
+        """The model's short text before a tool call. The latest one replaces the last; an empty one changes nothing."""
+        clean = collapse(text)
+        if clean:
+            self.remark = clean
 
     def _takeover(self, seconds: int) -> None:
         self.takeover = max(0, int(seconds))
@@ -710,7 +759,7 @@ class Island:
         """The island for this frame. Aims the shape at its target (the animation runs in here)."""
         mode = self._mode()
         if mode != HIDDEN or self._shown is None:
-            self._shown = self._content(mode)
+            self._shown = self._content(mode, now)
         content = self._shown
         self.shape.aim(content.target_w, content.target_h, now)
         width, height = self.shape.value(now)
@@ -733,9 +782,9 @@ class Island:
     def _paused_view(self) -> bool:
         return self.takeover > 0 or self.status == "paused"
 
-    def _content(self, mode: str) -> IslandFrame:
+    def _content(self, mode: str, now: float) -> IslandFrame:
         if mode == LINE:
-            return self._line_content()
+            return self._line_content(now)
         if mode == ANSWER:
             width, _text_h, height = self._answer_size()
             return IslandFrame(
@@ -790,9 +839,16 @@ class Island:
             shape_h=height,
         )
 
-    def _line_content(self) -> IslandFrame:
+    def _counter(self, now: float) -> str:
+        """The counter while a run works (thinking, acting, paused). Empty for a take, and when no run has started."""
+        if self.status not in ISLAND_ACTIVE or self.run_started is None:
+            return ""
+        return counter_text(self.tool_steps, now - self.run_started)
+
+    def _line_content(self, now: float) -> IslandFrame:
         paused = self._paused_view()
         expanded = self.hovered
+        remark = self.remark
         talk = self.status in ISLAND_TALK
         if self.takeover > 0:
             state_word = f"Paused \u2014 resuming in {self.takeover} s"
@@ -810,7 +866,11 @@ class Island:
             headline, bold = state_word, True
         else:
             headline, bold = self.steps[-1], True
-        height = ISLAND_LINE_H + (ISLAND_LIST_ROWS * ISLAND_ROW_H + ISLAND_LIST_PAD if expanded else 0.0)
+        height = ISLAND_LINE_H
+        if remark:
+            height += ISLAND_REMARK_H
+        if expanded:
+            height += ISLAND_LIST_ROWS * ISLAND_ROW_H + ISLAND_LIST_PAD
         return IslandFrame(
             mode=LINE,
             expanded=expanded,
@@ -825,6 +885,8 @@ class Island:
             target_h=height,
             shape_w=ISLAND_LINE_W,
             shape_h=height,
+            counter=self._counter(now),
+            remark=remark,
         )
 
     def _answer_size(self) -> tuple[float, float, float]:

@@ -5,6 +5,9 @@
 // Shapes: a line (36 px, the current action), the line on hover (the last steps and the play/pause
 // and stop buttons), the answer (the close mark, the text, scrolled inside when it is longer than the
 // cap), the idle line (dim, the last result's title) and the red error line. No thinking text.
+// The line has a counter at its right ("Step 3 · 12 s", dim; the label is cut before it) and, under
+// the headline, the model's last remark (one dim line, 24 px: the line grows by it). Both are text
+// that scene.py makes; this file only places it.
 // While a follow-up take listens, the answer has a small line under its text: a pulsing dot and the words.
 //
 // The top corners: with no panel above the island, the body starts 16 px above the window (the screen
@@ -39,6 +42,9 @@ Window {
     property bool bold: true
     property var rows: []
     property int stepSerial: 0
+    // The line's counter and the remark under the headline (scene.py sets them; "" = none).
+    property string counter: ""
+    property string remark: ""
     property string answer: ""
     property bool closable: false
     property bool paused: false
@@ -52,6 +58,9 @@ Window {
 
     readonly property int bleed: flushTop ? 0 : 16
     readonly property int headerHeight: 36
+    readonly property int remarkHeight: 24
+    // The space at the right of the header: the close mark, the two buttons, or the edge.
+    readonly property int rightReserve: win.closable ? 44 : (win.expanded && win.running ? 84 : 16)
     readonly property int textPad: 20
     readonly property int footHeight: win.followup ? 24 : 0
     readonly property color amber: "#f2c14e"
@@ -172,6 +181,21 @@ Window {
                 color: win.dotColor()
             }
 
+            // The counter: dim, at the right of the header and left of the buttons. The headline gives it room
+            // first: the label is cut, the counter is not.
+            Text {
+                id: counterText
+                objectName: "islandCounter"
+                visible: win.mode === "line" && win.counter !== ""
+                x: content.width - win.rightReserve - implicitWidth
+                y: 0
+                height: win.headerHeight
+                verticalAlignment: Text.AlignVCenter
+                text: win.counter
+                color: Qt.rgba(1, 1, 1, 0.5)
+                font.pixelSize: 14
+            }
+
             // The headline: the current action (bold), the state word, the title or the error.
             Text {
                 id: headline
@@ -179,13 +203,29 @@ Window {
                 x: 34
                 y: 0
                 height: win.headerHeight
-                width: content.width - 34 - (win.closable ? 44 : (win.expanded && win.running ? 84 : 16))
+                width: content.width - 34 - win.rightReserve - (counterText.visible ? counterText.implicitWidth + 12 : 0)
                 verticalAlignment: Text.AlignVCenter
                 text: win.headline
                 elide: Text.ElideRight
                 color: Qt.rgba(1, 1, 1, win.bold ? 0.96 : 0.72)
                 font.pixelSize: 17
                 font.bold: win.bold
+            }
+
+            // The remark: the model's last short text before a tool call. One line, elided at the right.
+            Text {
+                id: remarkText
+                objectName: "islandRemark"
+                visible: win.mode === "line" && win.remark !== ""
+                x: 34
+                y: win.headerHeight
+                width: content.width - 34 - 16
+                height: win.remarkHeight
+                verticalAlignment: Text.AlignVCenter
+                text: win.remark
+                elide: Text.ElideRight
+                color: Qt.rgba(1, 1, 1, 0.6)
+                font.pixelSize: 14
             }
 
             // The close mark (answer and idle answer).
@@ -305,9 +345,10 @@ Window {
             // The step list: the last four steps, the newest at the bottom (100, 60, 35, 15 %).
             Item {
                 id: listBox
+                objectName: "islandSteps"
                 visible: win.expanded && win.mode === "line"
                 x: 16
-                y: win.headerHeight
+                y: win.headerHeight + (remarkText.visible ? win.remarkHeight : 0)
                 width: content.width - 32
                 height: 4 * 24
                 clip: true

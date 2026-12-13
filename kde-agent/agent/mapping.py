@@ -1,8 +1,10 @@
 """Pi's RPC events as pill messages, and the agent's own state. Pure: no sockets, no processes.
 
 The pill messages follow the contract in overlay/protocol.py. The step lines are the action
-labels (tool_label): what the island shows while a tool runs.
-The rules copy pill.ts (the terminal Pi's pill), so both show the same labels. Thinking is sent as
+labels (tool_label): what the island shows while a tool runs. A tool step says "tool": true, so the
+island counts it ("Step N"). The remark is the short text an assistant message writes before its tool
+calls (remark_text): the island shows it under the headline.
+The rules copy pill.ts (the terminal Pi's pill), so both show the same labels and remarks. Thinking is sent as
 its own kind and the island does not show it. Done, stopped and error end the run.
 """
 
@@ -18,6 +20,8 @@ from typing import Any, Optional
 STEP_CHARS = 200
 TEXT_CHARS = 2_000
 RESULT_LINE_CHARS = 160
+# A remark is at most this many characters, with "…" when it is cut (pill.ts REMARK_CHARS).
+REMARK_CHARS = 140
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # Dialogs an extension may open. The agent has no UI, so they are answered with "cancelled".
@@ -28,6 +32,51 @@ def clip_text(text: str, limit: int) -> str:
     """The last `limit` characters, without carriage returns or control characters (as pill.ts)."""
     clean = _CONTROL.sub("", text.replace("\r", ""))
     return clean if len(clean) <= limit else clean[len(clean) - limit :]
+
+
+def _cut_at_word(text: str, limit: int) -> str:
+    """The head of a text in at most `limit` characters. Cut, it ends with "…" and at a word when it can."""
+    if len(text) <= limit:
+        return text
+    head = text[: limit - 1]
+    space = head.rfind(" ")
+    if space > 0:
+        head = head[:space]
+    return head.rstrip() + "…"
+
+
+def remark_text(text: str) -> str:
+    """A remark from the text an assistant message wrote before its tool calls.
+
+    The last non-empty line, and the lines before it while the whole still fits in REMARK_CHARS. Whitespace is
+    collapsed. A last line that is too long is cut at a word, with "…". The same rules as pill.ts (remarkText);
+    test/remark-cases.json holds the shared cases.
+    """
+    lines = [" ".join(line.split()) for line in _CONTROL.sub("", text).replace("\r", "\n").split("\n")]
+    lines = [line for line in lines if line]
+    picked = ""
+    for line in reversed(lines):
+        candidate = f"{line} {picked}" if picked else line
+        if len(candidate) > REMARK_CHARS:
+            break
+        picked = candidate
+    if picked or not lines:
+        return picked
+    return _cut_at_word(lines[-1], REMARK_CHARS)
+
+
+def remark_from_message(message: Any) -> str:
+    """The remark of a finished assistant message that has text AND a tool call; "" for any other message.
+
+    A message with no tool call is the final answer: it gives no remark. Only its text blocks count, not its thinking.
+    """
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return ""
+    blocks = message.get("content")
+    if not isinstance(blocks, list) or not any(isinstance(b, dict) and b.get("type") == "toolCall" for b in blocks):
+        return ""
+    texts = [b["text"] for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+    return remark_text("\n".join(texts))
 
 
 PIP_STEPS = {
@@ -598,7 +647,7 @@ def pill_for_event(event: dict, run: Optional[Run], paused: bool) -> tuple[list[
             run.tool_args[call_id] = args
         if not paused:
             messages.append({"kind": "status", "state": "acting"})
-        messages.append({"kind": "step", "text": tool_label(name, args)})
+        messages.append({"kind": "step", "text": tool_label(name, args), "tool": True})
     elif kind == "tool_execution_end":
         name = str(event.get("toolName", ""))
         is_error = event.get("isError") is True
@@ -613,6 +662,11 @@ def pill_for_event(event: dict, run: Optional[Run], paused: bool) -> tuple[list[
             messages.append({"kind": "step", "text": end_text})
         if not paused:
             messages.append({"kind": "status", "state": "thinking"})
+    elif kind == "message_end":
+        # The text before a tool call is a remark. The final answer (no tool call) is not: it waits for done.
+        remark = remark_from_message(event.get("message"))
+        if remark:
+            messages.append({"kind": "remark", "text": remark})
     elif kind == "agent_end":
         error = assistant_error(event.get("messages"))
         if error:

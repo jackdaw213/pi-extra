@@ -132,6 +132,21 @@ class AskTests(DaemonCase):
         self.assertEqual(result["tools"], ["desktop_script"])
         self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("text") == "Working in KCalc" for m in ms)))
 
+    def test_a_remark_before_a_tool_call_reaches_the_pill_before_the_step(self):
+        # The sentence a message writes before its tool call is a remark; the final answer (no tool call) is not.
+        result = self.ask("remark")
+        self.assertEqual(result["tools"], ["bash"])
+        self.assertTrue(result["answer"].endswith("Second try worked."))
+        self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "status" and m.get("state") == "done" for m in ms)))
+        messages = self.capture.messages
+        remarks = [i for i, m in enumerate(messages) if m.get("kind") == "remark"]
+        steps = [i for i, m in enumerate(messages) if m.get("kind") == "step" and m.get("text") == "Listing files in x (tmp/)"]
+        self.assertEqual([messages[i]["text"] for i in remarks], ["The stream failed, I try again."], "the thinking and the answer are not remarks")
+        self.assertEqual(len(steps), 1)
+        self.assertLess(remarks[0], steps[0], "the remark comes before the tool step it leads to")
+        self.assertIs(messages[steps[0]].get("tool"), True, "the tool step counts toward Step N")
+        self.assertFalse(any(m.get("kind") == "thinking" for m in messages))
+
     def test_thinking_is_not_streamed_to_the_pill_and_not_to_the_answer(self):
         # WP3b: the pill shows action steps, not the thinking stream. The answer is still the text.
         result = self.ask("thinking")
