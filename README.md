@@ -8,7 +8,6 @@ My pi add-ons. One folder per extension, each self-contained;
   the queue. Includes the Konsole keytab that makes the SofleV2 hardware
   copy/paste keys work.
 - **session-name/** — auto-names new sessions from the first message.
-- **remote/** — use pi from the phone via the hub dashboard.
 - **mods/** — install, update and undo Nexus game mods from a pi session (one
   `mods` tool, inactive until `/mods`, a Nexus link, or a mod install/update
   request). Plans first, installs after a confirm dialog, backs up and undoes.
