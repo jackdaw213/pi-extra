@@ -252,11 +252,35 @@ describe("registration", () => {
 		assert.match(tool.description, /Screen:/);
 	});
 
-	test("the extension registers the screenshot tool next to desktop_script", () => {
-		const pi = fakePi();
-		extension(pi);
-		const names = pi.tools.map((tool) => tool.name);
+	const withMode = (value, fn) => {
+		const saved = process.env.KDE_AGENT_MODE;
+		if (value === undefined) delete process.env.KDE_AGENT_MODE;
+		else process.env.KDE_AGENT_MODE = value;
+		try {
+			return fn();
+		} finally {
+			if (saved === undefined) delete process.env.KDE_AGENT_MODE;
+			else process.env.KDE_AGENT_MODE = saved;
+		}
+	};
+
+	test("the KDE agent (KDE_AGENT_MODE=1) gets the screenshot tool next to desktop_script", () => {
+		const names = withMode("1", () => {
+			const pi = fakePi();
+			extension(pi);
+			return pi.tools.map((tool) => tool.name);
+		});
 		assert.ok(names.includes("screenshot"), `registered: ${names.join(", ")}`);
+		assert.ok(names.includes("desktop_script"));
+	});
+
+	test("a terminal session gets desktop_script but no screenshot tool", () => {
+		const names = withMode(undefined, () => {
+			const pi = fakePi();
+			extension(pi);
+			return pi.tools.map((tool) => tool.name);
+		});
+		assert.ok(!names.includes("screenshot"), `registered: ${names.join(", ")}`);
 		assert.ok(names.includes("desktop_script"));
 	});
 

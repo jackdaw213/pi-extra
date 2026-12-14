@@ -70,6 +70,7 @@
  * pill-events.sock over). Everything else is the same. See README "KDE agent".
  * The screenshot tool (screenshot.ts) asks the daemon for the picture of the last key press, or a new one
  * (over KDE_AGENT_SOCKET, which the daemon sets). It is in the agent's tool list (agent/pi_command.py).
+ * It is registered only in the KDE agent (KDE_AGENT_MODE=1): a terminal session has no daemon.
  */
 
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -374,5 +375,6 @@ export default function (pi: ExtensionAPI) {
 		onStep: (text) => pill.step(text),
 		onShutdown: () => pill.dispose(),
 	});
-	registerScreenshot(pi, Type);
+	// Only the KDE agent has the daemon that holds the key-press picture; a terminal Pi has no use for it.
+	if (agentMode()) registerScreenshot(pi, Type);
 }
