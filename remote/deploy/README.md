@@ -16,6 +16,31 @@ The hub listens on **8787**. Dashboard login comes from `PI_REMOTE_PASSWORD`
 that file out of any repository); `PI_REMOTE_TOKENS_FILE` defaults to
 `/data/tokens` in the `pi-remote-data` volume.
 
+### Transport and the peer allow-list
+
+The lab reverse proxy (Nginx Proxy Manager) serves the hub over TLS. For this
+home lab the addresses are `https://pi.jackdawmd.duckdns.org` (dashboard) and
+`wss://pi.jackdawmd.duckdns.org/agent` (machines). Use these forms for every
+machine and for the phone (ADR 0009).
+
+Set `PI_REMOTE_ALLOWED_PEERS` to limit which addresses may connect:
+
+```bash
+# .env next to the compose file: the address the hub sees for the proxy
+PI_REMOTE_ALLOWED_PEERS=<proxy-ip>
+```
+
+- Comma-separated exact IP addresses; spaces are ignored. A CIDR range or a
+  name stops the hub at start.
+- Unset or empty (default) = any address may connect.
+- With the list set, a direct `ws://<hub-ip>:8787` connection is refused: HTTP
+  gets 403 `{"error":"Forbidden."}`, and a WebSocket upgrade gets
+  `HTTP/1.1 403 Forbidden`. Machines must use the `wss://` URL through the proxy.
+- The hub checks the TCP peer address and ignores forwarded-address headers.
+  List the address the hub sees: the proxy's address, not a phone's or a
+  machine's. The hub logs the list at start and logs each refused address once.
+  After a network or Docker change, check that log.
+
 ### Passkey (Face ID) login — optional, HTTPS only
 
 WebAuthn credentials are bound to the serving domain, and browsers refuse the
@@ -53,10 +78,12 @@ script writes `~/.pi`, `~/.pi/agent` and, with `--units`, `~/.config`):
 
 ```bash
 git clone <repo> && cd pi-remote      # or copy the checkout over
-./deploy/install.sh --hub-url ws://<hub-ip>:8787/agent --name "my machine" --units
+./deploy/install.sh --hub-url wss://pi.jackdawmd.duckdns.org/agent --name "my machine" --units
 ```
 
-- `--hub-url` — required on first run; re-runs keep the existing value.
+- `--hub-url` — required on first run; re-runs keep the existing value. Use a
+  `wss://` URL. A `ws://` URL to any host except loopback prints a warning: the
+  machine token is sent in clear text.
 - `--name` — optional display name, stored in the config.
 - `--units` — also install the systemd user units that arm cold start.
 - `--uninstall` — remove everything this script installed.
@@ -78,14 +105,16 @@ What lands where:
 
 1. Start (or restart) `pi` in a terminal on the machine. The extension reads
    `~/.pi/remote/config.json`, dials the hub and sends `hello`.
-2. Open `http://<hub-ip>:8787`, log in: the machine and its session cards
-   appear, and state flips idle → working as the agent runs.
+2. Open the dashboard (this lab: `https://pi.jackdawmd.duckdns.org`) and log
+   in: the machine and its session cards appear, and state flips idle → working
+   as the agent runs.
 
 ## 5. Cold start (optional, `--units`)
 
 When the phone asks for a new session on a machine with **no** live session,
 the hub knocks `http://<machine-ip>:8788/spawn` and the stub spawns a
-sandboxed pi via `systemd-run --user` (SPEC §6).
+sandboxed pi via `systemd-run --user` (SPEC §6). The knock is signed with the
+machine token; the token itself is not sent (ADR 0009).
 
 - `pi-remote.socket` holds `0.0.0.0:8788` and wakes `pi-remote.service` per
   connection. The stub answers and exits; the service has **no** `Restart=`
@@ -94,6 +123,11 @@ sandboxed pi via `systemd-run --user` (SPEC §6).
   Logs: `journalctl --user -u pi-remote.service`
 - The service is hardened (`ProtectSystem=strict`, `NoNewPrivileges`, …): it
   can read the whole home but write only `~/.pi` and `/tmp`.
+- Deploy the hub and the machine stub together. An old stub refuses the new
+  knock, and a new stub refuses a token-only knock from an old hub.
+- The machine clock must match the hub clock within 60 seconds. Otherwise the
+  stub refuses every knock; the journal shows `timestamp outside the allowed
+  window`.
 
 ## 6. Uninstall
 

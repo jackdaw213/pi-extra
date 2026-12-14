@@ -44,17 +44,38 @@ function waitFor(fn, what, ms = 5000) {
 	});
 }
 
+// Every tracked socket records its frames from creation on. A frame that
+// arrives with the upgrade response is otherwise dispatched before a waiter
+// is attached and is lost (the hub sends the registry snapshot at connect).
+const backlogs = new WeakMap();
+function track(ws) {
+	const backlog = [];
+	backlogs.set(ws, backlog);
+	ws.on("message", (raw) => backlog.push(JSON.parse(String(raw))));
+	return ws;
+}
+
 function wsReceive(ws, match, what) {
-	// Collect frames until one matches; returns it. match(frame) -> bool.
+	// Return the first frame (recorded or new) that matches; frames before it are dropped.
+	// match(frame) -> bool.
+	const backlog = backlogs.get(ws);
+	const take = () => {
+		const idx = backlog.findIndex(match);
+		return idx < 0 ? null : backlog.splice(0, idx + 1).at(-1);
+	};
 	return new Promise((resolve, reject) => {
-		const timer = setTimeout(() => reject(new Error(`timeout waiting for ${what}`)), 5000);
-		const onData = (raw) => {
-			const f = JSON.parse(String(raw));
-			if (match(f)) {
-				clearTimeout(timer);
-				ws.off("message", onData);
-				resolve(f);
-			}
+		const early = take();
+		if (early) return resolve(early);
+		const timer = setTimeout(() => {
+			ws.off("message", onData);
+			reject(new Error(`timeout waiting for ${what}`));
+		}, 5000);
+		const onData = () => {
+			const f = take();
+			if (!f) return;
+			clearTimeout(timer);
+			ws.off("message", onData);
+			resolve(f);
 		};
 		ws.on("message", onData);
 	});
@@ -93,7 +114,7 @@ test("A_QUESTION relays agent -> phone; /api/answer relays phone -> agent", asyn
 	}, "hub health", 10000);
 
 	// --- agent connects and registers -------------------------------------
-	const agent = new WebSocket(`ws://127.0.0.1:${PORT}/agent`);
+	const agent = track(new WebSocket(`ws://127.0.0.1:${PORT}/agent`));
 	await new Promise((res, rej) => {
 		agent.on("open", res);
 		agent.on("error", rej);
@@ -114,7 +135,7 @@ test("A_QUESTION relays agent -> phone; /api/answer relays phone -> agent", asyn
 	const cookie = (login.headers.get("set-cookie") || "").split(";")[0];
 	assert.ok(cookie.startsWith("pr_auth="));
 
-	const phone = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers: { Cookie: cookie } });
+	const phone = track(new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers: { Cookie: cookie } }));
 	await new Promise((res, rej) => {
 		phone.on("open", res);
 		phone.on("error", rej);

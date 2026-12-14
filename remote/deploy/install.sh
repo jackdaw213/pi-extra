@@ -97,7 +97,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 # --- sanity ------------------------------------------------------------------
-for path in "$ROOT/extension" "$ROOT/shared" "$ROOT/stub/stub.mjs" \
+for path in "$ROOT/extension" "$ROOT/shared" "$ROOT/shared/knock.mjs" "$ROOT/stub/stub.mjs" \
             "$ROOT/deploy/units/pi-remote.socket" "$ROOT/deploy/units/pi-remote.service"; do
   [ -e "$path" ] || die "missing $path — run this from a full pi-remote checkout"
 done
@@ -115,9 +115,14 @@ HUB_URL="${HUB_URL_FLAG:-${OLD_HUB:-}}"
 if [ -z "$HUB_URL" ]; then
   die "--hub-url is required (no existing config with hubUrl at $CONFIG)"
 fi
+# The machine token is sent on connect. wss:// (TLS, e.g. through the lab
+# reverse proxy) is the recommended form. Plain ws:// is clear text on the
+# network; loopback is exempt because the token never leaves the machine.
 case "$HUB_URL" in
-  ws://*|wss://*) : ;;
-  *) echo "install.sh: warning: hubUrl should start with ws:// or wss:// — got: $HUB_URL" >&2 ;;
+  wss://*) : ;;
+  ws://localhost|ws://localhost[:/]*|ws://127.*|ws://\[::1\]*) : ;;
+  ws://*) echo "install.sh: warning: $HUB_URL sends the machine token in clear text. Use a wss:// URL through the TLS proxy (deploy/README.md)." >&2 ;;
+  *) echo "install.sh: warning: hubUrl should start with wss:// (or ws:// on loopback) — got: $HUB_URL" >&2 ;;
 esac
 
 MACHINE_TOKEN="${OLD_TOKEN:-}"

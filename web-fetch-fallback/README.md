@@ -33,3 +33,5 @@ override with `PI_FLARESOLVERR_URL`.
 Verified live against r/LocalLLaMA post 1xkm2yb: Reddit blocked every direct
 path (www, old.reddit, `.json`, r.jina.ai); FlareSolverr + the `freedit.eu`
 Redlib mirror returned the full 21k-char thread.
+
+Tests (URL check): `python3 -m unittest discover -s web-fetch-fallback/scripts`.

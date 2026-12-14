@@ -8,7 +8,9 @@
 //
 // Config (env): PI_REMOTE_PASSWORD (required), PI_REMOTE_TOKENS_FILE
 // (default /data/tokens, newline-separated machine tokens, SIGHUP reloads),
-// PI_REMOTE_PORT (default 8787).
+// PI_REMOTE_PORT (default 8787), PI_REMOTE_ALLOWED_PEERS (exact IP addresses
+// allowed to connect; unset = all, see peers.mjs), PI_REMOTE_STUB_PORT (port the
+// hub knocks on each machine, default 8788).
 
 import http from "node:http";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -18,6 +20,7 @@ import { createRegistry } from "./registry.mjs";
 import { createAgentHub } from "./agents.mjs";
 import { createPhoneApi } from "./phoneapi.mjs";
 import { createPasskeyStore, parseOrigins } from "./passkeys.mjs";
+import { describeAllowedPeers, isPeerAllowed, parseAllowedPeers } from "./peers.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const log = (...a) => console.log(new Date().toISOString(), "-", ...a);
@@ -28,6 +31,13 @@ const port = Number(process.env.PI_REMOTE_PORT || 8787);
 const password = process.env.PI_REMOTE_PASSWORD;
 if (!password) {
   console.error("PI_REMOTE_PASSWORD is not set. The hub needs it for dashboard login.");
+  process.exit(1);
+}
+let allowedPeers;
+try {
+  allowedPeers = parseAllowedPeers(process.env.PI_REMOTE_ALLOWED_PEERS);
+} catch (e) {
+  console.error(e.message);
   process.exit(1);
 }
 const tokensFile = process.env.PI_REMOTE_TOKENS_FILE || "/data/tokens";
@@ -177,7 +187,24 @@ function serveStatic(req, res, url) {
 
 // --- http server ----------------------------------------------------------------
 
+// Refusals are logged once per address; the set is capped so a flood of
+// addresses cannot grow memory or the log without bound.
+const loggedRefusals = new Set();
+function peerRefused(socket) {
+  if (isPeerAllowed(allowedPeers, socket.remoteAddress)) return false;
+  const addr = String(socket.remoteAddress);
+  if (loggedRefusals.size < 100 && !loggedRefusals.has(addr)) {
+    loggedRefusals.add(addr);
+    log(`Refused connection from ${addr} (not in PI_REMOTE_ALLOWED_PEERS)`);
+  }
+  return true;
+}
+
 const server = http.createServer((req, res) => {
+  if (peerRefused(req.socket)) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", Connection: "close" });
+    return res.end(JSON.stringify({ error: "Forbidden." }));
+  }
   let url;
   try {
     url = new URL(req.url, "http://localhost");
@@ -199,6 +226,13 @@ const server = http.createServer((req, res) => {
 });
 
 server.on("upgrade", (req, socket, head) => {
+  if (peerRefused(socket)) {
+    try {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    } catch {}
+    socket.destroy();
+    return;
+  }
   let url;
   try {
     url = new URL(req.url, "http://localhost");
@@ -215,6 +249,7 @@ server.on("upgrade", (req, socket, head) => {
 
 server.listen(port, "0.0.0.0", () => {
   log(`pi-remote hub listening on port ${port}`);
+  log(`Peer allow-list (PI_REMOTE_ALLOWED_PEERS): ${describeAllowedPeers(allowedPeers)}`);
   log(`Agents: ws://<host>:${port}/agent | Phones: /ws (cookie auth) | Web UI: ${webAvailable ? "./web" : "missing"}`);
   if (passkeys.enabled) {
     log(`Passkeys: enabled (RP ID ${rpId}, origins: ${passkeyOrigins.join(", ")})`);

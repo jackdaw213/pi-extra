@@ -9,6 +9,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocketServer } from "ws";
 import * as P from "../shared/protocol.mjs";
+import { signKnock } from "../shared/knock.mjs";
 
 const JSON_BODY_LIMIT = 1024 * 1024; // 1 MB for plain JSON bodies
 // Room for inline attachments: 50 MB raw -> ~67 MB base64, plus JSON overhead.
@@ -45,7 +46,12 @@ export function verifyAuthToken(password, token, nowMs) {
 const MESSAGE_BODY_LIMIT = 80 * 1024 * 1024;
 const UPLOAD_BODY_LIMIT = P.MAX_FILE_BYTES + 1024 * 1024; // multipart overhead margin
 const SPAWN_KNOCK_TIMEOUT_MS = 15000;
-const STUB_PORT = 8788; // cold-start stub per machine (SPEC §6, §11)
+// Cold-start stub port on each machine (SPEC §6, §11). PI_REMOTE_STUB_PORT
+// overrides it; the stub reads the same variable.
+const STUB_PORT = (() => {
+  const n = Number.parseInt(process.env.PI_REMOTE_STUB_PORT ?? "", 10);
+  return Number.isInteger(n) && n > 0 && n < 65536 ? n : 8788;
+})();
 
 function sha256(s) {
   return createHash("sha256").update(String(s ?? "")).digest();
@@ -340,13 +346,13 @@ export function createPhoneApi({ registry, agents, password, passkeys }) {
     // Path 2: no live session — knock the cold-start stub on the machine.
     const mrec = registry.getMachine(machineId);
     const addresses = mrec?.machine?.addresses;
-    if (!mrec || !Array.isArray(addresses) || addresses.length === 0) {
+    if (!mrec || !Array.isArray(addresses) || addresses.length === 0 || !mrec.spawnToken) {
       return sendJson(res, 404, { error: "Machine not connected." });
     }
-    const qs = new URLSearchParams({ token: mrec.spawnToken || "" });
-    if (name) qs.set("name", name);
-    qs.set("kind", kind);
-    const knockUrl = `http://${addresses[0]}:${STUB_PORT}/spawn?` + qs.toString();
+    // The knock carries signed fields only; the machine token stays on the hub
+    // (SPEC §5, ADR 0009). The stub verifies the signature with its own token.
+    const knock = signKnock({ token: mrec.spawnToken, name, kind });
+    const knockUrl = `http://${addresses[0]}:${STUB_PORT}/spawn?` + new URLSearchParams(knock).toString();
     let result;
     try {
       const r = await fetch(knockUrl, { signal: AbortSignal.timeout(SPAWN_KNOCK_TIMEOUT_MS) });

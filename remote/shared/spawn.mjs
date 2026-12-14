@@ -20,18 +20,37 @@ export function normalizeSessionKind(kind) {
   throw new Error(`invalid session kind: ${JSON.stringify(kind)} (expected "temp" or "normal")`);
 }
 
+// Session names reach pi as one argv item, never as shell text. Control
+// characters are removed (a newline would split a log line or a script),
+// the rest is kept as typed, and the result is capped at 100 characters.
+const DEFAULT_SESSION_NAME = "remote session";
+const MAX_SESSION_NAME_CHARS = 100;
+const CONTROL_CHARS = /[\u0000-\u001F\u007F]/g;
+
+export function normalizeSessionName(name) {
+  const cleaned = String(name ?? "").replace(CONTROL_CHARS, "").trim();
+  const capped = Array.from(cleaned).slice(0, MAX_SESSION_NAME_CHARS).join("");
+  return capped || DEFAULT_SESSION_NAME;
+}
+
+// Constant shell script. Every value reaches it as a positional parameter:
+// $0 = the pi binary, $1 = the session name. Nothing is ever spliced into it.
+export const SESSION_SCRIPT = 'sleep infinity | exec "$0" --mode rpc --name "$1"';
+
 export function buildSpawnArgs({ piBin, name, kind }) {
   const kind_ = normalizeSessionKind(kind);
   const home = homedir();
   const piHome = join(home, ".pi");
-  const safeName = String(name || "remote session").replace(/["'\\$]/g, "");
   return [
     "--user",
     "--collect",
     "--quiet",
+    // systemd >= 254 expands ${VAR} in command arguments unless told not to.
+    "--expand-environment=no",
     `--description=pi agent sandbox (remote)`,
-    // The ONLY addition to the terminal sandbox list (ADR 0002 parity):
-    // the session kind, read back by the extension for delete semantics.
+    // Session kind (ADR 0006), read back by the extension for delete semantics.
+    // The only sandbox property beyond the terminal list. --expand-environment=no
+    // above is a systemd-run option, not a sandbox property (ADR 0009).
     `--property=Environment=PI_REMOTE_SESSION_KIND=${kind_}`,
     `--property=WorkingDirectory=${piHome}`,
     "--property=ProtectSystem=strict",
@@ -52,7 +71,9 @@ export function buildSpawnArgs({ piBin, name, kind }) {
     "--",
     "sh",
     "-c",
-    `sleep infinity | exec ${piBin} --mode rpc --name "${safeName}"`,
+    SESSION_SCRIPT,
+    piBin,
+    normalizeSessionName(name),
   ];
 }
 

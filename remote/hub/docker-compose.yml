@@ -23,6 +23,10 @@ services:
       # Both unset/empty = passkey endpoints disabled, password login only.
       PI_REMOTE_RP_ID: ${PI_REMOTE_RP_ID:-}
       PI_REMOTE_ORIGIN: ${PI_REMOTE_ORIGIN:-}
+      # Exact IP addresses allowed to reach the hub (comma-separated), e.g. the
+      # reverse proxy's address. Unset/empty = any address. With the list set,
+      # machines connect through the proxy (wss://), not directly to port 8787.
+      PI_REMOTE_ALLOWED_PEERS: ${PI_REMOTE_ALLOWED_PEERS:-}
     volumes:
       - pi-remote-data:/data
     read_only: true

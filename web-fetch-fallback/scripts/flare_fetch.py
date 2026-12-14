@@ -8,10 +8,14 @@ Exit code 0 only on VERDICT: OK.
 """
 import argparse
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 
 UA = "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"
@@ -29,6 +33,68 @@ ERROR_MARKERS = [
     "temporarily down", "err_http2_protocol_error", "err_connection",
     "err_name_not_resolved", "the webpage at",
 ]
+
+
+LOCAL_NAME_SUFFIXES = ("localhost", "local", "lan", "internal", "home.arpa")
+
+
+def system_resolve(host):
+    """Every address the system resolver gives for a host name."""
+    return [info[4][0] for info in socket.getaddrinfo(host, None)]
+
+
+def address_is_public(text):
+    """True for a global unicast address; IPv4-mapped IPv6 is checked as IPv4."""
+    try:
+        ip = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+def url_block_reason(url, resolve=system_resolve):
+    """Why the URL must not be fetched, or None. Only http/https to public hosts.
+
+    FlareSolverr runs on the home lab: without this check a URL could make it
+    fetch lab-internal pages (Proxmox, TrueNAS, admin panels) and return them.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return f"URL {url!r} is not valid"
+    if parts.scheme not in ("http", "https"):
+        return f"scheme {parts.scheme or '(none)'} is not allowed; use http or https"
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host:
+        return "URL has no host"
+    if any(host == s or host.endswith("." + s) for s in LOCAL_NAME_SUFFIXES):
+        return f"host {host} is a local name"
+    try:
+        ipaddress.ip_address(host)
+        addresses = [host]
+    except ValueError:
+        try:
+            addresses = resolve(host)
+        except OSError:
+            return f"host {host} cannot be resolved"
+    if not addresses:
+        return f"host {host} cannot be resolved"
+    bad = [a for a in addresses if not address_is_public(a)]
+    if bad:
+        return f"host {host} is or resolves to a private or local address ({bad[0]})"
+    return None
+
+
+class CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """Direct mode: every redirect hop must pass url_block_reason."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        reason = url_block_reason(newurl)
+        if reason:
+            raise urllib.error.URLError(f"redirect to {newurl} refused: {reason}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def extract_text(raw_html):
@@ -68,7 +134,8 @@ def via_flaresolver(url, base, timeout_s):
 def via_direct(url, timeout_s):
     req = urllib.request.Request(url, headers={"User-Agent": UA,
                                                "Accept-Language": "en"})
-    with urllib.request.urlopen(req, timeout=timeout_s) as r:
+    opener = urllib.request.build_opener(CheckedRedirects)
+    with opener.open(req, timeout=timeout_s) as r:
         final = r.geturl()
         ctype = r.headers.get("Content-Type", "")
         data = r.read()
@@ -90,6 +157,12 @@ def main():
     ap.add_argument("--flare", default=os.environ.get("PI_FLARESOLVERR_URL",
                                                       FLARE_DEFAULT))
     a = ap.parse_args()
+    source = "direct" if a.direct else "flaresolverr"
+
+    reason = url_block_reason(a.url)
+    if reason:
+        print(f"VERDICT: ERROR\nSOURCE: {source}\nFINAL_URL: {a.url}\nERROR: {reason}")
+        sys.exit(1)
 
     try:
         if a.direct:
@@ -99,6 +172,12 @@ def main():
     except Exception as e:
         print(f"VERDICT: ERROR\nSOURCE: {'direct' if a.direct else 'flaresolverr'}"
               f"\nFINAL_URL: {a.url}\nERROR: {e}")
+        sys.exit(1)
+
+    reason = url_block_reason(final)
+    if reason:
+        print(f"VERDICT: ERROR\nSOURCE: {source}\nFINAL_URL: {final}\n"
+              f"ERROR: final URL refused, text withheld: {reason}")
         sys.exit(1)
 
     if a.raw or ctype == "json":

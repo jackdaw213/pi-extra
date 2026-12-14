@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// pi-remote cold-start stub (docs/SPEC.md §6 path 2, §11, ADR 0002).
+// pi-remote cold-start stub (docs/SPEC.md §6 path 2, §11, ADR 0002, ADR 0009).
 //
 // Woken by the pi-remote.socket systemd user unit when the hub knocks
-// http://<machine>:8788/spawn while no pi session is alive. Answers the knock
-// (spawning a sandboxed pi via shared/spawn.mjs) and exits; the socket unit
+// http://<machine>:8788/spawn?ts=&nonce=&name=&kind=&sig= while no pi session
+// is alive. A knock is accepted only when its signature verifies with the
+// machineToken in the config (shared/knock.mjs). An accepted knock spawns a
+// sandboxed pi via shared/spawn.mjs. The stub then exits; the socket unit
 // stays up and re-wakes a fresh instance per connection. Node 22, zero deps.
 //
 // Env:
@@ -11,26 +13,30 @@
 //   PI_REMOTE_CONFIG     config file path (default ~/.pi/remote/config.json)
 
 import { createServer } from "node:http";
-import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-// --- load runSpawn: repo layout (../shared/) or installed layout (./shared/) --
+// --- load shared/ modules: repo layout (../shared/) or installed layout (./shared/)
+// spawn.mjs and knock.mjs must come from the same directory: a stub without
+// the verifier must never run.
 let runSpawn = null;
-for (const spec of ["../shared/spawn.mjs", "./shared/spawn.mjs"]) {
+let verifyKnock = null;
+for (const dir of ["../shared/", "./shared/"]) {
   try {
-    const mod = await import(new URL(spec, import.meta.url).href);
-    if (typeof mod.runSpawn === "function") {
-      runSpawn = mod.runSpawn;
+    const spawnMod = await import(new URL(dir + "spawn.mjs", import.meta.url).href);
+    const knockMod = await import(new URL(dir + "knock.mjs", import.meta.url).href);
+    if (typeof spawnMod.runSpawn === "function" && typeof knockMod.verifyKnock === "function") {
+      runSpawn = spawnMod.runSpawn;
+      verifyKnock = knockMod.verifyKnock;
       break;
     }
   } catch {
     /* try the next candidate */
   }
 }
-if (!runSpawn) {
-  console.error("[stub] fatal: shared/spawn.mjs not found next to stub.mjs");
+if (!runSpawn || !verifyKnock) {
+  console.error("[stub] fatal: shared/spawn.mjs and shared/knock.mjs not found next to stub.mjs");
   process.exit(1);
 }
 
@@ -52,13 +58,6 @@ function readMachineToken() {
     throw new Error(`machineToken missing in ${CONFIG_PATH}`);
   }
   return cfg.machineToken;
-}
-
-// Constant-time compare (sha256 digests make input length irrelevant).
-function tokenMatches(candidate, expected) {
-  const a = createHash("sha256").update(String(candidate)).digest();
-  const b = createHash("sha256").update(String(expected)).digest();
-  return timingSafeEqual(a, b);
 }
 
 let inFlight = 0;
@@ -110,25 +109,26 @@ async function handle(req, res) {
   }
 
   if (method === "GET" && path === "/spawn") {
-    let expected;
+    let token;
     try {
-      expected = readMachineToken();
+      token = readMachineToken();
     } catch (err) {
       send(res, 500, { ok: false, error: `config unavailable: ${err.message}` });
       log(method, path, 500, Date.now() - started);
       return;
     }
-    if (!tokenMatches(url.searchParams.get("token") ?? "", expected)) {
-      send(res, 401, { ok: false, error: "bad token" });
+    // The raw token in the query is never accepted: only the signed fields count.
+    const verdict = verifyKnock({ token, params: url.searchParams });
+    if (!verdict.ok) {
+      console.log(`[stub] knock refused: ${verdict.error}`);
+      send(res, 401, { ok: false, error: "bad knock" });
       log(method, path, 401, Date.now() - started);
       return;
     }
-    const name = url.searchParams.get("name") || undefined;
-    // Session kind per ADR 0006; shared/spawn.mjs validates + defaults to temp.
-    const kind = url.searchParams.get("kind") || undefined;
     let result;
     try {
-      result = await runSpawn({ name, kind });
+      // Session kind per ADR 0006; shared/spawn.mjs validates it again.
+      result = await runSpawn({ name: verdict.name || undefined, kind: verdict.kind });
     } catch (err) {
       result = { ok: false, error: String(err?.message ?? err) };
     }

@@ -5,7 +5,7 @@ Supersedes: ADR 0003 (QR pairing with a generated key secret)
 
 ## Status
 
-Accepted
+Accepted. Transport and the cold-start knock: see ADR 0009.
 
 ## Context
 

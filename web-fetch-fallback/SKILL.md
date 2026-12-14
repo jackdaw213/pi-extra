@@ -19,7 +19,7 @@ Done when: the text carries the page's actual content.
 python3 ~/.pi/agent/skills/web-fetch-fallback/scripts/flare_fetch.py "<url>"
 ```
 
-The script POSTs `request.get` to FlareSolverr (arch-server, port 8191) and prints `VERDICT`, `SOURCE`, `FINAL_URL`, `CHARS`, then the extracted text. Flags: `--raw` to skip HTML extraction (JSON endpoints), `--max-chars N`, `--timeout S`.
+The script accepts only http/https URLs to public hosts: it refuses LAN, loopback, and local names, checks each redirect, and withholds a page whose final URL is local. It POSTs `request.get` to FlareSolverr (arch-server, port 8191) and prints `VERDICT`, `SOURCE`, `FINAL_URL`, `CHARS`, then the extracted text. Flags: `--raw` to skip HTML extraction (JSON endpoints), `--max-chars N`, `--timeout S`.
 
 Done when: `VERDICT: OK` and the text is the real page.
 

@@ -18,10 +18,10 @@ Repo layout:
 ```
 pi-remote/
 ├── extension/            index.ts, client.ts, bridge.ts, files.ts, spawn-bridge.ts, package.json
-├── hub/                  server.mjs, agents.mjs, phoneapi.mjs, registry.mjs, package.json,
+├── hub/                  server.mjs, agents.mjs, phoneapi.mjs, registry.mjs, peers.mjs, package.json,
 │                         Dockerfile, docker-compose.yml, web/ (PWA static)
 ├── stub/                 stub.mjs
-├── shared/               protocol.mjs, spawn.mjs
+├── shared/               protocol.mjs, spawn.mjs, knock.mjs
 ├── deploy/               install.sh, units/pi-remote.socket, units/pi-remote.service
 └── docs/                 CONTEXT.md, adr/, research/, SPEC.md
 ```
@@ -35,12 +35,16 @@ Ports: hub **8787** (TCP, one port). Cold-start stub **8788** per machine.
   `process.platform`, `release` = `os.release()`.
 - Machine config file `~/.pi/remote/config.json`:
   ```json
-  { "hubUrl": "ws://<lan-host>:8787/agent", "machineToken": "<64 hex>", "machineId": "<id>" }
+  { "hubUrl": "wss://<hub-host>/agent", "machineToken": "<64 hex>", "machineId": "<id>" }
   ```
-  Written by `deploy/install.sh`. Mode 600.
+  Written by `deploy/install.sh`. Mode 600. Use `wss://` through the TLS proxy
+  (ADR 0009). A `ws://` URL sends the machine token in clear text.
 - Hub config: env `PI_REMOTE_PASSWORD` (dashboard login),
   `PI_REMOTE_TOKENS_FILE` (newline-separated machine tokens, mounted at
-  `/data/tokens`), `PI_REMOTE_PORT` (default 8787).
+  `/data/tokens`), `PI_REMOTE_PORT` (default 8787),
+  `PI_REMOTE_ALLOWED_PEERS` (comma-separated exact IP addresses; unset or blank
+  = any peer; ADR 0009), `PI_REMOTE_STUB_PORT` (port the hub knocks on each
+  machine; default 8788).
 
 ## 3. Agent ⇄ Hub protocol (WebSocket, JSON text frames, one object per frame)
 
@@ -98,7 +102,7 @@ the hub origin. Static PWA at `/`.
 | `POST /api/passkey/delete` | `{ id? }` | Auth. Remove one credential (no `id` = all). Password login always recovers access. |
 | `GET /api/registry` | — | `{ machines: [{ machine, sessions: [sessionSummary] }] }` (sessionSummary = hello payload session + state + connectedSince) |
 | `POST /api/message` | `{ sessionId, machineId, text, deliverAs? }` | 202; queued to agent; result arrives on WS as `message_result` echo with same `ref`. |
-| `POST /api/spawn` | `{ machineId, name?, kind? }` | If a live session exists on machine: `spawn` via it. Else: knock stub `http://<machine-ip>:8788/spawn` (§6). `kind`: `"temp"` default, `"normal"` otherwise (400 on other values; ADR 0006). 202 `{ ref }`; outcome via WS `spawn_result` echo. |
+| `POST /api/spawn` | `{ machineId, name?, kind? }` | If a live session exists on machine: `spawn` via it. Else: signed knock to stub `http://<machine-ip>:8788/spawn` (§5, §6). `kind`: `"temp"` default, `"normal"` otherwise (400 on other values; ADR 0006). 202 `{ ref }`; outcome via WS `spawn_result` echo. |
 | `POST /api/abort` | `{ sessionId, machineId }` | → agent `abort`. |
 | `POST /api/stop` | `{ sessionId, machineId }` | → agent `stop` (remote sessions only; 400 for terminal sessions). |
 | `POST /api/history` | `{ sessionId, machineId }` | → agent `history_request`; chunks arrive on WS as `history` frames. |
@@ -115,18 +119,24 @@ Phone WS frames (hub → phone): `{ v:1, type:"registry"|"event"|"file"|"spawn_r
 
 - Agent → hub: `hello.token` must be in tokens file. Reject otherwise.
 - Phone → hub: password → cookie. All `/api/*` + `/ws` require it.
-- Stub → hub direction only (hub knocks stub): stub requires
-  `?token=<machineToken>` matching its config. Same token file concept.
-- No TLS in v1 (private LAN/ZeroTier; ADR 0005). Reverse-proxy TLS later
-  without protocol change.
+- Hub → stub (cold-start knock): the knock carries `ts`, `nonce`, `name`,
+  `kind` and `sig`. `sig` is hex HMAC-SHA256 keyed with the machine token over
+  `pi-remote-knock\n<ts>\n<nonce>\n<kind>\n<name>`. The stub accepts a knock only
+  when `sig` verifies and `ts` is within 60 s of its clock. The machine token
+  never crosses the network (`shared/knock.mjs`, ADR 0009).
+- Transport: machines and phones reach the hub through TLS (`wss://`, `https://`)
+  at the lab reverse proxy. The hub speaks plain HTTP and WebSocket behind it;
+  the proxy-to-hub hop is not encrypted. `PI_REMOTE_ALLOWED_PEERS` limits which
+  peer addresses may connect (ADR 0009). The token model is ADR 0005.
 
 ## 6. Spawn (sandbox parity — ADR 0002)
 
 Exact wrapper (built by `shared/spawn.mjs`), a sibling transient unit:
 
 ```
-systemd-run --user --collect --quiet
+systemd-run --user --collect --quiet --expand-environment=no
   --description="pi agent sandbox (remote)"
+  --property=Environment=PI_REMOTE_SESSION_KIND=<temp|normal>
   --property=WorkingDirectory=<HOME>/.pi
   --property=ProtectSystem=strict
   --property=ProtectHome=read-only
@@ -143,7 +153,7 @@ systemd-run --user --collect --quiet
   --property=RestrictSUIDSGID=yes
   --property=RestrictNamespaces=yes
   --property=LockPersonality=yes
-  -- sh -c 'sleep infinity | exec <piBin> --mode rpc --name <name>'
+  -- sh -c 'sleep infinity | exec "$0" --mode rpc --name "$1"' <piBin> <name>
 ```
 
 - No `--pty` (headless). No invoke-dir ReadWritePaths: phone sessions' home
@@ -153,12 +163,15 @@ systemd-run --user --collect --quiet
 - `<piBin>`: `~/.cache/pibolt-compiled/pi` if it exists and is newer than
   `/usr/lib/pi-bolt/pi`, else `/usr/lib/pi-bolt/pi` (replicates the fish
   `__pi_bolt_bin` freshness rule).
+- `<name>` is one argument (`$1`), never shell text. Control characters are
+  removed, the rest is trimmed and capped at 100 characters; an empty name
+  becomes `remote session` (ADR 0009).
 - Extension checks systemd availability: `systemctl --user` exit code at
   spawn time; if unavailable → `spawn_result` error / registry shows
   `spawnAvailable: false` for that machine.
 - Path 1 (live session exists): hub → extension `spawn`; extension runs the
   wrapper (spawning from inside the sandbox works — probed 2026-10-30).
-- Path 2 (zero sessions): hub → `http://<machine-ip>:8788/spawn?token=...&name=...`;
+- Path 2 (zero sessions): hub → signed knock `http://<machine-ip>:8788/spawn?ts=…&nonce=…&name=…&kind=…&sig=…` (ADR 0009);
   `stub/stub.mjs` (woken by the socket unit) runs the same wrapper, replies
   200 `{"ok":true}`, idles out. Machine IP = registry-reported LAN/ZeroTier
   address (`hello.machine.addresses` = non-internal IPv4s). Machine records
@@ -277,9 +290,10 @@ Vanilla ES modules, no build step. Pages: login, dashboard, attach view.
   hardened like §6 (ProtectSystem=strict, ProtectHome=read-only,
   ReadWritePaths=<HOME>/.pi /tmp, NoNewPrivileges), `Accept=no`, restarted
   per connection by systemd socket activation (probe-verified pattern).
-- `stub.mjs`: HTTP server; `GET /spawn?token=&name=` validates token against
-  machineToken, runs §6 wrapper, 200 JSON. Anything else 404. Exits after
-  each request (socket unit re-wakes it).
+- `stub.mjs`: HTTP server; `GET /spawn?ts=&nonce=&name=&kind=&sig=` verifies the
+  signature with the machineToken (`shared/knock.mjs`), runs the §6 wrapper, 200
+  JSON. A refused knock gets 401 and is logged with its reason. Anything else
+  404. Exits after each request (socket unit re-wakes it).
 
 ## 12. deploy/install.sh (runs on a machine, outside agent sandbox where needed)
 
@@ -311,6 +325,6 @@ Vanilla ES modules, no build step. Pages: login, dashboard, attach view.
 
 ## 14. Out of scope (v1)
 
-TLS termination (lab reverse proxy later), multi-hub, message-editing,
+hub-side TLS (the lab reverse proxy terminates TLS, ADR 0009), multi-hub, message-editing,
 history backfill beyond live events (`get_entries` later), notifications,
 sessions on machines without the extension.
