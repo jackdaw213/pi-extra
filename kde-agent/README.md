@@ -59,6 +59,9 @@ script takes itself. At most three come back, the last ones. They also come back
 when the run fails. The REPL's own image attachments are not sent. See "Missing
 awaits" and "Helpers and region screenshots".
 
+The `focus:` line comes after the logs. It says whether the run took the keyboard
+focus, and how often. See "How the guard is wired".
+
 ### Missing awaits
 
 The host reads the code before it runs. It adds an `await` where a desktop call has
@@ -171,6 +174,42 @@ handles, the top-level input functions, `clickAll`, `fillForm` and a direct
 process. Each call sets the new list. Each input costs one extra
 `list_windows` or `focused_window` read.
 
+Each input takes one route. The route depends on the call. A route that takes no
+focus leaves the keyboard focus and the pointer where they are.
+
+| Route | Calls | What the prelude sends | Keyboard focus |
+|---|---|---|---|
+| `atspi` | `set_value`, `perform_action`, a click on an element with no x/y | the call | not taken |
+| `element` | `type_text` on an element; `press_key` with Enter, Return or space on an element | the call with `delivery: "background"` | not taken |
+| `pointer` | `click`, `scroll`, `drag` with x/y on a window handle (also `clickTree` and dialog button clicks) | the call with `delivery: "background"`: a pen tap | the tap gives the window the focus |
+| `focus` | every other input: keys with no element (`hotkey`, `win.type`), an element chord, top-level input | the window is focused and checked, then the call | taken |
+
+An `element` or `pointer` call with no route gets a notice from the server, and
+nothing is sent. The prelude then focuses the window, checks the focus, and sends
+the call again without `delivery`. The prelude never sends input before the focus
+is checked. The server sends a later call with no route at once, with focus. So
+after one notice, an `element` call waits for the operator first, as a `focus`
+call does. The result names each call that the server sent with focus.
+An element chord (a key other than Enter, Return and space) has no route. It takes
+the `focus` route at once.
+
+The takeover wait runs before each input. A call on an element of a window that is
+not focused does not wait. See "Takeover pause".
+
+Each window activation is logged with its tool and reason. The result has one
+`focus:` line. It reads `focus: not taken`, or, for example,
+`focus taken 2 times: press_key (keys need the focus), click (no background route)`.
+At most six items are listed. A run that stops before it reports (a timeout) reads
+`focus: not reported`. The reasons are:
+
+- `keys need the focus`: keys with no element, sent to a window
+- `input needs the focus`: any other input on the `focus` route
+- `no background route`: an element or pointer call that the server could not route
+- `script asked for focus`: `win.focus()`, `focusAndCheck`, or a helper that focuses a window
+- `a capture needs the window focused`: `shot` or `changed`, after a capture was refused
+- `pen tap gives the window the focus`: a pointer call that gave an unfocused window the focus
+- `sent with focus, no background route`: the server sent a call with focus, and reported no route
+
 ### Terminal guard
 
 Terminal windows are off limits. The guard covers Konsole, kitty, alacritty,
@@ -211,9 +250,27 @@ The host reads the run's own code and its window list. It does not read the prel
 
 ### Known gaps
 
-- A top-level input is focused on its target first, and the focus is checked.
-  Coordinate input still lands wherever the pointer is: the target window is
-  focused, but the pointer position is not checked against it.
+- A top-level click or scroll with x/y (no window handle) takes the `focus` route.
+  The target window is focused, but the pointer position is not checked against it.
+- A pointer click on a window takes the pen route. The tap gives the window the
+  keyboard focus, and the prelude cannot prevent it. The `focus:` line counts the tap
+  when the window was not focused before it.
+- An app without tablet support can ignore a pen tap. The call then returns `ok`,
+  the route is reported as used, and nothing changes on screen. The prelude cannot
+  detect this. Read the screen or the tree after a pointer click.
+- The pen route needs KWin 6.3 or later. `computer-use-linux doctor` shows it in
+  `capabilities.background_pointer`. Without it, the first pointer click gets the
+  notice, and the window takes the focus.
+- After one notice, the prelude sends no background input in this REPL process. The
+  later calls take the focus, even where a route exists.
+- Some helpers still take the focus, because keys have no element route: `fill`
+  (select-all, then typing, when `setValue` does not stick), `menu` (Escape),
+  `saveAs` (Ctrl+S and the dialog's keys), `dolphinRename` (F2, select-all, typing,
+  Return), `dolphinNewFolder` (Ctrl+Shift+N, Escape), `dialog` and `focusAndCheck`
+  (a dialog takes its keys from the focus), and `shot` and `changed` (a capture that
+  the window refuses as not focused).
+- The routes are tested on the fake desktop only (`test/fake-desktop.mjs`). No test
+  runs the pen route or the AT-SPI text route on a live desktop.
 - The title match can hit a page title. A tab titled "Kate ..." in a browser
   matches `Kate`. Use distinct names: the app id, or a full window title.
 - The focus check and the send are two steps. Focus can change between them.
@@ -294,10 +351,11 @@ shows the countdown: "No input detected — resuming in N s".
   `/tmp/kde-agent/*`, and nothing else.
 - **The gate.** Before each input call the prelude:
   1. waits while the watcher says the operator used the input less than 5 s ago,
-     or while `/tmp/kde-agent/pause` exists (checked before each query);
-  2. focuses the target window if it is not focused, and checks that it is;
-  3. sends the input;
-  4. records the span in the `finally`, so a failed input is recorded too.
+     or while `/tmp/kde-agent/pause` exists (checked before each query). An `atspi`
+     or `element` call on a window that is not focused does not wait;
+  2. sends the input by its route (see "How the guard is wired"). The `focus` route
+     focuses the target first, and checks the focus;
+  3. records the span in the `finally`, so a failed input is recorded too.
   Reads never wait and never record a span.
 
 ### Manual pause
@@ -401,7 +459,7 @@ Each is documented in one line in the tool description.
 | `saveAs(win, path)` | Ctrl+S, the dialog of the same app, type the path, read it back, Return, overwrite if asked, check the title | sl02: 22 calls, 380 s, a 120 s timeout in the Save dialog |
 | `dolphinRename(win, from, to)` | select, F2, replace the name, Return; checks that the old name is gone | sl04: 14 calls, 2 errors, a `waitFor` that timed out |
 | `dolphinNewFolder(win, name)` | Ctrl+Shift+N, the New Folder dialog, the name, OK; checks that the dialog closed. A New Folder dialog an earlier run left open holds the focus, so it is cancelled first when it is listed | sl03 #3: `focus not verified`; sl03 #4 needed the dialog's title in `windows`; p303: the leftover dialog made the next run's focus fail |
-| `typeInto(win, text)` | the editor (the editable text area that is shown and largest, else the only one), clicked when it has bounds, then the text typed into the window; checked by the editor's text, its character count, or the title (Kate's star) | p302: `setValue` on Kate's editor failed; `findAll({role: 'text'})[0]` was not clickable |
+| `typeInto(win, text)` | the editor (the editable text area that is shown and largest, else the only one), clicked when it has bounds, then the text sent to it through its text route (AT-SPI, no focus). When that route fails and nothing landed, the text is typed with the focus. Checked by the editor's text, its character count, or the title (Kate's star) | p302: `setValue` on Kate's editor failed; `findAll({role: 'text'})[0]` was not clickable |
 | `shot`, `changed`, `show` | screenshot files and pixel checks (below) | sl04/sl07/sl08: 18 images went into the model |
 
 `clickByName` matches a name exactly first, then ignoring case, and only then as a
@@ -531,10 +589,10 @@ pixel ops on real Pillow images in a temporary shots folder: a diff in a box, a
 symlink out of the folder, a crop that refuses to replace a file, and the watcher's
 dispatch. No test sends input or captures the real desktop.
 
-`test/desktop-script.test.mjs` (217 tests, 1 skipped without the launcher) covers the `windows` parameter, the `label` parameter, the window allow-list
-(including a dialog of a listed app that opens during the run), the takeover pause, `autoAwait` (each rule, the compile check, the line count), the
+`test/desktop-script.test.mjs` (241 tests, 1 skipped without the launcher) covers the `windows` parameter, the `label` parameter, the window allow-list
+(including a dialog of a listed app that opens during the run), the takeover pause, the routes and the focus line, `autoAwait` (each rule, the compile check, the line count), the
 send list (the last three files, a failed run, markers taken out of the logs), `show`
-inputs, and the `tool_call` block for shot files. `test/helpers.test.mjs` (143 tests) runs the helpers
+inputs, and the `tool_call` block for shot files. `test/helpers.test.mjs` (150 tests) runs the helpers
 against the fake desktop: the Dolphin New Folder flow (a leftover dialog), focus, `menu`'s boolean, and `typeInto`.
 
 ## host-run: start apps in the normal session

@@ -454,15 +454,16 @@ const editorOf = (nodes) => {
 // The character count the text interface reports (Kate reports it without the text), or null.
 const countOf = (n) => (n.text && typeof n.text === 'object' && typeof n.text.character_count === 'number' ? n.text.character_count : null);
 const occurrences = (s, t) => (s ? s.split(t).length - 1 : 0);
-// Types text into the window's editor. The editor is clicked when it has bounds, the text is typed into the window (the
-// focus is on the editor), and the result is checked: the editor's text holds one more copy of the text, or its character
-// count grew, or the window title changed (Kate marks a changed document with a star). Otherwise it throws.
+// Types text into the window's editor. The text goes through the editor's own text route (el.type: AT-SPI, no keyboard
+// focus). The editor is clicked when it has bounds. The result is checked: the editor's text holds one more copy of the text,
+// or its character count grew, or the window title changed (Kate marks a changed document with a star). When the route
+// refuses and nothing landed, the text is typed with the focus. Otherwise it throws.
 g.typeInto = async (win, text, opts) => {
   const o = opts || {};
   const want = text === undefined || text === null ? '' : String(text);
   if (!want) throw new Error('typeInto needs some text');
   const timeout = o.timeout === undefined ? 5000 : o.timeout;
-  await g.focusAndCheck(win);
+  const verifyMs = o.verifyMs === undefined ? 4000 : o.verifyMs;
   let seen = [];
   const el = await pollFor(async () => { seen = await treeOf(win); return editorOf(seen); }, timeout);
   if (!el) throw new Error('no editable text area in "' + win.title + '". Names here: ' + namesHere(seen, null));
@@ -474,18 +475,32 @@ g.typeInto = async (win, text, opts) => {
   const before = await snapshot();
   if (el.bounds) await el.click();
   await sleep(200);
-  await win.type(want);
-  const end = Date.now() + (o.verifyMs === undefined ? 4000 : o.verifyMs);
-  let now = before;
-  for (;;) {
-    await sleep(300);
-    now = await snapshot();
-    if (now.text !== null && occurrences(now.text, want) > occurrences(before.text, want)) return { typed: want, verified: 'text' };
-    if (before.count !== null && now.count !== null && now.count > before.count) return { typed: want, verified: 'count' };
-    if (now.title !== before.title) return { typed: want, verified: 'title' };
-    if (Date.now() >= end) break;
+  const settle = async () => {
+    const end = Date.now() + verifyMs;
+    for (;;) {
+      await sleep(300);
+      const now = await snapshot();
+      if (now.text !== null && occurrences(now.text, want) > occurrences(before.text, want)) return { done: { typed: want, verified: 'text' } };
+      if (before.count !== null && now.count !== null && now.count > before.count) return { done: { typed: want, verified: 'count' } };
+      if (now.title !== before.title) return { done: { typed: want, verified: 'title' } };
+      if (Date.now() >= end) return { now: now };
+    }
+  };
+  let refused = null;
+  try {
+    await el.type(want);
+  } catch (e) {
+    refused = e;
   }
-  throw new Error('typeInto: the text did not show in "' + win.title + '" (the editor text, its count and the title did not change; the title is "' + now.title + '")');
+  let out = await settle();
+  if (!out.done && refused) {
+    await g.focusAndCheck(win);
+    await win.type(want);
+    out = await settle();
+  }
+  if (out.done) return out.done;
+  const route = refused ? '; the editor text route failed: ' + String((refused && refused.message) || refused).slice(0, 160) : '';
+  throw new Error('typeInto: the text did not show in "' + win.title + '" (the editor text, its count and the title did not change; the title is "' + out.now.title + '")' + route);
 };
 
 g.saveAs = async (win, path, opts) => {
@@ -746,7 +761,7 @@ const captureWin = async (win, args) => {
     return await win.screenshot(args);
   } catch (e) {
     if (!/could not be focused exactly/.test(String((e && e.message) || e))) throw e;
-    await g.focusAndCheck(win);
+    await st.withWhy('a capture needs the window focused', () => g.focusAndCheck(win));
     return win.screenshot(args);
   }
 };

@@ -20,6 +20,18 @@
 //   snapshotCache  true: the REPL's one snapshot cache. Every get_app_state replaces the
 //                latest snapshot, and an element action whose snapshot_id is not the latest
 //                is refused with the REPL's own "not the cached snapshot" error.
+//   atSpiRoute   false: no AT-SPI background route (type_text on an element, press_key Enter or space on one).
+//   penRoute     false: no pen route (click, scroll, drag at a point of a window, delivery background).
+//
+// Background delivery (`delivery: "background"`), as the computer-use-linux server answers it:
+//   - a route that exists delivers the input. The AT-SPI routes leave the focus where it is. The pen
+//     route gives the target window the focus, as a tap does (state.focused). The reply has
+//     background {requested, used: true, route}.
+//   - no route: the first such call of the session sends nothing and answers the notice
+//     {ok: false, background: {requested, used: false, delivered: false, reason, retry_to_continue: true}}.
+//     Every later no-route call sends the input with focus (background {requested, used: false}),
+//     and it is recorded in state.blindSends.
+// Element keys with a route: Enter, Return and space. Window keys (no element) have no route (one seat on KWin).
 // Screenshots with screenshot_file_path write a file (mode 0600, never replacing one),
 // as the computer-use-linux server does. The bytes are a stand-in, not an image.
 
@@ -42,6 +54,26 @@ const NODES = {
 		{ index: 1, role: "entry", name: "Search" },
 	],
 };
+
+const ELEMENT_KEY_ROUTE = /^(Return|Enter|space| )$/i;
+
+/** The route a background call has here ("at-spi", "kwin-pen") or null. */
+function backgroundRoute(tool, args, options = {}) {
+	const element = args.element_index !== undefined;
+	if (tool === "type_text" && element) return options.atSpiRoute === false ? null : "at-spi";
+	if (tool === "press_key" && element) return options.atSpiRoute !== false && ELEMENT_KEY_ROUTE.test(String(args.key)) ? "at-spi" : null;
+	if (["click", "scroll", "drag"].includes(tool) && !element && args.window_id !== undefined && (args.x !== undefined || args.start_x !== undefined)) {
+		return options.penRoute === false ? null : "kwin-pen";
+	}
+	return null;
+}
+
+/** The reason the notice gives for a call with no route. */
+function noRouteReason(tool, args) {
+	if (args.element_index !== undefined) return `${tool} on this element has no background route`;
+	if (tool === "click" || tool === "scroll" || tool === "drag") return "no pen route for this pointer input (KWin 6.3 or later is needed)";
+	return "KWin has one seat: no background route for keys to a window";
+}
 
 export function normalizeHotkey(keyOrChord) {
 	if (Array.isArray(keyOrChord)) return keyOrChord.map((part) => String(part).trim()).filter(Boolean).join("+");
@@ -144,8 +176,16 @@ function windowHandle(api, win) {
  * the focused one (null for none). `rpcs` lists every call that reached the server.
  */
 export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
-	const state = { focused: options.focused === undefined ? 0 : options.focused, nodes: options.nodes ?? NODES, captures: [], lastTree: {}, reads: 0, latestSnapshot: null, refusals: [] };
+	const state = { focused: options.focused === undefined ? 0 : options.focused, nodes: options.nodes ?? NODES, captures: [], lastTree: {}, reads: 0, latestSnapshot: null, refusals: [], noticed: false, blindSends: [] };
 	const rpcs = [];
+	const deliverInput = async (tool, args) => {
+		if (options.app?.onInput && INPUT_TOOLS.has(tool)) {
+			const element = (a) => (state.lastTree[a.window_id] ?? [])[a.element_index];
+			const reply = await options.app.onInput({ tool, args, state, windows, element });
+			return reply ?? { ok: true, tool };
+		}
+		return { ok: true, tool };
+	};
 	const listing = (w) => ({
 		window_id: w.window_id,
 		title: w.title,
@@ -220,12 +260,22 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 				return meta;
 			}
 			default: {
-				if (options.app?.onInput && INPUT_TOOLS.has(tool)) {
-					const element = (a) => (state.lastTree[a.window_id] ?? [])[a.element_index];
-					const reply = await options.app.onInput({ tool, args, state, windows, element });
-					return reply ?? { ok: true, tool };
+				const background = args.delivery === "background";
+				const route = background ? backgroundRoute(tool, args, options) : null;
+				if (background && !route) {
+					if (!state.noticed) {
+						state.noticed = true;
+						return { ok: false, tool, background: { requested: true, used: false, delivered: false, reason: noRouteReason(tool, args), retry_to_continue: true }, message: `${tool}: no background route; normal input would move the keyboard focus and pointer` };
+					}
+					state.blindSends.push({ tool, args: { ...args } });
 				}
-				return { ok: true, tool };
+				if (route === "kwin-pen") {
+					const i = windows.findIndex((x) => x.window_id === args.window_id);
+					if (i >= 0) state.focused = i;
+				}
+				const reply = await deliverInput(tool, args);
+				if (!background) return reply;
+				return { ...reply, background: route ? { requested: true, used: true, route } : { requested: true, used: false } };
 			}
 		}
 	};

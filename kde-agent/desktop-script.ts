@@ -21,8 +21,10 @@
  * - A dialog that opens during the run from the same app as a listed window (same app id and pid) is
  *   allowed too, once it is checked to be a dialog. Terminals are never allowed this way.
  * - Before each input the prelude waits while the operator is using the input
- *   (the takeover pause), focuses the target window and checks the focus, then
- *   sends the input and records its span. See takeover-setup.ts and the README.
+ *   (the takeover pause), then sends it by a route that takes no keyboard focus where
+ *   one exists (an AT-SPI action, element text, a pointer tap). Keys sent to a window
+ *   focus that window first and check the focus. It records each input's span. See
+ *   takeover-setup.ts and the README.
  * - A process that exits or stops answering is replaced on the next call.
  */
 
@@ -63,11 +65,11 @@ export const DESCRIPTION = [
 	"Run ONE JavaScript plan on the KDE desktop: the whole task, one call.",
 	"",
 	"Rules:",
-	"- windows: only the windows the task names, and a dialog that opens during the run from one of them (noted in the result). Other windows refuse input. Reads are free.",
+	"- windows: only the windows the task names, and a dialog that opens during the run from one of them. Other windows refuse input. Reads are free.",
 	"- await every desktop call (a missing await is added, and the result says so). win.title is a property, not a method.",
 	"- Matchers {role, name, text, state}: case-insensitive substrings (exactName, exactRole: exact). No wildcards. Menu, label and list items need {interactive_only: false}.",
-	"- Find a window: waitWindow('part of the title or app id'); desktop.window(/re/) needs an exact match.",
-	"- Top-level input (desktop.click, hotkey) goes to the last window used: name one first.",
+	"- Find a window: waitWindow('title or app id'); desktop.window(/re/) needs an exact match.",
+	"- Top-level input and hotkey go to the last window used: name one first. Prefer element actions (el.setValue, el.press('Enter'), el.click): they take no focus.",
 	"- check(cond, msg) throws msg if cond is false. End with return {...}. Terminal windows are off limits. Runs stop at 120 s.",
 	"",
 	"Recipes: use these helpers FIRST; write low-level steps only when no helper fits or the helper failed (its error lists what it saw).",
@@ -78,12 +80,12 @@ export const DESCRIPTION = [
 	"- rename in Dolphin: await dolphinRename(win, 'a.txt', 'b.txt'); new folder: await dolphinNewFolder(win, 'x')",
 	"- see: return await look(win) (text outline), or await shot({win}) (the image comes back in the result)",
 	"- click: await clickByName(win, 'OK') or el.click(); a point from el.bounds: await clickTree(win, x, y)",
-	"- shot() and win.screenshot() images come back in the result (the last 3); never read or present a shot file.",
+	"- shot() and win.screenshot() images come back in the result (the last 3). Never read a shot file.",
 	"",
-	"Helpers (each waits, retries and reads the tree first):",
+	"Helpers (each waits and retries):",
 	"- waitWindow(m, {timeout}) -> win. dialog(m, {since: await windowIds()}) -> win. focusAndCheck(win).",
 	"- clickByName(win, name, {role}). fill(win, {Label: 'text' | true/false}) -> ok | unverified.",
-	"- menu(win, path, {set}) -> true|false (check item's state after). expectText(win, text) throws unless the title or tree has it.",
+	"- menu(win, path, {set}) -> true|false (the check state after). expectText(win, text) throws unless the title or tree has it.",
 	"- shot({win, region, scale, afterMs}) -> {file}. show(file or shot result) sends an image. changed(win, region, fn) -> true/false.",
 	"- look(win or el, {role, max}) -> text outline. clickTree(win, x, y): a tree point.",
 	"Verify with text first (expectText, titles, names, states); shot, changed only when text cannot tell.",
@@ -120,6 +122,8 @@ export const PAUSE_BUDGET_RESERVE_MS = 10_000;
 /** The log line when the REPL has no takeover channel. */
 const NO_CHANNEL_NOTE = "takeover pause unavailable: no takeover channel in this REPL (the launcher or the node wrapper is off)";
 const TOP_HINT = "top-level input needs a window the script has targeted first: use a window handle (const win = await desktop.window(...); then win.click(...)).";
+/** The log line the prelude writes for each window activation it sends: "<tool>|<reason>". Taken out of the logs. */
+export const FOCUS_MARK = "__gcFocus:";
 
 /**
  * Identity lines, top level of the prelude (outside the gate block), so the helpers use the same
@@ -141,10 +145,20 @@ const IDENTITY_LINES = [
  * deadline and the channel are set on every call. Written as one line with no
  * comments (see buildPrelude).
  *
- * Input (INPUT) goes through st.inputCall: the takeover wait (st.gcPause), then
- * the focus of the target window with a check (st.gcFocus), then the call, then a
- * journal span for the injection (input/takeover.py). The target is the window
- * handle's window_id, or for top-level input the window the script last targeted.
+ * Input (INPUT) goes through st.inputCall, which picks a route for the call (routeOf):
+ * - atspi: set_value, perform_action, and a click on an element with no point. No focus.
+ * - element: type_text, and press_key with Enter or space, on an element. The call adds
+ *   delivery "background". A no-route notice gets the fallback below.
+ * - pointer: click, scroll or drag at a point of a window handle. The call adds delivery
+ *   "background" (a pen tap; the user's pointer stays). A no-route notice gets the fallback below.
+ * - focus: every other input (keys with no element, top-level input). The window is
+ *   focused and checked, then the input is sent.
+ * Fallback: the window is focused and checked, then the input is sent without delivery.
+ * The takeover wait runs before each input, except an atspi or element input on a window
+ * that is not focused. The server sends later no-route input with focus, so after one
+ * notice (st.noRoute) an element input waits for the operator first, as focused input does.
+ * Each activation is logged with FOCUS_MARK and reported in the result. A journal span
+ * covers each input (input/takeover.py).
  */
 const GATE_LINES = [
 	"const INPUT = new Set(['click', 'type_text', 'press_key', 'perform_action', 'set_value', 'scroll', 'drag', 'activate_window', 'move_window', 'resize_window']);",
@@ -160,8 +174,26 @@ const GATE_LINES = [
 	"const gate = async (tool, args) => { const a = args && typeof args === 'object' ? args : {}; const has = a.window_id !== undefined && a.window_id !== null; if (READ.has(tool)) { if (has) st.lastTarget = a.window_id; return; } if (!INPUT.has(tool)) throw new Error('tool not allowed in desktop_script: ' + String(tool)); if (!Array.isArray(st.allow) || st.allow.length === 0) throw notListed(String(tool)); if (has) { await judgeId(a.window_id); st.lastTarget = a.window_id; return; } if (TARGET.some((k) => a[k] !== undefined && a[k] !== null)) throw notListed(String(tool) + ' needs a window_id'); if (st.lastTarget === null || st.lastTarget === undefined) throw new Error(" + JSON.stringify(TOP_HINT) + "); await judgeId(st.lastTarget); };",
 	"const gcNote = (msg) => { if (!st.noted) { st.noted = true; console.log(msg); } };",
 	"st.gcPause = async () => { const ch = st.channel; if (!ch) { gcNote(" + JSON.stringify(NO_CHANNEL_NOTE) + "); return; } let heartbeat = false; for (;;) { const manual = ch.paused(); let reply; try { reply = await ch.query({ op: 'check', wait: heartbeat, manual, pill: !!st.pillShown }); } catch (err) { reply = { ok: false, error: String((err && err.message) || err) }; } if (!reply || typeof reply !== 'object') reply = { ok: false, error: 'bad reply' }; if (reply.ok === false) gcNote('takeover pause unavailable: ' + String(reply.error || 'no answer')); const takeover = reply.ok !== false && reply.remaining > 0; if (!manual && !takeover) return; if (Date.now() >= st.deadline) throw new Error('paused by the user; run the script again'); heartbeat = true; await sleep(200); } };",
-	"st.gcFocus = async (wid) => { const cur = await st.origCall('focused_window', {}); if (cur && cur.focused_window && cur.focused_window.window_id === wid) return; await st.origCall('activate_window', { window_id: wid }); const after = await st.origCall('focused_window', {}); if (!(after && after.focused_window && after.focused_window.window_id === wid)) throw new Error('could not focus the window the script targets (focus not verified); no input sent'); };",
-	"st.inputCall = async (tool, args, options) => { const a = args && typeof args === 'object' ? args : {}; const target = (a.window_id !== undefined && a.window_id !== null) ? a.window_id : st.lastTarget; await st.gcPause(); const began = Date.now() / 1000; try { await st.gcFocus(target); return await st.origCall(tool, args, options); } finally { if (st.channel) st.channel.span(began, Date.now() / 1000); } };",
+	"const ELEMENT_KEYS = ['element_index', 'element_identifier', 'role', 'name'];",
+	"const ROUTE_KEY = /^(enter|return|kp_enter|space| )$/i;",
+	"const POINTER_TOOLS = new Set(['click', 'scroll', 'drag']);",
+	"const hasSet = (a, keys) => keys.some((k) => a[k] !== undefined && a[k] !== null);",
+	"const routeOf = (tool, a) => { if (a.delivery === 'focus') return 'focus'; const elem = hasSet(a, ELEMENT_KEYS); const coords = hasSet(a, [tool === 'drag' ? 'start_x' : 'x']); if (tool === 'set_value' || tool === 'perform_action') return elem ? 'atspi' : 'focus'; if (tool === 'click' && elem && !coords) return 'atspi'; if (tool === 'type_text' && elem) return 'element'; if (tool === 'press_key' && elem) return ROUTE_KEY.test(String(a.key)) ? 'element' : 'focus'; if (POINTER_TOOLS.has(tool) && coords && !elem && hasSet(a, ['window_id'])) return 'pointer'; return 'focus'; };",
+	"const bgOf = (reply) => (reply && typeof reply === 'object' && reply.background && typeof reply.background === 'object' ? reply.background : null);",
+	"const bgUsed = (reply) => { const b = bgOf(reply); return !!b && b.used === true; };",
+	"const bgNotice = (reply) => { const b = bgOf(reply); return !!b && b.used !== true && b.retry_to_continue === true; };",
+	"st.why = null;",
+	"st.noRoute = false;",
+	"st.note = (tool, why) => console.log(" + JSON.stringify(FOCUS_MARK) + " + tool + '|' + (st.why || why));",
+	"st.plain = (args) => { if (!args || typeof args !== 'object' || args.delivery === undefined) return args; const out = Object.assign({}, args); delete out.delivery; return out; };",
+	"st.withWhy = async (text, fn) => { const prev = st.why; st.why = text; try { return await fn(); } finally { st.why = prev; } };",
+	"st.focusedId = async () => { const cur = await st.origCall('focused_window', {}); return cur && cur.focused_window ? cur.focused_window.window_id : null; };",
+	"st.pauseIfFocused = async (wid) => { if ((await st.focusedId()) === wid) await st.gcPause(); };",
+	"st.gcFocus = async (wid, tool, why) => { if ((await st.focusedId()) === wid) return; st.note(tool, why); await st.origCall('activate_window', { window_id: wid }); const after = await st.origCall('focused_window', {}); if (!(after && after.focused_window && after.focused_window.window_id === wid)) throw new Error('could not focus the window the script targets (focus not verified); no input sent'); };",
+	"st.focusThenSend = async (wid, tool, args, options, why) => { await st.gcFocus(wid, tool, why); return st.origCall(tool, st.plain(args), options); };",
+	"st.routeFirst = async (kind, target, tool, a, args, options) => { const before = kind === 'pointer' ? await st.focusedId() : null; if (kind === 'element' && st.noRoute) await st.gcPause(); const reply = await st.origCall(tool, Object.assign({}, a, { delivery: 'background' }), options); if (bgUsed(reply)) { if (kind === 'pointer' && before !== target) st.note(tool, 'pen tap gives the window focus'); return reply; } st.noRoute = true; if (!bgNotice(reply)) { st.note(tool, 'sent with focus, no background route'); return reply; } if (kind === 'element') await st.gcPause(); return st.focusThenSend(target, tool, args, options, 'no background route'); };",
+	"st.focusedInput = async (target, tool, a, args, options) => { const why = tool === 'activate_window' ? 'script asked for focus' : hasSet(a, ELEMENT_KEYS) ? 'no background route' : (tool === 'press_key' || tool === 'type_text') ? 'keys need the focus' : 'input needs the focus'; await st.gcFocus(target, tool, why); return st.origCall(tool, st.plain(args), options); };",
+	"st.inputCall = async (tool, args, options) => { const a = args && typeof args === 'object' ? args : {}; const target = (a.window_id !== undefined && a.window_id !== null) ? a.window_id : st.lastTarget; const kind = routeOf(tool, a); if (kind === 'atspi' || kind === 'element') await st.pauseIfFocused(target); else await st.gcPause(); const began = Date.now() / 1000; try { if (kind === 'atspi') return await st.origCall(tool, st.plain(args), options); if (kind === 'element' || kind === 'pointer') return await st.routeFirst(kind, target, tool, a, args, options); return await st.focusedInput(target, tool, a, args, options); } finally { if (st.channel) st.channel.span(began, Date.now() / 1000); } };",
 	"st.noteList = (res) => { if (!st.baseline) st.baseline = ((res && res.windows) || []).map((x) => x.window_id); return res; };",
 	"st.listWindows = async () => st.noteList(await st.origCall('list_windows', {}));",
 	"d.call = async (tool, args, options) => { await gate(tool, args); if (READ.has(tool)) { if (tool === 'screenshot') return st.rawShot(args, options); const reply = await st.origCall(tool, args, options); if (tool === 'list_windows') st.noteList(reply); return reply; } return st.inputCall(tool, args, options); };",
@@ -250,6 +282,8 @@ export interface ReplOutcome {
 	images: ReplImage[];
 	/** Files the run sent (shot, show, a raw screenshot), in order. The marker lines are not in `logs`. */
 	sent: string[];
+	/** The window activations of the run, each "<tool>|<reason>". Undefined when the run did not report (a timeout, a transport error). */
+	focus?: string[];
 }
 
 interface Reply {
@@ -471,6 +505,24 @@ function failure(error: string): ReplOutcome {
 	return { ok: false, error, logs: [], timedOut: TIMEOUT_RE.test(error), images: [], sent: [] };
 }
 
+const FOCUS_SHOWN = 6;
+
+/**
+ * The focus line of a run: "focus: not taken", or "focus taken N times: <tool> (<reason>), ..." (at most six items).
+ * An undefined argument means the run did not report its focus data.
+ */
+export function focusLine(entries: string[] | undefined): string {
+	if (entries === undefined) return "focus: not reported (the run stopped before it finished)";
+	if (entries.length === 0) return "focus: not taken";
+	const items = entries.map((entry) => {
+		const cut = entry.indexOf("|");
+		return cut < 0 ? entry : `${entry.slice(0, cut)} (${entry.slice(cut + 1)})`;
+	});
+	const shown = items.slice(0, FOCUS_SHOWN);
+	const more = items.length > shown.length ? `, +${items.length - shown.length} more` : "";
+	return `focus taken ${entries.length} ${entries.length === 1 ? "time" : "times"}: ${shown.join(", ")}${more}`;
+}
+
 function errorText(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
 }
@@ -479,16 +531,18 @@ function stringLogs(logs: unknown): string[] {
 	return Array.isArray(logs) ? logs.map((line) => String(line)) : [];
 }
 
-/** Takes the send markers out of the log lines: each one names a file the run sent. */
-function splitSent(logs: unknown): { logs: string[]; sent: string[] } {
+/** Takes the send and focus markers out of the log lines: each send marker names a file the run sent, each focus marker one activation. */
+function splitMarks(logs: unknown): { logs: string[]; sent: string[]; focus: string[] } {
 	const kept: string[] = [];
 	const sent: string[] = [];
+	const focus: string[] = [];
 	for (const line of stringLogs(logs)) {
 		const text = line.trim();
 		if (text.startsWith(SEND_MARK)) sent.push(text.slice(SEND_MARK.length));
+		else if (text.startsWith(FOCUS_MARK)) focus.push(text.slice(FOCUS_MARK.length));
 		else kept.push(line);
 	}
-	return { logs: kept, sent };
+	return { logs: kept, sent, focus };
 }
 
 /** Turn one JSON-RPC reply of the `js` tool into an outcome. Exported for tests. */
@@ -514,12 +568,13 @@ export function parseReply(reply: Reply): ReplOutcome {
 	if (payload && typeof payload.ok === "boolean") {
 		const ok = payload.ok === true && result.isError !== true;
 		const error = ok ? undefined : String(payload.error || "script failed");
-		const { logs, sent } = splitSent(payload.logs);
+		const { logs, sent, focus } = splitMarks(payload.logs);
 		return {
 			ok,
 			value: payload.value,
 			logs,
 			sent,
+			focus,
 			error,
 			elapsedMs: typeof payload.elapsed_ms === "number" ? payload.elapsed_ms : undefined,
 			timedOut: !ok && TIMEOUT_RE.test(error ?? ""),
@@ -1394,7 +1449,7 @@ export function registerDesktopScript(pi: ExtensionAPI, Type: TypeBox, options: 
 			const tipNote = tip ? `\n${tip}` : "";
 			return {
 				content: [
-					{ type: "text" as const, text: watchNote + fixNote + formatOutcome(outcome, effectiveS, prelude, [...dropNote, ...shown.notes]) + tipNote },
+					{ type: "text" as const, text: watchNote + fixNote + formatOutcome(outcome, effectiveS, prelude, [focusLine(outcome.focus), ...dropNote, ...shown.notes]) + tipNote },
 					...shown.images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })),
 				],
 				details: { ok: outcome.ok, timedOut: outcome.timedOut, elapsedMs: outcome.elapsedMs, timeoutS, shown: shown.images.length, autoFixed: fixed.fixes.length },

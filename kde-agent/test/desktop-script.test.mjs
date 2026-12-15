@@ -38,7 +38,7 @@ process.env.KDE_AGENT_STATE_DIR = STATE_DIR;
 const SHOTS = join(STATE_DIR, "shots");
 mkdirSync(SHOTS, { recursive: true, mode: 0o700 });
 const { default: extension } = await import("../index.ts");
-const { DesktopRepl, DESCRIPTION, MAX_WINDOWS, SHOT_READ_REASON, SCREEN_PICTURE, CLOSE_TIP, NEW_FOLDER_TIP, RENAME_TIP, SAVE_TIP, autoAwait, autoFixNote, buildPrelude, clampTimeoutS, formatOutcome, hintFor, lastShown, parseReply, parseWindows, recipeTip, shotReadBlock, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
+const { DesktopRepl, DESCRIPTION, FOCUS_MARK, MAX_WINDOWS, SHOT_READ_REASON, SCREEN_PICTURE, CLOSE_TIP, NEW_FOLDER_TIP, RENAME_TIP, SAVE_TIP, autoAwait, autoFixNote, buildPrelude, clampTimeoutS, focusLine, formatOutcome, hintFor, lastShown, parseReply, parseWindows, recipeTip, shotReadBlock, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
 const { Type: StubType } = await import("./typebox-stub.mjs");
 
 const FAKE_SERVER = fileURLToPath(new URL("./fake-mcp.mjs", import.meta.url));
@@ -1055,35 +1055,50 @@ describe("prelude: takeover pause, focus and spans", () => {
 		assert.equal(channel.calls.spans.length, 1);
 	});
 
-	test("focus moves to the target before the input, and the input follows only after focus is verified", async () => {
+	test("a pointer click on a window takes the pen route: one tap, no activate_window, and the tap focuses the window", async () => {
 		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
 		const channel = fakeChannel();
 		const run = runtime(fake.desktop, { windows: ["KCalc", "Zen"], channel }).run;
 		const from = fake.rpcs.length;
 		await run(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 5, y: 5 });`);
-		const tools = inputsSince(fake.rpcs, from).map((r) => r.tool);
-		assert.deepEqual(tools, ["activate_window", "click"]);
 		const seq = fake.rpcs.slice(from).map((r) => r.tool);
-		assert.deepEqual(seq, ["list_windows", "focused_window", "activate_window", "focused_window", "click"], "allow-list, focus check, focus, verify, then the input");
+		assert.deepEqual(seq, ["list_windows", "focused_window", "click"], "allow-list, focus read, then the tap");
+		assert.equal(inputsSince(fake.rpcs, from)[0].args.delivery, "background");
+		assert.equal(fake.state.focused, 0, "the tap gave KCalc (index 0) the focus");
+	});
+
+	test("without a pen route, the input follows only after the focus is verified: notice, focus, verify, then the click", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1, penRoute: false });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: ["KCalc", "Zen"], channel }).run;
+		const from = fake.rpcs.length;
+		await run(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 5, y: 5 });`);
+		const seq = fake.rpcs.slice(from).map((r) => r.tool);
+		assert.deepEqual(seq, ["list_windows", "focused_window", "click", "focused_window", "activate_window", "focused_window", "click"], "allow-list, focus read, the notice, focus check, focus, verify, then the input");
+		const clicks = fake.rpcs.slice(from).filter((r) => r.tool === "click");
+		assert.equal(clicks[0].args.delivery, "background", "the first click asks for the pen route");
+		assert.equal(clicks[1].args.delivery, undefined, "the click that lands is focused input, sent after the verify");
+		assert.equal(fake.state.blindSends.length, 0);
 	});
 
 	test("an input whose window cannot take focus is refused, and the click is not sent", async () => {
-		const fake = fakeDesktop([KCALC, ZEN], { focused: 1, focusable: false });
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1, focusable: false, penRoute: false });
 		const channel = fakeChannel();
 		const run = runtime(fake.desktop, { windows: ["KCalc", "Zen"], channel }).run;
 		const from = fake.rpcs.length;
 		await assert.rejects(run(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 5, y: 5 });`), /could not focus the window the script targets/);
-		assert.equal(inputsSince(fake.rpcs, from).some((r) => r.tool === "click"), false);
+		assert.equal(inputsSince(fake.rpcs, from).filter((r) => r.tool === "click" && r.args.delivery === undefined).length, 0, "no focused click was sent");
 	});
 
 	test("a window handle's input uses that handle's window, not the last one targeted", async () => {
-		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0, penRoute: false });
 		const channel = fakeChannel();
 		const run = runtime(fake.desktop, { windows: ["KCalc", "Zen"], channel }).run;
 		const from = fake.rpcs.length;
 		await run(`${KC_TARGET} await desktop.call('click', { window_id: ${ZEN.window_id}, x: 1, y: 1 });`);
 		const activate = inputsSince(fake.rpcs, from).find((r) => r.tool === "activate_window");
 		assert.equal(activate.args.window_id, ZEN.window_id);
+		assert.equal(inputsSince(fake.rpcs, from).find((r) => r.tool === "click" && r.args.delivery === undefined).args.window_id, ZEN.window_id);
 	});
 
 	test("the pause is per input: each input checks again", async () => {
@@ -1094,6 +1109,160 @@ describe("prelude: takeover pause, focus and spans", () => {
 		assert.equal(channel.calls.queries.length, 3);
 		assert.equal(channel.calls.spans.length, 3);
 	});
+
+	/** The input and focus calls since index `from`, in order (reads that the gate makes for the allow-list are left out). */
+	const motionOf = (fake, from) => fake.rpcs.slice(from).map((r) => r.tool).filter((t) => MOTION.has(t));
+	const MOTION = new Set(["activate_window", "focused_window", "press_key", "type_text", "set_value", "perform_action", "click", "scroll", "drag"]);
+	const ENTRY = "const z = await desktop.window('Zen'); const e = await z.find({ role: 'entry' });";
+
+	test("an AT-SPI set_value on an unfocused allowed window sends no activate_window, and the focus stays where it was", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: ["Zen"], channel }).run;
+		const from = fake.rpcs.length;
+		await run(`${ENTRY} await e.setValue('hello');`);
+		assert.deepEqual(inputsSince(fake.rpcs, from).map((r) => r.tool), ["set_value"]);
+		assert.equal(fake.state.focused, 0, "KCalc keeps the focus");
+		assert.equal(channel.calls.queries.length, 0, "not focused: no operator wait");
+		assert.equal(channel.calls.spans.length, 1, "the input still leaves its span");
+	});
+
+	test("an AT-SPI set_value on the focused window keeps the operator wait", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: ["Zen"], channel }).run;
+		await run(`${ENTRY} await e.setValue('hello');`);
+		assert.equal(channel.calls.queries.length, 1, "one check before the input, as for any input");
+		assert.equal(channel.calls.queries[0].wait, false);
+	});
+
+	test("an element action and an element click with no point send no activate_window and no delivery", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const run = runtime(fake.desktop, { windows: ["Zen"] }).run;
+		const from = fake.rpcs.length;
+		await run(`${ENTRY} await e.performAction('click'); await e.click(); await z.click('Close tab');`);
+		const sent = inputsSince(fake.rpcs, from);
+		assert.deepEqual(sent.map((r) => r.tool), ["perform_action", "click", "click"]);
+		assert.ok(sent.every((r) => r.args.delivery === undefined), "no delivery on a click or an action");
+		assert.equal(fake.state.focused, 0, "the focus did not move");
+	});
+
+	test("an element type_text and a press of Enter carry delivery background, take no focus, and get no notice", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const run = runtime(fake.desktop, { windows: ["Zen"] }).run;
+		const from = fake.rpcs.length;
+		await run(`${ENTRY} await e.type('hi'); await e.press('Enter');`);
+		const sent = inputsSince(fake.rpcs, from);
+		assert.deepEqual(sent.map((r) => r.tool), ["type_text", "press_key"]);
+		assert.ok(sent.every((r) => r.args.delivery === "background"));
+		assert.equal(fake.state.focused, 0, "the focus did not move");
+		assert.equal(fake.state.noticed, false, "the AT-SPI route answered: no notice");
+		assert.equal(fake.state.blindSends.length, 0);
+	});
+
+	test("a chord on an element has no background route: the window is focused and checked first, and no route is tried", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: ["Zen"], logs }).run;
+		const from = fake.rpcs.length;
+		await run(`${ENTRY} await e.press('Control+a');`);
+		assert.deepEqual(motionOf(fake, from), ["focused_window", "activate_window", "focused_window", "press_key"], "focus read, activate, verify, then the key");
+		assert.equal(inputsSince(fake.rpcs, from).find((r) => r.tool === "press_key").args.delivery, undefined);
+		assert.equal(fake.state.noticed, false, "no background try");
+		assert.deepEqual(logs.filter((l) => l.startsWith(FOCUS_MARK)), [`${FOCUS_MARK}press_key|no background route`]);
+	});
+
+	test("a notice on an element key: the window is focused, verified, and the key is sent with no delivery", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0, atSpiRoute: false });
+		const run = runtime(fake.desktop, { windows: ["Zen"] }).run;
+		const from = fake.rpcs.length;
+		await run(`${ENTRY} await e.type('hi');`);
+		assert.deepEqual(motionOf(fake, from), ["focused_window", "type_text", "focused_window", "activate_window", "focused_window", "type_text"], "read, the notice, read, activate, verify, the typing");
+		const typed = inputsSince(fake.rpcs, from).filter((r) => r.tool === "type_text");
+		assert.equal(typed[0].args.delivery, "background");
+		assert.equal(typed[1].args.delivery, undefined, "the typing that lands is focused input, sent after the verify");
+		assert.equal(fake.state.blindSends.length, 0);
+	});
+
+	test("after one notice, a later element key still tries its route first and waits for the operator; the server's focused send is reported", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0, atSpiRoute: false });
+		const channel = fakeChannel();
+		const logs = [];
+		const session = runtime(fake.desktop, { windows: ["Zen"], channel, logs });
+		await session.run(`${ENTRY} await e.type('a');`);
+		const from = fake.rpcs.length;
+		const queries = channel.calls.queries.length;
+		await session.run(`${ENTRY} await e.type('b');`);
+		const typed = inputsSince(fake.rpcs, from).filter((r) => r.tool === "type_text");
+		assert.equal(typed.length, 1, "one send");
+		assert.equal(typed[0].args.delivery, "background", "the route is tried again");
+		assert.equal(fake.state.blindSends.length, 1, "the server sent it with focus");
+		assert.ok(channel.calls.queries.length > queries, "the operator wait ran before the send");
+		assert.ok(logs.includes(`${FOCUS_MARK}type_text|sent with focus, no background route`));
+	});
+
+	test("a pen notice does not turn off the element route: a later element key goes in the background", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0, penRoute: false });
+		const session = runtime(fake.desktop, { windows: ["KCalc", "Zen"] });
+		await session.run(`await desktop.call('click', { window_id: ${ZEN.window_id}, x: 5, y: 5 });`);
+		const from = fake.rpcs.length;
+		await session.run(`${ENTRY} await e.type('b');`);
+		const typed = inputsSince(fake.rpcs, from).filter((r) => r.tool === "type_text");
+		assert.equal(typed.length, 1);
+		assert.equal(typed[0].args.delivery, "background");
+		assert.equal(fake.state.blindSends.length, 0);
+	});
+
+	test("a window-only hotkey focuses the window, verifies it, and sends the key with no delivery: KWin has no route for it", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: ["Zen"], logs }).run;
+		const from = fake.rpcs.length;
+		await run("const z = await desktop.window('Zen'); await z.hotkey(['Control', 's']);");
+		assert.deepEqual(motionOf(fake, from), ["focused_window", "activate_window", "focused_window", "press_key"]);
+		assert.equal(inputsSince(fake.rpcs, from)[0].args.delivery, undefined);
+		assert.equal(fake.state.noticed, false, "no background try for window keys");
+		assert.deepEqual(logs.filter((l) => l.startsWith(FOCUS_MARK)), [`${FOCUS_MARK}press_key|keys need the focus`]);
+	});
+
+	test("a pen tap that gives the window the focus is logged as a focus event; a tap on the focused window is not", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: ["KCalc", "Zen"], logs }).run;
+		await run(`await desktop.call('click', { window_id: ${ZEN.window_id}, x: 5, y: 5 });`);
+		assert.equal(fake.state.focused, 1, "the tap focused Zen");
+		assert.deepEqual(logs.filter((l) => l.startsWith(FOCUS_MARK)), [`${FOCUS_MARK}click|pen tap gives the window focus`]);
+		const again = [];
+		const fake2 = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const run2 = runtime(fake2.desktop, { windows: ["KCalc", "Zen"], logs: again }).run;
+		await run2(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 5, y: 5 });`);
+		assert.deepEqual(again.filter((l) => l.startsWith(FOCUS_MARK)), []);
+	});
+
+	test("a pointer click keeps the operator wait: one check runs before the tap", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
+		const channel = fakeChannel();
+		const run = runtime(fake.desktop, { windows: ["KCalc", "Zen"], channel }).run;
+		await run(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 5, y: 5 });`);
+		assert.equal(channel.calls.queries.length, 1);
+		assert.equal(channel.calls.queries[0].wait, false);
+		assert.equal(channel.calls.spans.length, 1);
+	});
+
+	test("after a pen notice, a later pointer click tries the pen again; the server's focused send is reported", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1, penRoute: false });
+		const logs = [];
+		const session = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		await session.run(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 5, y: 5 });`);
+		const from = fake.rpcs.length;
+		await session.run(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 6, y: 6 });`);
+		const clicks = inputsSince(fake.rpcs, from).filter((r) => r.tool === "click");
+		assert.equal(clicks.length, 1);
+		assert.equal(clicks[0].args.delivery, "background");
+		assert.equal(fake.state.blindSends.length, 1);
+		assert.ok(logs.includes(`${FOCUS_MARK}click|sent with focus, no background route`));
+	});
+
 });
 
 // --- 4. Client (fake MCP server) -------------------------------------------
@@ -1300,6 +1469,90 @@ describe("formatting for the model", () => {
 		);
 		assert.match(text, /logs:\none\ntwo/);
 		assert.match(text, /1 screenshot\(s\) from the REPL not sent: use shot\(\) or show\(file\)/);
+	});
+});
+
+describe("the focus line: the window activations of a run", () => {
+	test("no activation: 'focus: not taken'", () => {
+		assert.equal(focusLine([]), "focus: not taken");
+	});
+
+	test("one activation: 'focus taken 1 time: <tool> (<reason>)'", () => {
+		assert.equal(focusLine(["click|no background route"]), "focus taken 1 time: click (no background route)");
+	});
+
+	test("several: 'focus taken N times' with each tool and reason, in order", () => {
+		assert.equal(
+			focusLine(["press_key|keys need the focus", "activate_window|script asked for focus"]),
+			"focus taken 2 times: press_key (keys need the focus), activate_window (script asked for focus)",
+		);
+	});
+
+	test("more than six are counted, and the rest say how many", () => {
+		const entries = Array.from({ length: 8 }, (_, i) => `click|reason ${i}`);
+		assert.match(focusLine(entries), /^focus taken 8 times: click \(reason 0\), .* \(reason 5\), \+2 more$/);
+	});
+
+	test("no report (a timeout, a transport error): the line says so, and does not claim 'not taken'", () => {
+		assert.equal(focusLine(undefined), "focus: not reported (the run stopped before it finished)");
+	});
+
+	test("parseReply takes the focus markers out of the logs and keeps the other lines", () => {
+		const text = JSON.stringify({ ok: true, value: 1, logs: [`${FOCUS_MARK}click|pen tap gives the window focus`, "a line"], error: null, elapsed_ms: 1 });
+		const outcome = parseReply({ result: { content: [{ type: "text", text }] } });
+		assert.deepEqual(outcome.focus, ["click|pen tap gives the window focus"]);
+		assert.deepEqual(outcome.logs, ["a line"]);
+	});
+
+	test("a plain-text reply (no payload) has no focus data", () => {
+		const outcome = parseReply({ result: { content: [{ type: "text", text: "JavaScript REPL execution timed out after 1000ms" }], isError: true } });
+		assert.equal(outcome.focus, undefined);
+	});
+
+	/** One desktop_script call through the fake REPL. `logs` go in the reply (see fake-mcp.mjs LOGS); `fail` makes the run fail. */
+	async function focusRun(logs, { fail = false, code = null } = {}) {
+		const dir = mkdtempSync(join(tmpdir(), "gc-ds-focus-"));
+		const wrapper = join(dir, "fake-computer-use-linux");
+		writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_SERVER}" "$@"\n`);
+		chmodSync(wrapper, 0o755);
+		const saved = process.env.COMPUTER_USE_LINUX_BIN;
+		process.env.COMPUTER_USE_LINUX_BIN = wrapper;
+		const pi = fakePi();
+		const control = registerDesktopScript(pi, StubType, {});
+		try {
+			const tool = pi.tools.find((t) => t.name === "desktop_script");
+			return await tool.execute("focus", { code: code ?? `LOGS:${JSON.stringify(logs)}${fail ? " FAIL" : ""}`, windows: ["KCalc"] }, undefined, undefined, {});
+		} finally {
+			control.reset("test finished");
+			if (saved === undefined) delete process.env.COMPUTER_USE_LINUX_BIN;
+			else process.env.COMPUTER_USE_LINUX_BIN = saved;
+		}
+	}
+
+	test("the result has the focus line, the marker lines are not shown in the logs", async () => {
+		const result = await focusRun([`${FOCUS_MARK}press_key|keys need the focus`, "step done"]);
+		assert.equal(result.isError, false, textOf(result));
+		assert.match(textOf(result), /^focus taken 1 time: press_key \(keys need the focus\)$/m);
+		assert.match(textOf(result), /logs:\nstep done/);
+		assert.doesNotMatch(textOf(result), /__gcFocus/);
+	});
+
+	test("a run that took no focus says 'focus: not taken'", async () => {
+		const result = await focusRun(["step done"]);
+		assert.match(textOf(result), /^focus: not taken$/m);
+	});
+
+	test("a failed run still reports its focus", async () => {
+		const result = await focusRun([`${FOCUS_MARK}activate_window|script asked for focus`], { fail: true });
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /^ERROR: boom$/m);
+		assert.match(textOf(result), /^focus taken 1 time: activate_window \(script asked for focus\)$/m);
+	});
+
+	test("a run the REPL answers with plain text (its timeout) reports the focus as not reported", async () => {
+		const result = await focusRun([], { code: "TIMEOUT" });
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /^focus: not reported \(the run stopped before it finished\)$/m);
 	});
 });
 

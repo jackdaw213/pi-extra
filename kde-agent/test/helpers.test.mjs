@@ -838,6 +838,49 @@ describe("typeInto: type into the editor and check that the text landed", () => 
 		assert.equal(await run("return typeof desktop.typeInto"), "function");
 		assert.match(DESCRIPTION, /await typeInto\(win, 'text'\)/);
 	});
+
+	test("the text goes through the editor's text route: no focus moves, and no activate_window is sent", async () => {
+		const win = { ...DOC_WIN };
+		const model = kateDocApp(win);
+		const fake = fakeDesktop([win, KCALC], { focused: 1, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const w = await waitWindow('Untitled'); return typeInto(w, 'hello');"), { typed: "hello", verified: "title" });
+		assert.equal(model.doc.text, "hello");
+		assert.equal(fake.state.focused, 1, "KCalc keeps the focus");
+		assert.equal(fake.rpcs.some((r) => r.tool === "activate_window"), false);
+		const typed = fake.rpcs.filter((r) => r.tool === "type_text");
+		assert.equal(typed.length, 1);
+		assert.equal(typed[0].args.delivery, "background");
+		assert.equal(typed[0].args.element_index !== undefined, true, "the typing is aimed at the editor element");
+	});
+
+	test("when the editor's text route refuses and nothing landed, the text is typed with the focus, once", async () => {
+		const win = { ...DOC_WIN };
+		const model = kateDocApp(win);
+		const base = model.onInput;
+		model.onInput = (call) => {
+			if (call.tool === "type_text" && call.args.element_index !== undefined) throw new Error("the field refused EditableText");
+			return base(call);
+		};
+		const fake = fakeDesktop([win, KCALC], { focused: 1, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		assert.deepEqual(await run("const w = await waitWindow('Untitled'); return typeInto(w, 'hello', { verifyMs: 400 });"), { typed: "hello", verified: "title" });
+		assert.equal(model.doc.text, "hello", "typed once");
+		assert.ok(fake.rpcs.some((r) => r.tool === "activate_window" && r.args.window_id === win.window_id), "the editor's window was focused for the fallback");
+	});
+
+	test("when the route refuses and the fallback changes nothing, the error names the route failure", async () => {
+		const win = { ...DOC_WIN };
+		const model = kateDocApp(win, [{}], { ignoreTyping: true, titleTracks: false });
+		const base = model.onInput;
+		model.onInput = (call) => {
+			if (call.tool === "type_text" && call.args.element_index !== undefined) throw new Error("the field refused EditableText");
+			return base(call);
+		};
+		const fake = fakeDesktop([win, KCALC], { focused: 1, app: model });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		await assert.rejects(run("const w = await waitWindow('Untitled'); return typeInto(w, 'lost', { verifyMs: 300 });"), /did not show .*; the editor text route failed: the field refused EditableText/);
+	});
 });
 
 // --- 5. Screenshot helpers --------------------------------------------------
@@ -1227,6 +1270,23 @@ describe("the send list, raw screenshots and show inputs", () => {
 		const { run } = runtime(fake.desktop, { windows: ["KCalc"] });
 		await assert.rejects(run(`const w = await waitWindow('KCalc'); return shot({ win: w });`), /the capture backend is gone/);
 		assert.equal(fake.rpcs.some((r) => r.tool === "activate_window"), false);
+	});
+
+	test("the focus a refused capture needs is logged as the capture's, not as a plain script focus", async () => {
+		const fake = fakeDesktop([KCALC], { focused: null });
+		const logs = [];
+		let refused = 0;
+		const call = fake.desktop.call;
+		fake.desktop.call = async (tool, args) => {
+			if (tool === "screenshot" && refused === 0) {
+				refused += 1;
+				throw new Error("window could not be focused exactly; no capture");
+			}
+			return call(tool, args);
+		};
+		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
+		await run(`const w = await waitWindow('KCalc'); return shot({ win: w, scale: 0.5 });`);
+		assert.deepEqual(logs.filter((l) => l.startsWith("__gcFocus:")), ["__gcFocus:activate_window|a capture needs the window focused"]);
 	});
 });
 
@@ -1754,6 +1814,20 @@ describe("dialog buttons: a pointer click at the centre", () => {
 		assert.equal(clicks[0].args.y, 715);
 		assert.equal(clicks[0].args.window_id, w.dlg.window_id);
 		assert.match(logs.join("\n"), /pointer click: Save/);
+	});
+
+	test("the dialog button's pointer click asks for the pen route first: no activate_window, and the dialog's own window is the target", async () => {
+		const w = saveWindows();
+		const fake = fakeDesktop([w.main, w.dlg], { focused: 0, app: { nodes: kateSaveTree, onInput: ({ tool }) => ok(tool) } });
+		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
+		const from = fake.rpcs.length;
+		await run("const dlg = await waitWindow('Save File'); return clickByName(dlg, 'Save', { role: 'push button' });");
+		const clicks = inputsSince(fake.rpcs, from).filter((r) => r.tool === "click");
+		assert.equal(clicks.length, 1, "one tap");
+		assert.equal(clicks[0].args.delivery, "background");
+		assert.equal(clicks[0].args.window_id, w.dlg.window_id);
+		assert.equal(fake.rpcs.slice(from).some((r) => r.tool === "activate_window"), false);
+		assert.equal(fake.state.focused, 1, "the tap gave the dialog the focus (the server does this for a tap)");
 	});
 
 	test("the main window's toolbar button keeps the element click (its scope is a frame, not a dialog)", async () => {
