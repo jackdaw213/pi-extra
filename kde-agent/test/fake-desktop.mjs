@@ -23,6 +23,11 @@
 //   atSpiRoute   false: no AT-SPI background route (type_text on an element, press_key Enter or space on one).
 //   penRoute     false: no pen route (click, scroll, drag at a point of a window, delivery background).
 //
+// Focus, as the server does it: a screenshot of a window raises it (raise_window defaults to true; false is
+// refused unless the window is focused). A click with no delivery at a point of a window, or on an element
+// that is not a plain left click with an AT-SPI action (click, press or toggle as its first action), is a
+// pointer click: it raises the window. A raised window is listed in state.raises. focusable false stops both.
+//
 // Background delivery (`delivery: "background"`), as the computer-use-linux server answers it:
 //   - a route that exists delivers the input. The AT-SPI routes leave the focus where it is. The pen
 //     route gives the target window the focus, as a tap does (state.focused). The reply has
@@ -56,6 +61,14 @@ const NODES = {
 };
 
 const ELEMENT_KEY_ROUTE = /^(Return|Enter|space| )$/i;
+
+/** True when the server sends this click through the element's AT-SPI action (a plain left click, first action click, press or toggle). */
+function atSpiClick(args, node) {
+	const plain = (args.button === undefined || args.button === "left") && (args.click_count === undefined || args.click_count === 1);
+	const first = Array.isArray(node?.actions) ? node.actions[0] : undefined;
+	const name = typeof first === "object" && first !== null ? first.name : first;
+	return plain && ["click", "press", "toggle"].includes(String(name ?? "").toLowerCase());
+}
 
 /** The route a background call has here ("at-spi", "kwin-pen") or null. */
 function backgroundRoute(tool, args, options = {}) {
@@ -176,7 +189,7 @@ function windowHandle(api, win) {
  * the focused one (null for none). `rpcs` lists every call that reached the server.
  */
 export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
-	const state = { focused: options.focused === undefined ? 0 : options.focused, nodes: options.nodes ?? NODES, captures: [], lastTree: {}, reads: 0, latestSnapshot: null, refusals: [], noticed: false, blindSends: [] };
+	const state = { focused: options.focused === undefined ? 0 : options.focused, nodes: options.nodes ?? NODES, captures: [], lastTree: {}, latestTree: [], reads: 0, latestSnapshot: null, refusals: [], noticed: false, blindSends: [], raises: [] };
 	const rpcs = [];
 	const deliverInput = async (tool, args) => {
 		if (options.app?.onInput && INPUT_TOOLS.has(tool)) {
@@ -221,13 +234,23 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 				const w = windows.find((x) => x.window_id === args.window_id);
 				const tree = !w ? [] : options.app?.nodes ? options.app.nodes(w, state) : state.nodes[w.title] ?? [];
 				if (w) state.lastTree[w.window_id] = tree;
+				state.latestTree = tree;
 				state.reads += 1;
 				const snapshot_id = `snap-${w?.window_id ?? "desktop"}-${state.reads}`;
 				state.latestSnapshot = snapshot_id;
-				return { snapshot_id, window_context: { window_id: w?.window_id ?? null }, accessibility_tree: tree };
+				const inline = args.max_tree_bytes === 0 ? [] : tree;
+				return { snapshot_id, window_context: { window_id: w?.window_id ?? null }, accessibility_tree: inline };
 			}
+			case "get_tree_page":
+				return { nodes: state.latestTree, next_offset: null };
 			case "screenshot": {
 				const w = windows.find((x) => x.window_id === args.window_id) ?? windows[state.focused] ?? null;
+				const target = windows.findIndex((x) => x.window_id === args.window_id);
+				if (target >= 0 && args.raise_window === false && state.focused !== target) throw new Error("raise_window=false requires the requested window to already be focused");
+				if (target >= 0 && args.raise_window !== false && options.focusable !== false && state.focused !== target) {
+					state.focused = target;
+					state.raises.push(args.window_id);
+				}
 				const scale = args.scale ?? 1;
 				const size = options.size ?? { width: 1200, height: 800 };
 				const coordinateWidth = Math.round(size.width * scale);
@@ -272,6 +295,16 @@ export function fakeDesktop(windows = [KCALC, ZEN], options = {}) {
 				if (route === "kwin-pen") {
 					const i = windows.findIndex((x) => x.window_id === args.window_id);
 					if (i >= 0) state.focused = i;
+				}
+				if (tool === "click" && !background && args.window_id !== undefined) {
+					const node = args.element_index === undefined ? null : (state.lastTree[args.window_id] ?? []).find((n) => n.index === args.element_index);
+					if (args.element_index === undefined || !atSpiClick(args, node)) {
+						const i = windows.findIndex((x) => x.window_id === args.window_id);
+						if (i >= 0 && options.focusable !== false && state.focused !== i) {
+							state.focused = i;
+							state.raises.push(args.window_id);
+						}
+					}
 				}
 				const reply = await deliverInput(tool, args);
 				if (!background) return reply;

@@ -455,9 +455,10 @@ const editorOf = (nodes) => {
 const countOf = (n) => (n.text && typeof n.text === 'object' && typeof n.text.character_count === 'number' ? n.text.character_count : null);
 const occurrences = (s, t) => (s ? s.split(t).length - 1 : 0);
 // Types text into the window's editor. The text goes through the editor's own text route (el.type: AT-SPI, no keyboard
-// focus). The editor is clicked when it has bounds. The result is checked: the editor's text holds one more copy of the text,
-// or its character count grew, or the window title changed (Kate marks a changed document with a star). When the route
-// refuses and nothing landed, the text is typed with the focus. Otherwise it throws.
+// focus). The editor is not clicked first: a click on an editor with no action takes the focus. The result is checked: the
+// editor's text holds one more copy of the text, or its character count grew, or the window title changed (Kate marks a
+// changed document with a star). When the route refuses and nothing landed, the window is focused, the editor is clicked
+// when it has bounds, and the text is typed with the focus. Otherwise it throws.
 g.typeInto = async (win, text, opts) => {
   const o = opts || {};
   const want = text === undefined || text === null ? '' : String(text);
@@ -473,8 +474,6 @@ g.typeInto = async (win, text, opts) => {
     return { text: e ? textOf(e) : null, count: e ? countOf(e) : null, title: me ? String(me.title) : String(win.title) };
   };
   const before = await snapshot();
-  if (el.bounds) await el.click();
-  await sleep(200);
   const settle = async () => {
     const end = Date.now() + verifyMs;
     for (;;) {
@@ -495,6 +494,8 @@ g.typeInto = async (win, text, opts) => {
   let out = await settle();
   if (!out.done && refused) {
     await g.focusAndCheck(win);
+    if (el.bounds) await el.click();
+    await sleep(200);
     await win.type(want);
     out = await settle();
   }
@@ -749,6 +750,11 @@ const toImageBox = (r, m) => {
 // folder and no image in the result: the file is sent with the run's other images.
 st.rawShot = async (args, options) => {
   const a = args && typeof args === 'object' ? args : {};
+  const raising = a.window_id !== undefined && a.window_id !== null && a.raise_window !== false && (await st.focusedId()) !== a.window_id;
+  if (raising) st.note('screenshot', 'screenshot raises the window');
+  try { return await st.captureRaw(a, args, options); } finally { if (raising) st.known = await st.focusedId().catch(() => st.known); }
+};
+st.captureRaw = async (a, args, options) => {
   if (a.screenshot_file_path !== undefined && a.screenshot_file_path !== null) return st.origCall('screenshot', args, options);
   const file = fileFor(null, a.format === 'jpeg' ? 'jpg' : 'png');
   const reply = await st.origCall('screenshot', Object.assign({}, a, { screenshot_file_path: file, attach: false }), options);

@@ -10,8 +10,13 @@
 //            REPL does for a screenshot the script did not return (it must not be sent)
 //   LOGS:[..] reply with those log lines (a JSON array); FAIL in the code makes the run fail
 //   TAIL     reply with value {tail}: the last 400 characters of the code (the prelude is longer than a value)
+//   SHOWPLAN reply with value {baseline, keep}: the focus plan the prelude carries (st.plan in the code)
+//   a read of focused_window with no prelude: the value of the file named by GC_FAKE_FOCUS_FILE
+//            (a JSON window, or ERROR for a failed read); no file means no focused window
 //   other    reply with {ok:true, value: {code, concurrent}}
 // `concurrent` is true when a call arrives while another is still unanswered.
+
+import { existsSync, readFileSync } from "node:fs";
 
 let buffer = "";
 let pending = 0;
@@ -29,6 +34,18 @@ function handleCall(id, code) {
 		pending--;
 		send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError } });
 	};
+	if (code.includes("focused_window") && !code.includes("__gcState")) {
+		const file = process.env.GC_FAKE_FOCUS_FILE;
+		const focus = file && existsSync(file) ? readFileSync(file, "utf8").trim() : "null";
+		if (focus === "ERROR") reply("focus read failed", true);
+		else reply(JSON.stringify({ ok: true, value: JSON.parse(focus), logs: [], error: null, elapsed_ms: 0 }));
+		return;
+	}
+	if (code.includes("SHOWPLAN")) {
+		const plan = /st\.plan = (\{.*?\});/.exec(code);
+		reply(JSON.stringify({ ok: true, value: plan ? JSON.parse(plan[1]) : null, logs: [], error: null, elapsed_ms: 0 }));
+		return;
+	}
 	if (code.includes("TIMEOUT")) {
 		reply("JavaScript REPL execution timed out after 1000ms; worker was reset.", true);
 		return;

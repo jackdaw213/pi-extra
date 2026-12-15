@@ -9,6 +9,7 @@ export const Type = {
 		...options,
 	}),
 	String: schema("string"),
+	Boolean: schema("boolean"),
 	Number: schema("number"),
 	Array: (items, options = {}) => ({ type: "array", items, ...options }),
 	Optional: (inner) => ({ ...inner, optional: true }),

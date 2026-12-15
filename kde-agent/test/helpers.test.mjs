@@ -129,7 +129,7 @@ describe("the prelude carries the helpers", () => {
 		assert.match(DESCRIPTION, /Verify with text first/);
 		assert.match(DESCRIPTION, /show\(file or shot result\) sends an image/);
 		assert.match(DESCRIPTION, /the last 3/);
-		assert.ok(DESCRIPTION.length < 3000, `description is ${DESCRIPTION.length} chars`);
+		assert.ok(DESCRIPTION.length < 3200, `description is ${DESCRIPTION.length} chars`);
 	});
 });
 
@@ -794,13 +794,13 @@ describe("typeInto: type into the editor and check that the text landed", () => 
 		assert.deepEqual(await run("const w = await waitWindow('Untitled'); return typeInto(w, 'four');"), { typed: "four", verified: "count" });
 	});
 
-	test("an editor with bounds is clicked first; the text read back from the editor verifies it", async () => {
+	test("an editor with bounds gets the text by its text route, unclicked; the text read back from the editor verifies it", async () => {
 		const win = { ...DOC_WIN };
 		const model = kateDocApp(win, [{ bounds: { x: 10, y: 40, width: 800, height: 500 }, showing: true }], { readableText: true, titleTracks: false });
 		const fake = fakeDesktop([win], { focused: 0, app: model });
 		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
 		assert.deepEqual(await run("const w = await waitWindow('Untitled'); return typeInto(w, 'hi there');"), { typed: "hi there", verified: "text" });
-		assert.deepEqual(model.doc.clicks, [{ x: 10, y: 40, width: 800, height: 500 }], "the editor was clicked once, before the typing");
+		assert.deepEqual(model.doc.clicks, [], "the editor was not clicked: a click would take the focus");
 	});
 
 	test("of several editors, the largest shown one gets the text", async () => {
@@ -811,7 +811,9 @@ describe("typeInto: type into the editor and check that the text landed", () => 
 		const fake = fakeDesktop([win], { focused: 0, app: model });
 		const { run } = runtime(fake.desktop, { windows: ["Kate"] });
 		await run("const w = await waitWindow('Untitled'); return typeInto(w, 'x');");
-		assert.deepEqual(model.doc.clicks, [big.bounds]);
+		const typed = fake.rpcs.filter((r) => r.tool === "type_text" && r.args.element_index !== undefined);
+		assert.deepEqual(typed.map((r) => r.args.element_index), [2], "the text went to the large shown editor (row 2)");
+		assert.deepEqual(model.doc.clicks, [], "and that editor was not clicked");
 	});
 
 	test("when nothing changes (no text, no count, no title change) it throws, and says so", async () => {
@@ -1286,7 +1288,7 @@ describe("the send list, raw screenshots and show inputs", () => {
 		};
 		const { run } = runtime(fake.desktop, { windows: ["KCalc"], logs });
 		await run(`const w = await waitWindow('KCalc'); return shot({ win: w, scale: 0.5 });`);
-		assert.deepEqual(logs.filter((l) => l.startsWith("__gcFocus:")), ["__gcFocus:activate_window|a capture needs the window focused"]);
+		assert.deepEqual(logs.filter((l) => l.startsWith("__gcFocus:")), ["__gcFocus:screenshot|screenshot raises the window", "__gcFocus:activate_window|a capture needs the window focused"], "the capture's own raise, then the focus the refused capture needed");
 	});
 });
 

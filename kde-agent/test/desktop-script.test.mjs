@@ -38,7 +38,7 @@ process.env.KDE_AGENT_STATE_DIR = STATE_DIR;
 const SHOTS = join(STATE_DIR, "shots");
 mkdirSync(SHOTS, { recursive: true, mode: 0o700 });
 const { default: extension } = await import("../index.ts");
-const { DesktopRepl, DESCRIPTION, FOCUS_MARK, MAX_WINDOWS, SHOT_READ_REASON, SCREEN_PICTURE, CLOSE_TIP, NEW_FOLDER_TIP, RENAME_TIP, SAVE_TIP, autoAwait, autoFixNote, buildPrelude, clampTimeoutS, focusLine, formatOutcome, hintFor, lastShown, parseReply, parseWindows, recipeTip, shotReadBlock, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
+const { DesktopRepl, DESCRIPTION, FOCUS_MARK, FOCUS_MOVED_MARK, NOTE_MARK, MAX_WINDOWS, SHOT_READ_REASON, SCREEN_PICTURE, CLOSE_TIP, NEW_FOLDER_TIP, RENAME_TIP, SAVE_TIP, autoAwait, autoFixNote, buildPrelude, clampTimeoutS, focusLine, formatOutcome, hintFor, lastShown, parseKeepFocus, parseReply, parseWindows, recipeTip, runBody, shotReadBlock, tidyError, registerDesktopScript } = await import("../desktop-script.ts");
 const { Type: StubType } = await import("./typebox-stub.mjs");
 
 const FAKE_SERVER = fileURLToPath(new URL("./fake-mcp.mjs", import.meta.url));
@@ -135,8 +135,9 @@ describe("extension wiring", () => {
 
 	test("description is short and teaches the one-plan, await, title and matcher rules", () => {
 		// The cap grew from 1200 to 1300 with the top-level input rule (takeover pause, WP2), to 2300
-		// with the helper list and the text-first rule (WP4), and to 3000 with the recipes block.
-		assert.ok(DESCRIPTION.length < 3000, `description is ${DESCRIPTION.length} chars`);
+		// with the helper list and the text-first rule (WP4), to 3000 with the recipes block, and to 3200
+		// with the keep_focus line.
+		assert.ok(DESCRIPTION.length < 3200, `description is ${DESCRIPTION.length} chars`);
 		assert.match(DESCRIPTION, /check\(cond, msg\)/);
 		assert.match(DESCRIPTION, /return \{/);
 		assert.match(DESCRIPTION, /off limits/);
@@ -148,9 +149,9 @@ describe("extension wiring", () => {
 		assert.match(DESCRIPTION, /one call/);
 	});
 
-	test("the recipes heading says to use the helpers first, and the description stays under 3000 characters", () => {
+	test("the recipes heading says to use the helpers first, and the description stays under 3200 characters", () => {
 		assert.ok(DESCRIPTION.includes("Recipes: use these helpers FIRST; write low-level steps only when no helper fits or the helper failed (its error lists what it saw)."));
-		assert.ok(DESCRIPTION.length < 3000, `description is ${DESCRIPTION.length} chars`);
+		assert.ok(DESCRIPTION.length < 3200, `description is ${DESCRIPTION.length} chars`);
 	});
 
 	test("agent/SYSTEM.md names each helper recipe inline and says to compare window ids, not titles", () => {
@@ -430,7 +431,7 @@ describe("desktop_script on the real REPL", { skip: realReady ? false : "compute
  * script; `prelude(windows)` runs the prelude again, as a later call does, with
  * a new allow-list.
  */
-function runtime(api, { guard = true, windows = ["KCalc"], limitMs, channel, logs = [], pillShown } = {}) {
+function runtime(api, { guard = true, windows = ["KCalc"], limitMs, channel, logs = [], pillShown, focusPlan, wrapped = false } = {}) {
 	const sandbox = createContext({
 		desktop: api,
 		cua: api,
@@ -440,11 +441,12 @@ function runtime(api, { guard = true, windows = ["KCalc"], limitMs, channel, log
 		...(channel ? { __gcChannel: channel } : {}),
 	});
 	const limit = limitMs ?? undefined;
-	runInContext(buildPrelude(guard, windows, limit, SHOTS, pillShown), sandbox);
+	runInContext(buildPrelude(guard, windows, limit, SHOTS, pillShown, focusPlan), sandbox);
+	const body = (code) => (wrapped ? runBody(code) : code);
 	return {
 		logs,
-		run: (code) => runInContext(`(async () => { ${code} })()`, sandbox),
-		prelude: (next, withGuard = guard) => runInContext(buildPrelude(withGuard, next, limit, SHOTS, pillShown), sandbox),
+		run: (code) => runInContext(`(async () => { ${body(code)} })()`, sandbox),
+		prelude: (next, withGuard = guard) => runInContext(buildPrelude(withGuard, next, limit, SHOTS, pillShown, focusPlan), sandbox),
 	};
 }
 
@@ -1062,7 +1064,7 @@ describe("prelude: takeover pause, focus and spans", () => {
 		const from = fake.rpcs.length;
 		await run(`await desktop.call('click', { window_id: ${KCALC.window_id}, x: 5, y: 5 });`);
 		const seq = fake.rpcs.slice(from).map((r) => r.tool);
-		assert.deepEqual(seq, ["list_windows", "focused_window", "click"], "allow-list, focus read, then the tap");
+		assert.deepEqual(seq, ["list_windows", "focused_window", "click", "focused_window"], "allow-list, focus read, the tap, the focus read after the tap");
 		assert.equal(inputsSince(fake.rpcs, from)[0].args.delivery, "background");
 		assert.equal(fake.state.focused, 0, "the tap gave KCalc (index 0) the focus");
 	});
@@ -1136,14 +1138,14 @@ describe("prelude: takeover pause, focus and spans", () => {
 		assert.equal(channel.calls.queries[0].wait, false);
 	});
 
-	test("an element action and an element click with no point send no activate_window and no delivery", async () => {
+	test("an element action (perform_action) sends no activate_window and no delivery, and the focus does not move", async () => {
 		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
 		const run = runtime(fake.desktop, { windows: ["Zen"] }).run;
 		const from = fake.rpcs.length;
-		await run(`${ENTRY} await e.performAction('click'); await e.click(); await z.click('Close tab');`);
+		await run(`${ENTRY} await e.performAction('click');`);
 		const sent = inputsSince(fake.rpcs, from);
-		assert.deepEqual(sent.map((r) => r.tool), ["perform_action", "click", "click"]);
-		assert.ok(sent.every((r) => r.args.delivery === undefined), "no delivery on a click or an action");
+		assert.deepEqual(sent.map((r) => r.tool), ["perform_action"]);
+		assert.ok(sent.every((r) => r.args.delivery === undefined), "no delivery on an action");
 		assert.equal(fake.state.focused, 0, "the focus did not move");
 	});
 
@@ -1263,6 +1265,467 @@ describe("prelude: takeover pause, focus and spans", () => {
 		assert.ok(logs.includes(`${FOCUS_MARK}click|sent with focus, no background route`));
 	});
 
+});
+
+describe("prelude: an element click takes the AT-SPI route only with a click action on its cached node", () => {
+	const ZEN_TREE = [
+		{ index: 0, role: "push button", name: "Close tab", actions: ["click"] },
+		{ index: 1, role: "push button", name: "Reload", actions: [{ name: "Press" }] },
+		{ index: 2, role: "check box", name: "Wrap", actions: ["toggle"] },
+		{ index: 3, role: "text", name: "", states: ["editable"] },
+	];
+
+	/** One run on Zen, which does not have the focus (KCalc has it). The run is raw: no focus give-back. */
+	async function clickRun(code) {
+		const app = { nodes: (w) => (w.window_id === ZEN.window_id ? ZEN_TREE : []), onInput: ({ tool }) => ({ ok: true, tool }) };
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0, app });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: ["Zen"], logs }).run;
+		const from = fake.rpcs.length;
+		await run(code);
+		const rpcs = fake.rpcs.slice(from);
+		return {
+			fake,
+			logs,
+			sent: inputsSince(fake.rpcs, from),
+			activated: rpcs.filter((r) => r.tool === "activate_window"),
+			notes: logs.filter((l) => l.startsWith(FOCUS_MARK)),
+		};
+	}
+
+	test("a plain click on an element whose first action is click keeps the AT-SPI route: no focus moves", async () => {
+		const out = await clickRun("const z = await desktop.window('Zen'); const e = await z.find({ role: 'push button', name: 'Close tab' }); await e.click();");
+		assert.deepEqual(out.sent.map((r) => r.tool), ["click"]);
+		assert.equal(out.sent[0].args.delivery, undefined);
+		assert.equal(out.activated.length, 0, "no activate_window");
+		assert.equal(out.fake.state.focused, 0, "KCalc keeps the focus");
+		assert.deepEqual(out.notes, []);
+	});
+
+	test("press and toggle count as click actions, and an action given as an object counts too", async () => {
+		const press = await clickRun("const z = await desktop.window('Zen'); await (await z.find({ role: 'push button', name: 'Reload' })).click();");
+		assert.equal(press.activated.length, 0, "Press (object form) keeps the route");
+		const toggle = await clickRun("const z = await desktop.window('Zen'); await (await z.find({ role: 'check box' })).click();");
+		assert.equal(toggle.activated.length, 0, "toggle keeps the route");
+		assert.equal(toggle.fake.state.focused, 0);
+	});
+
+	test("an element with no action takes the focus route, and the log says the click uses the pointer", async () => {
+		const out = await clickRun("const z = await desktop.window('Zen'); await (await z.find({ role: 'text' })).click();");
+		assert.deepEqual(out.notes, [`${FOCUS_MARK}click|element click uses the pointer`]);
+		assert.deepEqual(out.sent.map((r) => r.tool), ["activate_window", "click"], "the window is focused and checked, then the click");
+		assert.equal(out.sent[0].args.window_id, ZEN.window_id);
+		assert.equal(out.fake.state.focused, 1);
+	});
+
+	test("a right click or a double click takes the focus route, even on an element with a click action", async () => {
+		const right = await clickRun("const z = await desktop.window('Zen'); await (await z.find({ role: 'push button', name: 'Close tab' })).rightClick();");
+		assert.equal(right.sent.find((r) => r.tool === "click").args.button, "right");
+		assert.equal(right.activated.length, 1, "focused first");
+		const double = await clickRun("const z = await desktop.window('Zen'); await (await z.find({ role: 'push button', name: 'Close tab' })).doubleClick();");
+		assert.equal(double.sent.find((r) => r.tool === "click").args.click_count, 2);
+		assert.equal(double.activated.length, 1, "focused first");
+	});
+
+	test("a click by name or with an object_ref takes the focus route: no cached index names the element", async () => {
+		const byName = await clickRun("const z = await desktop.window('Zen'); await z.click('Close tab');");
+		assert.equal(byName.notes.length, 1);
+		assert.equal(byName.activated.length, 1);
+		const ref = await clickRun(`await desktop.call('click', { window_id: ${ZEN.window_id}, object_ref: 'obj-1' });`);
+		assert.equal(ref.activated.length, 1);
+	});
+
+	test("a click with no snapshot_id uses the latest cached snapshot, so the route follows the node it names", async () => {
+		const atSpi = await clickRun(`await desktop.call('get_app_state', { window_id: ${ZEN.window_id} }); await desktop.call('click', { window_id: ${ZEN.window_id}, element_index: 0 });`);
+		assert.equal(atSpi.activated.length, 0, "the latest snapshot names a click action");
+		const pointer = await clickRun(`await desktop.call('get_app_state', { window_id: ${ZEN.window_id} }); await desktop.call('click', { window_id: ${ZEN.window_id}, element_index: 3 });`);
+		assert.equal(pointer.activated.length, 1, "the latest snapshot names a node with no action");
+	});
+
+	test("a snapshot the cache has dropped gives the focus route", async () => {
+		const out = await clickRun(`const first = await desktop.call('get_app_state', { window_id: ${ZEN.window_id} }); for (let i = 0; i < 4; i += 1) await desktop.call('get_app_state', { window_id: ${ZEN.window_id} }); await desktop.call('click', { window_id: ${ZEN.window_id}, element_index: 0, snapshot_id: first.snapshot_id });`);
+		assert.deepEqual(out.notes, [`${FOCUS_MARK}click|element click uses the pointer`]);
+	});
+
+	test("the cache keeps the latest four snapshots: a click on the fourth-latest one keeps its route", async () => {
+		const out = await clickRun(`const first = await desktop.call('get_app_state', { window_id: ${ZEN.window_id} }); for (let i = 0; i < 3; i += 1) await desktop.call('get_app_state', { window_id: ${ZEN.window_id} }); await desktop.call('click', { window_id: ${ZEN.window_id}, element_index: 0, snapshot_id: first.snapshot_id });`);
+		assert.deepEqual(out.notes, [], "still cached: no focus");
+		assert.equal(out.activated.length, 0);
+	});
+
+	test("the nodes of a get_tree_page page are cached under the snapshot they came from", async () => {
+		const out = await clickRun(`const st = await desktop.call('get_app_state', { window_id: ${ZEN.window_id}, max_tree_bytes: 0 }); await desktop.call('get_tree_page', { snapshot_id: st.snapshot_id }); await desktop.call('click', { window_id: ${ZEN.window_id}, element_index: 0, snapshot_id: st.snapshot_id });`);
+		assert.equal(out.activated.length, 0, "the page's node names a click action");
+		assert.deepEqual(out.sent.map((r) => r.tool), ["click"]);
+	});
+
+	test("perform_action and set_value keep the AT-SPI route with no focus", async () => {
+		const out = await clickRun("const z = await desktop.window('Zen'); await (await z.find({ role: 'push button', name: 'Close tab' })).performAction('click');");
+		assert.deepEqual(out.sent.map((r) => r.tool), ["perform_action"]);
+		assert.equal(out.activated.length, 0);
+	});
+});
+
+describe("prelude: typeInto sends the text by the editor's text route first", () => {
+	const KATE = { window_id: 620, title: "Untitled — Kate", app_id: "org.kde.kate", wm_class: "org.kde.kate" };
+
+	/** A Kate-like editor: one text area with bounds and no action. Its title changes with each typing (a star). */
+	function kateApp(win, refuseElementText) {
+		const model = { typed: [], clicks: [] };
+		model.nodes = (w) =>
+			w.window_id !== win.window_id
+				? []
+				: [
+						{ index: 0, role: "frame", name: w.title, states: ["active", "showing", "visible"] },
+						{ index: 1, role: "text", name: "", states: ["editable", "enabled", "focusable", "multi-line", "sensitive", "focused", "showing", "visible"], bounds: { x: 10, y: 40, width: 800, height: 500 } },
+					];
+		model.onInput = ({ tool, args, element }) => {
+			if (tool === "click" && args.element_index !== undefined) model.clicks.push(element(args).bounds ?? null);
+			if (tool === "type_text") {
+				if (args.element_index !== undefined && refuseElementText) throw new Error("the field refused EditableText");
+				model.typed.push(args.text);
+				win.title = `Untitled (${model.typed.join("")}) * — Kate`;
+			}
+			return { ok: true, tool };
+		};
+		return model;
+	}
+
+	const TYPE = "const w = await waitWindow('Untitled'); return typeInto(w, 'hello', { verifyMs: 300 });";
+	/** The tools in order, with each run of the same tool counted once. */
+	const collapse = (tools) => tools.filter((tool, i) => i === 0 || tool !== tools[i - 1]);
+
+	test("a working text route: the text lands, no click is sent and no focus moves", async () => {
+		const win = { ...KATE };
+		const model = kateApp(win, false);
+		const fake = fakeDesktop([win, KCALC], { focused: 1, app: model });
+		const run = runtime(fake.desktop, { windows: ["Kate"] }).run;
+		const from = fake.rpcs.length;
+		const out = JSON.parse(JSON.stringify(await run(TYPE)));
+		assert.deepEqual(out, { typed: "hello", verified: "title" });
+		assert.deepEqual(model.typed, ["hello"]);
+		assert.deepEqual(model.clicks, [], "the editor was not clicked");
+		assert.deepEqual(inputsSince(fake.rpcs, from).map((r) => r.tool), ["type_text"]);
+		assert.equal(fake.state.focused, 1, "KCalc keeps the focus");
+	});
+
+	test("a refused text route with nothing landed: the window is focused, the editor clicked, then the text typed with the focus", async () => {
+		const win = { ...KATE };
+		const model = kateApp(win, true);
+		const fake = fakeDesktop([win, KCALC], { focused: 1, app: model });
+		const run = runtime(fake.desktop, { windows: ["Kate"] }).run;
+		const from = fake.rpcs.length;
+		const out = JSON.parse(JSON.stringify(await run(TYPE)));
+		assert.deepEqual(out, { typed: "hello", verified: "title" });
+		assert.deepEqual(model.typed, ["hello"], "typed once");
+		assert.deepEqual(collapse(inputsSince(fake.rpcs, from).map((r) => r.tool)), ["type_text", "activate_window", "click", "type_text"], "focusAndCheck may send the activation twice; the order is what matters");
+		assert.deepEqual(model.clicks, [{ x: 10, y: 40, width: 800, height: 500 }], "the editor was clicked after the focus");
+		assert.equal(fake.state.focused, 0, "Kate has the focus for the typing");
+	});
+});
+
+describe("prelude: a screenshot of a window that is not focused raises it, and the run notes it", () => {
+	const RAISE = `${FOCUS_MARK}screenshot|screenshot raises the window`;
+
+	test("win.screenshot of an unfocused window is noted once, and the capture raises the window", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: ["Zen"], logs }).run;
+		await run("const z = await desktop.window('Zen'); await z.screenshot({ format: 'png' });");
+		assert.deepEqual(logs.filter((l) => l.startsWith(FOCUS_MARK)), [RAISE]);
+		assert.equal(fake.state.focused, 1, "Zen was raised, as the server raises it");
+	});
+
+	test("a capture of the focused window adds no note", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: ["Zen"], logs }).run;
+		await run("const z = await desktop.window('Zen'); await z.screenshot({ format: 'png' });");
+		assert.deepEqual(logs.filter((l) => l.startsWith(FOCUS_MARK)), []);
+	});
+
+	test("shot() of an unfocused window with a file gives one note and writes the file", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: ["Zen"], logs }).run;
+		const file = await run("const z = await desktop.window('Zen'); return (await shot({ win: z, send: false })).file;");
+		assert.equal(existsSync(file), true, "the shot file exists");
+		assert.deepEqual(logs.filter((l) => l.startsWith(FOCUS_MARK)), [RAISE]);
+	});
+
+	test("raise_window false on an unfocused window is refused as the server refuses it, and no focus moves", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const logs = [];
+		const run = runtime(fake.desktop, { windows: ["Zen"], logs }).run;
+		await assert.rejects(run("const z = await desktop.window('Zen'); await z.screenshot({ raise_window: false });"), /raise_window=false requires the requested window to already be focused/);
+		assert.equal(fake.state.focused, 0);
+		assert.deepEqual(logs.filter((l) => l.startsWith(FOCUS_MARK)), []);
+	});
+});
+
+describe("prelude: the focus goes back to the window that had it before the run", () => {
+	const notesOf = (logs) => logs.filter((l) => l.startsWith(NOTE_MARK)).map((l) => l.slice(NOTE_MARK.length));
+	const movedOf = (logs) => logs.filter((l) => l.startsWith(FOCUS_MOVED_MARK)).map((l) => l.slice(FOCUS_MOVED_MARK.length));
+
+	test("a run that moved the focus gets it back at the end, and the result notes it", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const session = runtime(fake.desktop, { windows: ["Zen"], wrapped: true });
+		const from = fake.rpcs.length;
+		assert.equal(await session.run("const z = await desktop.window('Zen'); await z.focus(); return 'done';"), "done");
+		assert.equal(fake.state.focused, 0, "KCalc has the focus again");
+		assert.deepEqual(notesOf(session.logs), ['focus given back to "KCalc"']);
+		const activations = inputsSince(fake.rpcs, from).filter((r) => r.tool === "activate_window").map((r) => r.args.window_id);
+		assert.equal(activations.at(-1), KCALC.window_id, "the give-back is the last activation");
+		assert.ok(activations.includes(ZEN.window_id), "the run's own focus call came first");
+		assert.deepEqual(movedOf(session.logs), [], "the run's own activation is in the focus line, not a move");
+	});
+
+	test("the give-back also runs when the script fails, and the error still reaches the caller", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const session = runtime(fake.desktop, { windows: ["Zen"], wrapped: true });
+		await assert.rejects(session.run("const z = await desktop.window('Zen'); await z.focus(); throw new Error('boom');"), /boom/);
+		assert.equal(fake.state.focused, 0);
+		assert.deepEqual(notesOf(session.logs), ['focus given back to "KCalc"']);
+	});
+
+	test("a run that leaves the focus where it was sends no activate_window and adds no note", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const session = runtime(fake.desktop, { windows: ["KCalc"], wrapped: true });
+		const from = fake.rpcs.length;
+		await session.run("return (await desktop.focused()).title;");
+		assert.deepEqual(inputsSince(fake.rpcs, from), []);
+		assert.deepEqual(notesOf(session.logs), []);
+	});
+
+	test("keep_focus: true skips the give-back: the window the run took keeps the focus", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const session = runtime(fake.desktop, { windows: ["Zen"], wrapped: true, focusPlan: { baseline: null, keep: true } });
+		await session.run("const z = await desktop.window('Zen'); await z.focus();");
+		assert.equal(fake.state.focused, 1, "Zen keeps the focus");
+		assert.deepEqual(notesOf(session.logs), []);
+	});
+
+	test("a focus change that no note explains is reported as moved by the app, and given back", async () => {
+		const SAVE = { window_id: 503, title: "Save changes — Other", app_id: "org.other.app", wm_class: "org.other.app" };
+		const windows = [KCALC, ZEN];
+		const app = {
+			nodes: () => [],
+			onInput({ tool, args, state }) {
+				if (tool === "press_key" && args.key === "Control+n") {
+					windows.push(SAVE);
+					state.focused = windows.length - 1;
+				}
+				return { ok: true, tool };
+			},
+		};
+		const fake = fakeDesktop(windows, { focused: 0, app });
+		const session = runtime(fake.desktop, { windows: ["Zen"], wrapped: true });
+		await session.run(`await desktop.call('press_key', { window_id: ${ZEN.window_id}, key: 'Control+n' }); return 1;`);
+		assert.deepEqual(movedOf(session.logs), [SAVE.title]);
+		assert.equal(fake.state.focused, 0, "KCalc has the focus again");
+		assert.deepEqual(notesOf(session.logs), ['focus given back to "KCalc"']);
+	});
+
+	test("a window that had the focus moved to it by someone else (the operator's click) keeps it: no give-back", async () => {
+		const OTHER = { window_id: 504, title: "Steam", app_id: "steam", wm_class: "steam" };
+		const windows = [KCALC, ZEN, OTHER];
+		const app = {
+			nodes: () => [],
+			onInput({ tool, args, state }) {
+				if (tool === "press_key" && args.key === "Control+n") state.focused = 2;
+				return { ok: true, tool };
+			},
+		};
+		const fake = fakeDesktop(windows, { focused: 0, app });
+		const session = runtime(fake.desktop, { windows: ["Zen"], wrapped: true });
+		const from = fake.rpcs.length;
+		await session.run(`await desktop.call('press_key', { window_id: ${ZEN.window_id}, key: 'Control+n' }); return 1;`);
+		assert.equal(fake.state.focused, 2, "Steam keeps the focus");
+		const activations = inputsSince(fake.rpcs, from).filter((r) => r.tool === "activate_window").map((r) => r.args.window_id);
+		assert.ok(!activations.includes(KCALC.window_id), "no give-back activation");
+		assert.deepEqual(notesOf(session.logs), ['focus not given back: "Steam" has it, and the run did not put it there']);
+	});
+
+	test("keep_focus: true still reports the move, and leaves the app's window focused", async () => {
+		const SAVE = { window_id: 503, title: "Save changes — Other", app_id: "org.other.app", wm_class: "org.other.app" };
+		const windows = [KCALC, ZEN, SAVE];
+		const app = {
+			nodes: () => [],
+			onInput({ tool, args, state }) {
+				if (tool === "press_key" && args.key === "Control+n") state.focused = 2;
+				return { ok: true, tool };
+			},
+		};
+		const fake = fakeDesktop(windows, { focused: 0, app });
+		const session = runtime(fake.desktop, { windows: ["Zen"], wrapped: true, focusPlan: { baseline: null, keep: true } });
+		await session.run(`await desktop.call('press_key', { window_id: ${ZEN.window_id}, key: 'Control+n' });`);
+		assert.deepEqual(movedOf(session.logs), [SAVE.title]);
+		assert.equal(fake.state.focused, 2);
+		assert.deepEqual(notesOf(session.logs), []);
+	});
+
+	test("a recorded window that is gone gives a note, and the focus stays where the run left it", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const session = runtime(fake.desktop, { windows: ["Zen"], wrapped: true, focusPlan: { baseline: { window_id: 4242, title: "Gone window" }, keep: false } });
+		await session.run("const z = await desktop.window('Zen'); await z.focus();");
+		assert.equal(fake.state.focused, 1);
+		assert.deepEqual(notesOf(session.logs), ['focus not given back: "Gone window" is gone']);
+	});
+
+	test("a give-back that the desktop does not confirm is reported, and nothing is claimed", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0, refuseFocus: [KCALC.window_id] });
+		const session = runtime(fake.desktop, { windows: ["Zen"], wrapped: true });
+		await session.run("const z = await desktop.window('Zen'); await z.focus();");
+		assert.equal(fake.state.focused, 1);
+		assert.deepEqual(notesOf(session.logs), ['could not give the focus back to "KCalc" (focus not verified)']);
+	});
+
+	test("runBody keeps the user's lines where they were: line 2 of the code is line 2 of the run", () => {
+		const body = runBody("const a = 1;\nreturn a;");
+		assert.equal(body.split("\n")[1], "return a;");
+		assert.match(body.split("\n")[0], /^try \{ await desktop\.__gcState\.begin\(\); const a = 1;$/);
+	});
+
+	test("a comment on the last line does not swallow the finally", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const session = runtime(fake.desktop, { windows: ["Zen"], wrapped: true });
+		assert.equal(await session.run("return 1; // done"), 1);
+	});
+
+	test("the agent-mode baseline is the window the prompt started with, not the window the run started with", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 0 });
+		const session = runtime(fake.desktop, { windows: ["KCalc"], wrapped: true, focusPlan: { baseline: { window_id: ZEN.window_id, title: ZEN.title }, keep: false } });
+		await session.run("const k = await desktop.window('KCalc'); await k.focus();");
+		assert.equal(fake.state.focused, 1, "the operator's window (Zen) has the focus again");
+		assert.deepEqual(notesOf(session.logs), [`focus given back to "${ZEN.title}"`]);
+	});
+
+	test("the give-back uses the internal call, so the baseline window need not be on the list", async () => {
+		const fake = fakeDesktop([KCALC, ZEN], { focused: 1 });
+		const session = runtime(fake.desktop, { windows: ["KCalc"], wrapped: true, focusPlan: { baseline: { window_id: ZEN.window_id, title: ZEN.title }, keep: false } });
+		await session.run("const k = await desktop.window('KCalc'); await k.focus();");
+		assert.equal(fake.state.focused, 1, "Zen, which is not listed, gets the focus back");
+	});
+});
+
+describe("keep_focus: the parameter and its check", () => {
+	test("parseKeepFocus: undefined is false, true and false are kept, anything else is refused", () => {
+		assert.deepEqual(parseKeepFocus(undefined), { ok: true, keep: false });
+		assert.deepEqual(parseKeepFocus(true), { ok: true, keep: true });
+		assert.deepEqual(parseKeepFocus(false), { ok: true, keep: false });
+		assert.match(parseKeepFocus("yes").error, /keep_focus must be true or false/);
+		assert.match(parseKeepFocus(null).error, /keep_focus must be true or false/);
+	});
+
+	test("the schema has an optional boolean keep_focus, and the description names it in one line", () => {
+		const pi = fakePi();
+		extension(pi);
+		const tool = pi.tools.find((t) => t.name === "desktop_script");
+		assert.equal(tool.parameters.properties.keep_focus.type, "boolean");
+		assert.equal(tool.parameters.required.includes("keep_focus"), false);
+		assert.equal(DESCRIPTION.split("\n").filter((line) => line.includes("keep_focus")).length, 1);
+		assert.ok(DESCRIPTION.length < 3200, `description is ${DESCRIPTION.length} chars`);
+	});
+
+	test("execute refuses a non-boolean keep_focus before any REPL call", async () => {
+		const pi = fakePi();
+		registerDesktopScript(pi, StubType, {});
+		const tool = pi.tools.find((t) => t.name === "desktop_script");
+		const result = await tool.execute("keep", { code: "return 1", windows: ["KCalc"], keep_focus: "yes" }, undefined, undefined, {});
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /^ERROR: keep_focus must be true or false/);
+	});
+});
+
+describe("agent mode: the focus at the start of the prompt is the one a run gives back", () => {
+	/**
+	 * A registered tool in agent mode (KDE_AGENT_MODE=1) with a fake REPL. The fake answers the focus read
+	 * from `focusFile` (a JSON window, or ERROR), and echoes the focus plan of a run (SHOWPLAN).
+	 */
+	function agentSession(initial) {
+		const dir = mkdtempSync(join(tmpdir(), "gc-ds-agent-"));
+		const wrapper = join(dir, "fake-computer-use-linux");
+		const focusFile = join(dir, "focus.json");
+		writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_SERVER}" "$@"\n`);
+		chmodSync(wrapper, 0o755);
+		writeFileSync(focusFile, initial);
+		const saved = { bin: process.env.COMPUTER_USE_LINUX_BIN, mode: process.env.KDE_AGENT_MODE, file: process.env.GC_FAKE_FOCUS_FILE };
+		process.env.COMPUTER_USE_LINUX_BIN = wrapper;
+		process.env.KDE_AGENT_MODE = "1";
+		process.env.GC_FAKE_FOCUS_FILE = focusFile;
+		const pi = fakePi();
+		const control = registerDesktopScript(pi, StubType, {});
+		const tool = pi.tools.find((t) => t.name === "desktop_script");
+		return {
+			pi,
+			setFocus: (text) => writeFileSync(focusFile, text),
+			prompt: async () => {
+				for (const fn of pi.handlers.get("before_agent_start") ?? []) await fn({ messageType: "user", prompt: "x" }, {});
+			},
+			plan: async () => {
+				const result = await tool.execute("plan", { code: "SHOWPLAN", windows: ["KCalc"] }, undefined, undefined, {});
+				assert.equal(result.isError, false, textOf(result));
+				return JSON.parse(textOf(result).match(/^value: (.*)$/m)[1]);
+			},
+			done() {
+				control.reset("test finished");
+				for (const [name, key] of [["bin", "COMPUTER_USE_LINUX_BIN"], ["mode", "KDE_AGENT_MODE"], ["file", "GC_FAKE_FOCUS_FILE"]]) {
+					if (saved[name] === undefined) delete process.env[key];
+					else process.env[key] = saved[name];
+				}
+				rmSync(dir, { recursive: true, force: true });
+			},
+		};
+	}
+
+	const OPERATOR = { window_id: 77, title: "Konsole — operator" };
+
+	test("before_agent_start reads the focused window through the REPL, and the run's plan carries it", async () => {
+		const session = agentSession(JSON.stringify(OPERATOR));
+		try {
+			await session.prompt();
+			assert.deepEqual(await session.plan(), { baseline: OPERATOR, keep: false });
+		} finally {
+			session.done();
+		}
+	});
+
+	test("every run of the prompt uses that baseline; the next prompt reads again", async () => {
+		const session = agentSession(JSON.stringify(OPERATOR));
+		try {
+			await session.prompt();
+			assert.deepEqual((await session.plan()).baseline, OPERATOR);
+			assert.deepEqual((await session.plan()).baseline, OPERATOR, "the second run of the prompt");
+			const next = { window_id: 88, title: "Dolphin" };
+			session.setFocus(JSON.stringify(next));
+			await session.prompt();
+			assert.deepEqual((await session.plan()).baseline, next, "the new prompt's window");
+		} finally {
+			session.done();
+		}
+	});
+
+	test("a failed focus read falls back to the run's own start window (no baseline)", async () => {
+		const session = agentSession("ERROR");
+		try {
+			await session.prompt();
+			assert.equal((await session.plan()).baseline, null);
+		} finally {
+			session.done();
+		}
+	});
+
+	test("outside agent mode no read is made at the prompt, and the plan has no baseline", async () => {
+		const saved = process.env.KDE_AGENT_MODE;
+		delete process.env.KDE_AGENT_MODE;
+		const pi = fakePi();
+		try {
+			registerDesktopScript(pi, StubType, {});
+			assert.equal(pi.handlers.get("before_agent_start"), undefined, "no prompt handler");
+		} finally {
+			if (saved !== undefined) process.env.KDE_AGENT_MODE = saved;
+		}
+	});
 });
 
 // --- 4. Client (fake MCP server) -------------------------------------------
@@ -1554,6 +2017,30 @@ describe("the focus line: the window activations of a run", () => {
 		assert.equal(result.isError, true);
 		assert.match(textOf(result), /^focus: not reported \(the run stopped before it finished\)$/m);
 	});
+
+	test("a moved focus with no activation: 'focus moved to <title> by the app' (no 'not taken')", () => {
+		assert.equal(focusLine([], "Save changes"), 'focus moved to "Save changes" by the app');
+	});
+
+	test("an activation and a move: both, with the move last", () => {
+		assert.equal(focusLine(["click|x"], "Save"), 'focus taken 1 time: click (x); focus moved to "Save" by the app');
+	});
+
+	test("parseReply takes the move and the result notes out of the logs", () => {
+		const text = JSON.stringify({ ok: true, value: 1, logs: [`${FOCUS_MOVED_MARK}Save changes`, `${NOTE_MARK}focus given back to "KCalc"`, "a line"], error: null, elapsed_ms: 1 });
+		const outcome = parseReply({ result: { content: [{ type: "text", text }] } });
+		assert.equal(outcome.focusMoved, "Save changes");
+		assert.deepEqual(outcome.notes, ['focus given back to "KCalc"']);
+		assert.deepEqual(outcome.logs, ["a line"]);
+	});
+
+	test("the result shows the move in the focus line and the give-back as a note after it", async () => {
+		const result = await focusRun([`${FOCUS_MOVED_MARK}Save changes — Other`, `${NOTE_MARK}focus given back to "KCalc"`]);
+		assert.equal(result.isError, false, textOf(result));
+		assert.match(textOf(result), /^focus moved to "Save changes — Other" by the app$/m);
+		assert.match(textOf(result), /^focus given back to "KCalc"$/m);
+		assert.doesNotMatch(textOf(result), /__gc/);
+	});
 });
 
 describe("error hints", () => {
@@ -1716,7 +2203,7 @@ describe("execute() runs the fixed code and says what it added", () => {
 		assert.equal(result.details.autoFixed, 1);
 		assert.match(textOf(result), /^auto-fixed: added await \(line 1: desktop\.windows\)$/m);
 		const tail = JSON.parse(textOf(result).match(/^value: (.*)$/m)[1]);
-		assert.ok(tail.tail.endsWith("const wins = await desktop.windows(); return (await wins).length; // TAIL"), tail.tail);
+		assert.ok(tail.tail.endsWith("const wins = await desktop.windows(); return (await wins).length; // TAIL\n} finally { await desktop.__gcState.end(); }"), tail.tail);
 	});
 
 	test("code with nothing to fix gets no auto-fixed line", async () => {
