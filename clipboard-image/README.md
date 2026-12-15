@@ -186,10 +186,12 @@ keybindings, and test steps: **[keytab/README.md](keytab/README.md)**.
 
 ## Show images in the conversation (agent-side)
 
-REMOVED for now: kitty-protocol images anchored in the scrolling transcript
-rendered unreliably on Konsole in regular mode (images stretched over text
-when scrolling). See RESEARCH.md — a robust replacement needs a different
-rendering strategy in regular mode.
+Agents show images with the `present` tool (pi-present package), not with
+this extension. Tested on Konsole 26.08 with `terminal.images: "kitty"` in
+fullscreen mode (headless nested Konsole, real pi on a pty): images draw,
+crop, and scroll cleanly. Restart pi after changing `terminal.images`;
+`/reload` leaves the fullscreen renderer on the old protocol and kitty
+images then stack on the screen. Scrolling in regular mode is not retested.
 
 ## Install
 
@@ -239,9 +241,11 @@ and queue restoration when the send throws synchronously.
   are all registered by the extension with one smart-paste handler. Extension
   shortcuts are evaluated before built-in editor handling (verified in pi
   1.4.0 `custom-editor.js`), so they shadow the built-in
-  `app.clipboard.pasteImage` default (`ctrl+v` on Linux) without any
-  keybindings.json entry — `~/.pi/agent/keybindings.json` intentionally does
-  NOT exist (deleted 2026-10-31 after live testing; do not recreate it).
+  `app.clipboard.pasteImage` default (`ctrl+v` on Linux). Without a
+  keybindings.json entry pi still warns at startup ("Extension shortcut
+  conflict: 'ctrl+v' is built-in shortcut for app.clipboard.pasteImage"), so
+  `~/.pi/agent/keybindings.json` sets `"app.clipboard.pasteImage": []` to
+  stop the warning. The extension owns `ctrl+v` either way.
   Without the extension's ownership, ctrl+shift+v would reach pi's built-in
   action, whose Linux path inserts the image's file PATH as text instead of
   attaching it. `tui.input.copy` keeps its stock binding; hardware COPY with

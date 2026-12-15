@@ -47,7 +47,9 @@ Two research passes, both verified on this machine. Nothing has been changed yet
   (`KITTY_WINDOW_ID`, `TERM_PROGRAM=kitty|wezterm|ghostty`, iTerm2 vars).
   Konsole matches none → auto-detection leaves images off.
   Override: `terminal.images: "kitty"` in `~/.pi/agent/settings.json` or
-  `PI_IMAGE_PROTOCOL=kitty`. Fallback if kitty fails: `"iterm2"`.
+  `PI_IMAGE_PROTOCOL=kitty`. (Correction: `"iterm2"` is no fallback — pi
+  turns iTerm2 images off in fullscreen mode, and Konsole erases iTerm2
+  images when text touches their cells.)
 - Session naming is manual today (`/name`, `--name`, `ctrl+r` in `/resume`).
   Extension API has `pi.setSessionName(name)` / `pi.getSessionName()` and nested
   model calls via `ctx.modelRegistry.streamSimple()` → auto-naming is buildable.

@@ -22,10 +22,11 @@
 //     notify. Extension shortcuts are evaluated before pi's built-in editor
 //     handling (verified in pi 1.4.0 custom-editor.js), so these
 //     registrations shadow the built-in app.clipboard.pasteImage default
-//     (ctrl+v on Linux) WITHOUT any keybindings.json — that file is
-//     intentionally absent since 2026-10-31 (hardware COPY/PASTE keys are
-//     handled by Konsole action bindings + the Konsole keytab + these
-//     shortcuts). alt+x drops the most recently queued one.
+//     (ctrl+v on Linux). ~/.pi/agent/keybindings.json unbinds
+//     app.clipboard.pasteImage only to stop pi's startup conflict warning
+//     (hardware COPY/PASTE keys are handled by Konsole action bindings + the
+//     Konsole keytab + these shortcuts). alt+x drops the most recently
+//     queued one.
 //     ENTER ON AN EMPTY EDITOR sends the queued images (2026-10-31): pi's
 //     submit gate (`text = text.trim(); if (!text) return;` in
 //     interactive-mode.js setupEditorSubmitHandler) makes a bare Enter a
@@ -859,8 +860,8 @@ export default function (pi: ExtensionAPI) {
 	// shortcuts are evaluated before built-in editor handling (verified in
 	// pi 1.4.0 custom-editor.js), so these registrations fully own the paste
 	// keys and shadow the built-in app.clipboard.pasteImage default (ctrl+v on
-	// Linux) with no keybindings.json involved — that file is intentionally
-	// absent. Without this ownership ctrl+shift+v would reach pi's builtin,
+	// Linux). keybindings.json unbinds app.clipboard.pasteImage only to stop
+	// pi's startup conflict warning. Without this ownership ctrl+shift+v would reach pi's builtin,
 	// which on Linux inserts the image's file PATH as text instead of
 	// attaching it.
 	const pasteDescription = "pi-image: smart paste — clipboard image queues, clipboard text inserts";

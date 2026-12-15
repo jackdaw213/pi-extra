@@ -261,8 +261,9 @@ The host reads the run's own code and its window list. It does not read the prel
 - The pen route needs KWin 6.3 or later. `computer-use-linux doctor` shows it in
   `capabilities.background_pointer`. Without it, the first pointer click gets the
   notice, and the window takes the focus.
-- After one notice, the prelude sends no background input in this REPL process. The
-  later calls take the focus, even where a route exists.
+- After one notice, each later element call waits for the operator before it is
+  sent, as a `focus` call does. The prelude still sends every element and pointer
+  call on the background route first.
 - Some helpers still take the focus, because keys have no element route: `fill`
   (select-all, then typing, when `setValue` does not stick), `menu` (Escape),
   `saveAs` (Ctrl+S and the dialog's keys), `dolphinRename` (F2, select-all, typing,
