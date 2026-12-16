@@ -25,34 +25,39 @@ const TITLE_MAX_TOKENS = 32;
 const TITLE_TIMEOUT_MS = 10_000;
 const PROMPT_EXCERPT_CHARS = 500;
 const FALLBACK_WORD_COUNT = 5;
-/** localllm server "vllm" (pi-localllm-provider slugs the server name into the provider id). */
-const PREFERRED_PROVIDER = "vllm";
-const PREFERRED_MODEL_ID = "glm53";
+/** localllm server "strata" on 127.0.0.1:8081 (pi-localllm-provider slugs the server name into the provider id). */
+const PREFERRED_PROVIDER = "strata";
+const PREFERRED_MODEL_ID = "local";
 const LAST_RESORT_TITLE = "New session";
 /** Input sources that name a session: typed ("interactive") and RPC clients such as the KDE agent ("rpc"). */
 const NAMED_SOURCES: ReadonlySet<string> = new Set(["interactive", "rpc"]);
 /** Where the KDE agent's question starts after its memory block (kde-agent/agent/memory.py). */
 const QUESTION_MARKER = "Operator says: ";
 /**
- * glm53 thinks by default: at maxTokens 32 the whole budget goes to reasoning
- * tokens and the reply comes back empty (verified against the server). "low"
- * is the lowest effort the server supports (thinkingLevelMap maps off/null)
- * and turns thinking off, leaving the full budget for the title.
+ * Strata thinks by default: at maxTokens 32 the whole budget goes to reasoning
+ * and the reply is empty. Strata turns thinking off on reasoning_effort "none",
+ * but pi sends no reasoning_effort for "off". So the title call asks for
+ * "minimal" on a model copy whose thinkingLevelMap sends "none" for it.
  */
-const TITLE_REASONING = "low" as const;
+const TITLE_REASONING = "minimal" as const;
+const NO_THINKING_EFFORT = "none";
 
-/** The cheap local model used for the title call: the localllm glm53, else the session model. */
+/**
+ * The title model: strata/local, else the session model. None when the session
+ * itself runs on strata: the server holds one conversation (PARALLEL=1), so a
+ * title call would evict the session's KV cache. The prompt words name it then.
+ */
 function resolveTitleModel(ctx: ExtensionContext): Model<any> | undefined {
+	if ((ctx.model as { provider?: string } | undefined)?.provider === PREFERRED_PROVIDER) return undefined;
 	try {
-		const registry = ctx.modelRegistry as
-			| { find?(provider: string, modelId: string): unknown; getAll?(): unknown[] }
-			| undefined;
-		const direct = registry?.find?.(PREFERRED_PROVIDER, PREFERRED_MODEL_ID);
-		if (direct) return direct as Model<any>;
-		const scanned = registry
-			?.getAll?.()
-			.find((m): m is Model<any> => (m as { id?: string })?.id === PREFERRED_MODEL_ID);
-		if (scanned) return scanned;
+		const registry = ctx.modelRegistry as { find?(provider: string, modelId: string): unknown } | undefined;
+		const direct = registry?.find?.(PREFERRED_PROVIDER, PREFERRED_MODEL_ID) as Model<any> | undefined;
+		if (direct) {
+			return {
+				...direct,
+				thinkingLevelMap: { ...direct.thinkingLevelMap, [TITLE_REASONING]: NO_THINKING_EFFORT },
+			} as Model<any>;
+		}
 	} catch {
 		// registry in an odd state — fall through to the session model
 	}
