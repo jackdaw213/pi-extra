@@ -148,7 +148,7 @@ class AskTests(DaemonCase):
         self.assertFalse(any(m.get("kind") == "thinking" for m in messages))
 
     def test_thinking_is_not_streamed_to_the_pill_and_not_to_the_answer(self):
-        # WP3b: the pill shows action steps, not the thinking stream. The answer is still the text.
+        # The pill shows action steps, not the thinking stream. The answer is still the text.
         result = self.ask("thinking")
         self.assertEqual(result["answer"], "4")
         self.assertTrue(self.capture.wait_for(lambda ms: any(m.get("kind") == "status" and m.get("state") == "done" for m in ms)))

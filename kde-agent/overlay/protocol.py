@@ -29,7 +29,7 @@ KDE agent (kde-agent/agent): one more kind, "ask", for the ask panel under the p
   "state": "listening", "followup": true}. The answer stays open; the island shows a small line for it.
   Any other status after that ends the follow-up; "idle" ends it quietly (nothing was heard).
 
-Guide (WP3b): the result cards and the picture-in-picture player.
+Guide: the result cards and the picture-in-picture player.
   {"kind": "cards", "state": "show", "items": [{"n", "title", "channel", "duration", "thumb"}, ...]}
   {"kind": "cards", "state": "hide"}
   {"kind": "pip", "state": "play", "url": <stream URL>, "text": <title>, "corner": "tl"|"tr"|"bl"|"br"}

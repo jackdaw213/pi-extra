@@ -25,11 +25,11 @@ function fakePi(name) {
 }
 
 function fakeCtx(reply, calls) {
-	const model = { id: "glm53", provider: "vllm" };
+	const model = { id: "local", provider: "strata" };
 	return {
 		model: undefined,
 		modelRegistry: {
-			find: (provider, id) => (provider === "vllm" && id === "glm53" ? model : undefined),
+			find: (provider, id) => (provider === "strata" && id === "local" ? model : undefined),
 			getAll: () => [model],
 			streamSimple(m, context, options) {
 				calls.push({ model: m, context, options });
@@ -105,6 +105,18 @@ describe("session-name in RPC mode", () => {
 		assert.deepEqual(state.set, ["First title", "Third title"]);
 	});
 
+	test("a session that runs on strata is named from the prompt words", async () => {
+		// strata holds one conversation: a title call would evict the session's KV cache.
+		const { handlers, state } = fakePi(undefined);
+		const calls = [];
+		const ctx = fakeCtx("Strata title", calls);
+		ctx.model = { id: "local", provider: "strata" };
+		handlers.input({ source: "rpc", text: "how do I build a nether portal" }, ctx);
+		await settle(() => state.set.length > 0);
+		assert.deepEqual(calls, [], "no title call on a strata session");
+		assert.deepEqual(state.set, ["how do I build a"]);
+	});
+
 	test("a model failure falls back to the first words of the question", async () => {
 		const { handlers, state } = fakePi(undefined);
 		handlers.input({ source: "rpc", text: "what is a nether portal and how big" }, fakeCtx(new Error("down"), []));
@@ -117,7 +129,7 @@ describe("session-name in RPC mode", () => {
 		const hung = {
 			model: undefined,
 			modelRegistry: {
-				find: () => ({ id: "glm53" }),
+				find: () => ({ id: "local", provider: "strata" }),
 				streamSimple: () => ({ result: () => new Promise(() => {}) }),
 			},
 		};

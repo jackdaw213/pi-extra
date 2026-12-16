@@ -26,7 +26,7 @@ AGENT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || {
   exit 1
 }
 KDE_AGENT=$AGENT_DIR/bin/kde-agent
-# The same repo before it was renamed from game-control: its old entries and unit still name that path.
+# Entries and the unit of a game-control checkout name that path; this removes them.
 LEGACY_KDE_AGENT=$(dirname -- "$(dirname -- "$AGENT_DIR")")/game-control/agent/bin/kde-agent
 HELPER=$AGENT_DIR/kde_install.py
 APPS_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/applications

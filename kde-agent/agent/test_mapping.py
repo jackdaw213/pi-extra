@@ -285,7 +285,7 @@ if __name__ == "__main__":
 
 
 class KdeAgentStepTests(unittest.TestCase):
-    """WP3b: a kde-agent call in bash shows as a human step, and a successful one adds no step line."""
+    """A kde-agent call in bash shows as a human step, and a successful one adds no step line."""
 
     def test_the_commands_read_as_plain_steps(self):
         import mapping as m

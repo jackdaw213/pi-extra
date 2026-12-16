@@ -1,5 +1,5 @@
 /**
- * Helper library for desktop_script (WP4 "Speed"). Plain JavaScript, kept as a string so the
+ * Helper library for desktop_script. Plain JavaScript, kept as a string so the
  * prelude can carry it in its one line (buildPrelude in desktop-script.ts).
  *
  * It runs inside the prelude, after the guard lines, so every input the helpers send goes

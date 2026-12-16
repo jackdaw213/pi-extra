@@ -3,7 +3,7 @@
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
-	"description": "Clipboard image paste + inline preview extension for pi (KDE Plasma / Konsole, Wayland-first)",
+	"description": "Clipboard smart-paste extension for pi: queued images and clipboard text (KDE Plasma / Konsole, Wayland-first)",
 	"main": "index.ts",
 	"scripts": {
 		"typecheck": "tsc",

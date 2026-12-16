@@ -498,7 +498,7 @@ idlewatch, a fake channel, a fake desktop. Nothing sends input.
 
 The prelude of every `desktop_script` run carries a helper library
 (`desktop-helpers.ts`). The helpers replace the steps the model rewrote in
-every benchmark task (the sl set, 2026-12-12): a Save dialog, a menu path, a
+every benchmark task (the sl set): a Save dialog, a menu path, a
 form, a rename. Each helper waits and retries inside itself, and each reads the
 accessibility tree again before it acts. They run after the guard lines, so their
 input goes through the window allow-list and the takeover gate like any other input.
@@ -841,7 +841,7 @@ already set wins.
 
 ### Dynamic Island
 
-The status pill is now the Dynamic Island: one surface at the top
+The status pill is the Dynamic Island: one surface at the top
 centre, under the top panel (or at the top edge while a full-screen window is active), whose shape
 follows what it shows. `scene.py` (`Island`) decides the state and the size; `qml/Island.qml` draws it.
 
@@ -1109,7 +1109,7 @@ Pi sandbox. It needs a KDE Plasma session and `python3`:
 It does this:
 
 - Writes `~/.local/share/applications/net.local.kde-agent-talk.desktop`. Its command is this
-  checkout's `bin/kde-agent talk`.
+  checkout's `agent/bin/kde-agent talk`.
 - Writes the key to `~/.config/kglobalshortcutsrc`, in `[services][net.local.kde-agent-talk.desktop]`.
 - Tells kglobalaccel about the change over D-Bus. Nothing restarts. If kglobalaccel does not answer,
   the key works after the next login.
@@ -1350,12 +1350,12 @@ daemon), `pi.log` (the Pi process's stderr). The overlay's `pill.sock` is the sh
 - `KDE_AGENT_SPECTACLE`: the Spectacle command used when KWin is not (words; default `spectacle`). Tests use a fake one.
 - `KDE_AGENT_SOCKET`: the daemon's socket. The daemon sets it for the Pi process, so the screenshot tool finds it.
 
-### Measured (2026-12-12, strata local model)
+### Measured (strata local model)
 
 | | terminal Pi | KDE agent |
 |---|---|---|
 | system prompt | 20,553 characters | 2,400 characters (`SYSTEM.md` is 1,554) |
-| tools active at the start of a turn | 34 | 12 |
+| tools active at the start of a turn | 34 | 13 |
 | prompt tokens, first request | 19,746 (5,770 new, 13,976 cached) | 6,801 (627 new, 6,156 cached) |
 
 Answers from the live run: "What is 2+2? Answer in one word." gave `Four` with no tool.
@@ -1398,7 +1398,7 @@ switch, the 60 s limit, the screenshot command: the press picture once, then new
 bridge in agent mode). `test/session-name.test.mjs` (the naming over RPC). None of them reaches the desktop,
 the model or a terminal window.
 
-## Guide helper: voice in, cards, picture-in-picture, memory (WP3b)
+## Guide helper: voice in, cards, picture-in-picture, memory
 
 While a game runs, the operator presses a hotkey and talks: "find a guide for building a nether
 portal in minecraft". The agent searches YouTube, shows five numbered cards in a strip under the

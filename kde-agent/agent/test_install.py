@@ -26,7 +26,7 @@ import kde_install  # noqa: E402
 INSTALL = os.path.join(HERE, "install.sh")
 HELPER = os.path.join(HERE, "kde_install.py")
 KDE_AGENT = os.path.join(HERE, "bin", "kde-agent")
-# The same repo before it was renamed from game-control: install.sh derives this path from its own folder.
+# A game-control checkout leaves entries and a unit at that path; install.sh derives it from its own folder.
 LEGACY_KDE_AGENT = os.path.join(os.path.dirname(os.path.dirname(HERE)), "game-control", "agent", "bin", "kde-agent")
 DESKTOP_ID = "net.local.kde-agent-talk.desktop"
 UNIT = "kde-agent.service"

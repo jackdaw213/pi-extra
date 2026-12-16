@@ -41,21 +41,31 @@ that profile.
 
 A Konsole keytab replaces the whole default table; keys not listed fall back
 to "send the raw event text" (nothing, for special keys). The file therefore
-contains the complete shipped default table (Konsole 26.08.2,
+contains the complete shipped default table (Konsole 26.08,
 `Default (XFree 4)`) with four added entries at the end. All default
 behaviour is preserved byte for byte.
 
-## pi needs no keybindings.json
+## pi keybindings.json
 
-pi-side keybindings.json is NOT needed and intentionally absent (deleted
-permanently on 2026-10-31 after live testing; a backup sits at
-`/tmp/keybindings.json.experiment-backup`):
+`~/.pi/agent/keybindings.json` holds one entry:
 
-- **PASTE** reaches pi as `ctrl+shift+v` CSI-u bytes, and pi-image's extension
-  shortcut registration owns that key — extension shortcuts are evaluated
-  before built-in editor handling, so no keybindings.json entry is required
-  (verified in pi 1.4.0 `custom-editor.js`). The smart paste queues an image
-  or inserts clipboard text.
+```json
+{
+  "$schema": "https://pi.dev/schemas/keybindings.schema.json",
+  "app.clipboard.pasteImage": []
+}
+```
+
+pi owns `ctrl+v` as the built-in `app.clipboard.pasteImage` action. The
+clipboard-image extension registers `ctrl+v` as its own smart-paste shortcut,
+and pi warns at startup about that conflict ("Extension shortcut conflict:
+'ctrl+v' is built-in shortcut for app.clipboard.pasteImage"). The empty list
+unbinds the built-in action and silences the warning. The extension owns the
+key either way: extension shortcuts run before built-in editor handling.
+
+- **PASTE** reaches pi as `ctrl+shift+v` CSI-u bytes, and the extension
+  shortcut registration owns that key. The smart paste queues an image or
+  inserts clipboard text.
 - **COPY** with a selection is Konsole's own `edit_copy` action (bound to the
   hardware key in Konsole Shortcuts); it never reaches pi. Hardware COPY with
   no selection reaches the app as `ctrl+shift+c`, but pi binds no action to
@@ -64,7 +74,7 @@ permanently on 2026-10-31 after live testing; a backup sits at
   If you do not want that, delete or comment out the `key Undo` line in the
   keytab.
 
-Do not recreate the old `~/.pi/agent/keybindings.json`.
+Keep the file: without it, the startup warning returns on every start.
 
 ## Verify
 
@@ -105,8 +115,8 @@ unconditionally - no kitty-protocol negotiation is needed. Do not use
   XF86Copy/XF86Paste/XF86Cut/XF86Undo (from the earlier manual mapping).
   A KDE shortcut captures the key before Konsole sees it. Those mappings
   keep working in KDE apps; only remove them if they block the keytab.
-  GOTCHA (cost a full 2026-11-01 debugging session): there are TWO hiding
-  places, and the one that matters for Konsole is NOT obvious:
+  GOTCHA: there are TWO hiding places, and the one that matters for Konsole
+  is NOT obvious:
   1. `~/.config/kdeglobals` `[Shortcuts]` — stored under the Qt name:
      `Paste=Paste; Shift+Ins; Ctrl+V` (the leading bare `Paste` IS the
      hardware key; greps for "XF86" miss it). This one governs OTHER KDE
@@ -124,7 +134,7 @@ unconditionally - no kitty-protocol negotiation is needed. Do not use
 - **Kitty protocol interplay.** pi requests kitty keyboard flags 7 at
   startup. Konsole 26.08 then kitty-encodes ordinary keys, but these four
   keys have no kitty functional codes and produce no text, so Konsole falls
-  through to the keytab (verified in Konsole 26.08.2 source:
+  through to the keytab (verified in Konsole 26.08 source:
   `Vt102Emulation::handleKittyKeyEvent` returns false for them, and
   `KittyKeyMap` has no entry for them). The keytab works with or without
   kitty mode.
@@ -150,19 +160,18 @@ SofleV2 &kp K_PASTE
 Important: the keytab names are `Copy`, `Cut`, `Paste`, `Undo` - not
 `XF86Copy` etc. Qt 6.12 has no `Key_XF86Copy`; a keytab line
 `key XF86Copy` would fail `QKeySequence::fromString` and become a dead
-entry (silently ignored). Verified against Konsole 26.08.2
+entry (silently ignored). Verified against Konsole 26.08
 (`KeyboardTranslatorReader.cpp`), Qt 6.12 (`qkeysequence.cpp`,
 `qxkbcommon.cpp`) and the installed `xkeyboard-config`.
 
-Confidence: high for this machine (Konsole 26.08.2, Qt 6.12, Plasma 6.8
-Wayland). The file was validated field by field against the shipped
-`default.keytab` and a re-implementation of Konsole's keytab parser; the
-only unverified step is the live GUI test, which needs a running Konsole.
+Confidence: high for this machine (Konsole 26.08, Qt 6.12, Plasma 6.8
+Wayland). The file is validated field by field against the shipped
+`default.keytab` and a re-implementation of Konsole's keytab parser.
 
-## Plasma 6.8.2 regression: the hardware PASTE key arrives as a chord (fixed)
+## The hardware PASTE key arrives as a chord
 
-Since the kwin 6.8.2 update (2026-10-31), the hardware PASTE key no longer
-reaches Konsole as `XF86Paste`. Verified 2026-11-01:
+KWin 6.8 sends the hardware PASTE key to Konsole as a chord, not as
+`XF86Paste`. Check it with `cat -v`:
 
 - `cat -v` + hardware PASTE shows NO bytes — the keytab entry never fires.
 - With text on the clipboard the text still pastes — that is Konsole's own
@@ -173,8 +182,8 @@ reaches Konsole as `XF86Paste`. Verified 2026-11-01:
   happens inside kwin, not in a shortcut binding.
 
 **The fix (in this repo's keytab):** a `key V+Ctrl+Shift` entry sends the
-same byte sequence the hardware key used to send. It needs Konsole's Paste
-ACTION unbound so the chord falls through to the terminal emulation:
+same byte sequence as the hardware key. It needs Konsole's Paste ACTION
+unbound so the chord falls through to the terminal emulation:
 
 1. Copy the updated keytab to `~/.local/share/konsole/` (same filename —
    the profile selection survives) and fully restart Konsole.
@@ -183,10 +192,10 @@ ACTION unbound so the chord falls through to the terminal emulation:
 3. Keep the fish binding below for text paste at the shell prompt.
 
 Result, verified at each hop: pi (kitty protocol) receives `ESC[86;6u` and
-clipboard-image queues the image (pty-tested 2026-11-01); fish receives
-`ESC[118;6u` and the binding below inserts clipboard text; `cat -v` shows
-`^[[118;6u` again. If a future Plasma fixes the keysym delivery, the old
-`key Paste` entry resumes automatically — both entries can coexist.
+clipboard-image queues the image; fish receives `ESC[118;6u` and the binding
+below inserts clipboard text; `cat -v` shows `^[[118;6u` again. If a future
+Plasma delivers the keysym, the `key Paste` entry takes over — both entries
+can coexist.
 
 ## Making the keys work in NORMAL terminals (outside pi)
 

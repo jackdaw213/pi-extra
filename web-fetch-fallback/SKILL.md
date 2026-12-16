@@ -29,7 +29,7 @@ Scope of this rung: FlareSolverr solves Cloudflare-style JS challenges. Reddit's
 
 Reddit serves the same threads through Redlib mirrors. Point the rung-2 script at a mirror and rotate until `VERDICT: OK`:
 
-- `redlib.freedit.eu` — returned the full thread, verified 2026-11
+- `redlib.freedit.eu` — returns the full thread
 - Rotation set, challenged or rate-limited at verification time: `redlib.catsarch.com`, `redlib.perennialte.ch`, `redlib.privacyredirect.com`, `red.artemislena.eu`
 
 URL shape: `https://<instance>/r/<sub>/comments/<id>/`

@@ -1,8 +1,8 @@
-# pi media + keyboard research — verified findings and plan
+# pi media + keyboard research — verified findings
 
-Two research passes, both verified on this machine. Nothing has been changed yet.
+Research passes, verified on this machine. The findings drove the build.
 
-> **STATUS 2026-10-31 (Part 4 — paste deferral ROOT-CAUSED):** the terminal-paste
+> **STATUS (Part 4 — paste deferral root cause):** the terminal-paste
 > render deferral is REPRODUCED headlessly against the real binary and is NOT a
 > render/input-buffer bug in the terminal-paste path at all: since the keytab
 > install the hardware PASTE key sends `ESC[118;6u` → pi-image smart paste →
@@ -11,36 +11,30 @@ Two research passes, both verified on this machine. Nothing has been changed yet
 > headlessly" conclusion was testing the wrong path. Upstream draft + repro:
 > Part 4 and tools/paste-repro.py.
 
-> **STATUS 2026-10-31 (post-build):** superseded — the plan below is now
-> history. Built: session-autoname extension, `terminal.images: "kitty"`, the
-> pi-image extension (ctrl+v / alt+v queue, widget previews, /watch), and the
-> Konsole keytab. Plan item 5's `/show` was built and then REMOVED (kitty
-> transcript images unreliable on Konsole regular mode — see git history);
-> `/watch` (mpv sixel in a detached Konsole window) ships in its place.
+> **STATUS (build):** the research below drove the build: the
+> session-name extension, `terminal.images: "kitty"`, the pi-image extension
+> (ctrl+v / alt+v queue) and the Konsole keytab.
 >
-> **STATUS 2026-10-31 (preview removal):** the widget's kitty thumbnail
-> preview (and its alt+N / click overlay) was removed on user request after
-> live testing — kitty images anchored in the fixed widget band drift upward
-> on Konsole scrollback and the line diff ghosts around the image rows. The
-> pi-image widget is now one text line; text-only is final for now.
+> **STATUS (widget):** the widget draws one plain-text line and no kitty
+> thumbnail: kitty images anchored in the fixed widget band drift upward on
+> Konsole scrollback, and the line diff ghosts around the image rows. Text
+> rendering in pi is reliable; kitty images in that band are not.
 >
-> **STATUS 2026-10-31 (minimal surface):** `/paste-image` and `/watch` were
-> removed on user decision — the command duplicated the ctrl+v / alt+v paste
-> keys, and video playback (mpv sixel in a detached Konsole window) is gone.
-> The surface is now keys only: ctrl+v / alt+v queue the clipboard image,
-> alt+x drops the most recently queued one, and the widget shows the queued
-> count only (no filenames).
+> **STATUS (surface):** the surface is keys only — ctrl+v / alt+v queue the
+> clipboard image, alt+x drops the most recently queued one, alt+shift+x edits
+> the queue, and the widget shows the queued count only (no filenames). There
+> is no `/paste-image` command and no video playback.
 >
-> **STATUS 2026-10-31 (keybindings.json deleted; paste render watcher):**
-> `~/.pi/agent/keybindings.json` is GONE (see keytab/README.md). Part 3 below
+> **STATUS (paste render watcher):** `~/.pi/agent/keybindings.json`
+> unbinds `app.clipboard.pasteImage` (see keytab/README.md). Part 3 below
 > documents the terminal-originated paste render investigation and the
-> watcher the extension now registers.
+> watcher the extension registers.
 
-## Part 1 — Image rendering, paste keys, session naming (2026-10-31)
+## Part 1 — Image rendering, paste keys, session naming
 
 ### Verified facts
 
-- Terminal: **Konsole 26.08.2**. Supports sixel (22.04+) and the **kitty graphics
+- Terminal: **Konsole 26.08**. Supports sixel (22.04+) and the **kitty graphics
   protocol** (~25.04+, no animation, no file-transfer mode; images scroll with text).
 - pi natively renders inline images (kitty + iTerm2 protocols, full placement /
   reserved-rows logic in pi-tui), but detection is **env-var only**
@@ -70,35 +64,7 @@ Two research passes, both verified on this machine. Nothing has been changed yet
 - Installed: img2sixel, wl-paste, wl-copy, mpv, ffmpeg, imagemagick (with SIXEL
   coder, verified). NOT installed: chafa, timg, viu, xclip, kitty.
 
-### Plan (approved scope, not yet built)
-
-1. **Session auto-naming** extension (`session-autoname`): on first user message
-   of a session, if unnamed, ask cheap local model for a 3–6 word title,
-   `pi.setSessionName()`.
-2. **`terminal.images: "kitty"`** + live test in Konsole; fallback `iterm2`.
-3. **Rebind image paste**: re-enable built-in `app.clipboard.pasteImage`
-   (ctrl+v works today; ctrl+shift+v requires freeing Konsole's shortcut first,
-   unconfirmed whether the combo then reaches the app). Adjust pi-image-tools
-   config.json to avoid conflicts.
-4. **Konsole keytab** mapping XF86Copy → `\x1b[99;6u` (ctrl+shift+c) and
-   XF86Paste → `\x1b[118;6u` (ctrl+shift+v); user imports, then bind pi keys to
-   match.
-5. **`/show <file>`** command: images render inline (entry renderer + Image
-   component); video → `mpv --vo=sixel` in a NEW Konsole window (user's choice
-   over timg / ffmpeg frame storyboard).
-
-### Open tests
-
-- Does pi's kitty renderer paint on Konsole 26.08.2? (kitty first, then iterm2)
-- Does an unbound ctrl+shift+v reach the app in Konsole?
-- Do Konsole keytabs accept XF86 keysyms?
-
----
-
-
----
-
-## Part 2 — img2sixel empty output: gdk-pixbuf2 + Glycin (2026-10-31)
+## Part 2 — img2sixel empty output: gdk-pixbuf2 + Glycin
 
 ### Symptom
 
@@ -122,7 +88,7 @@ pi-image-tools preview: "Sixel conversion produced empty output."
    No fixed release yet (2.44.8 current).
    Community fix = downgrade (2.44.1-3 = glycin disabled, or 2.42.12-2) — rejected.
 5. Ruled out: the stale empty `/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache`
-   (owned by nobody, 2025-10-28) is NOT the trigger — bypassing it via
+   (owned by nobody) is NOT the trigger — bypassing it via
    `GDK_PIXBUF_MODULE_FILE=/nonexistent` changed nothing (still 0 bytes).
 6. pi-image-tools calls bare `img2sixel` (`--version` probe, then
    `img2sixel <file>` reading stdout) — resolved via PATH; pi's PATH puts
@@ -153,9 +119,9 @@ the only system-wide fix).
 
 ---
 
-## Part 3 — terminal-originated paste renders one input event late (2026-10-31)
+## Part 3 — terminal-originated paste renders one input event late
 
-### Symptom (user's live report, Konsole 26.08.2, pi TUI regular mode)
+### Symptom (user's live report, Konsole 26.08, pi TUI regular mode)
 
 With Konsole's Paste ACTION bound to the hardware PASTE key, pasting TEXT
 into pi shows NOTHING until the next keypress. Pasting twice shows the first
@@ -253,7 +219,7 @@ appear immediately (and at worst one ~0–16 ms frame later).
 
 ---
 
-## Part 4 — Upstream: paste chunk deferred until next input event (2026-10-31)
+## Part 4 — Upstream: paste chunk deferred until next input event
 
 > REPRODUCED headlessly and ROOT-CAUSED. Part 3's conclusion ("not
 > reproducible headlessly; remaining suspects are live-environment-only") is
@@ -276,7 +242,7 @@ pasted text appears only after the next keypress
 - pi 1.4.0 (verified identical in the npm dist, the Pi-Bolt kit tree, and the
   installed Pi-Bolt 1.0.7 AOT bundle). Both runtimes affected: Bun 1.4.3 AOT
   and Node 22.
-- Arch Linux, Konsole 26.08.2, kitty keyboard protocol flags 7 active
+- Arch Linux, Konsole 26.08, kitty keyboard protocol flags 7 active
   (pi pushes `ESC[>7u`; Konsole replies). Bracketed paste on.
 - The paste arrives as ONE complete chunk (proven with a raw capture tool and
   with an in-pi input logger — see Repro).

@@ -1,5 +1,5 @@
 #!/bin/bash
-# End-to-end check of the guide helper (WP3b) without the operator. It uses the real agent (pi-bolt,
+# End-to-end check of the guide helper without the operator. It uses the real agent (pi-bolt,
 # the strata model), the real search (yt-dlp), the real stream resolution, and the real Pi Voice speech
 # model on a WAV. Nothing is recorded from a microphone, nothing is played, no overlay starts:
 #

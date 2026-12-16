@@ -45,6 +45,8 @@ instead.
 
 ## Install
 
+Copy the file. The workflow registry does not follow symlinks:
+
 ```
-ln -s "$PWD/team-solve/team-solve.js" ~/.pi/agent/workflows/team-solve.js
+cp "$PWD/team-solve/team-solve.js" ~/.pi/agent/workflows/team-solve.js
 ```

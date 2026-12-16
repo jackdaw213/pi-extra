@@ -134,9 +134,8 @@ describe("extension wiring", () => {
 	});
 
 	test("description is short and teaches the one-plan, await, title and matcher rules", () => {
-		// The cap grew from 1200 to 1300 with the top-level input rule (takeover pause, WP2), to 2300
-		// with the helper list and the text-first rule (WP4), to 3000 with the recipes block, and to 3200
-		// with the keep_focus line.
+		// The cap covers the top-level input rule (takeover pause), the helper list and the
+		// text-first rule, the recipes block, and the keep_focus line.
 		assert.ok(DESCRIPTION.length < 3200, `description is ${DESCRIPTION.length} chars`);
 		assert.match(DESCRIPTION, /check\(cond, msg\)/);
 		assert.match(DESCRIPTION, /return \{/);

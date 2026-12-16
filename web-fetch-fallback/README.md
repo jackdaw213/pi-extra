@@ -9,11 +9,13 @@ returns real content:
 
 1. Normal fetch (`fetch_content` / `web_extract`).
 2. **FlareSolverr** on the homelab (arch-server, port 8191) — solves
-   Cloudflare-style JS challenges. Loses to Reddit's "Prove your humanity" wall
-   and Redlib's "Gandalf" wall.
+   Cloudflare-style JS challenges. Reddit's "Prove your humanity" wall and
+   Redlib's "Gandalf" wall beat it.
 3. **Mirrors / alternate frontends** — for Reddit, Redlib instances
-   (`redlib.freedit.eu` verified working 2026-11; instances churn).
-4. Report which rungs blocked and stop.
+   (`redlib.freedit.eu`; instances churn).
+4. **Arctic Shift Reddit archive API** — the archived thread as JSON when the
+   mirrors fail. It lags live Reddit and holds no deleted content.
+5. Report which rungs blocked and stop.
 
 `scripts/flare_fetch.py` does the FlareSolverr POST and HTML extraction and
 prints a `VERDICT` line (`OK` / `CHALLENGE` / `ERROR` / `EMPTY`) plus the

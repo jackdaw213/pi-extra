@@ -101,7 +101,7 @@ KDE_AGENT_STEPS = {
 
 
 def kde_agent_step(command: str) -> Optional[str]:
-    """A human step for a `kde-agent` call in a bash command (WP3b): "Searching videos for ...", not the raw line.
+    """A human step for a `kde-agent` call in a bash command :"Searching videos for ...", not the raw line.
 
     None when the command is not a kde-agent call (or its subcommand is not one we name).
     """

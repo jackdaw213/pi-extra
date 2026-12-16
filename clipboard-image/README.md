@@ -3,12 +3,11 @@
 Custom pi extension: smart-paste the clipboard into pi with three keys and
 drop a mistake with one more. A text-only status line above the editor shows
 the queued count. Built for this machine (Arch Linux, KDE Plasma, Wayland,
-Konsole 26.08.2).
+Konsole 26.08).
 
-Replaces `pi-image-tools` (removed from `~/.pi/agent/settings.json` packages
-and deleted from `~/.pi/agent/npm/node_modules/`). Written from the pi
-extension API directly (`~/GitHub/pi-extra/clipboard-image/RESEARCH.md` has the research that
-drove the design).
+Written from the pi extension API directly;
+`~/GitHub/pi-extra/clipboard-image/RESEARCH.md` holds the research that drove
+the design.
 
 ## Why it exists
 
@@ -135,9 +134,6 @@ same Enter that confirms a model selection. A dedicated send shortcut was
 considered and skipped: the empty-Enter path already covers the flow, and a
 second key would add surface without adding capability.
 
-> `/paste-image` and `/watch` were removed on user decision (2026-10-31) —
-> the command duplicated the paste keys, and video playback is gone.
-
 ### Status line (above the editor) — count only
 
 While images are queued, ONE text line sits above the editor:
@@ -152,14 +148,11 @@ While images are queued, ONE text line sits above the editor:
 - No kitty images are drawn for the widget — nothing for the terminal to
   repaint or retransmit, so the widget line is byte-stable by construction.
 
-**Why text-only:** the earlier thumbnail strip (kitty images side by side
-plus an alt+1..5 / click preview overlay) was REMOVED on user request after
-live testing on Konsole 26.08.2. Kitty images anchored in a fixed band above
-the editor drift upward when the user scrolls — the terminal scrolls the
-anchored image with the scrollback while pi keeps the band fixed — and the
-line diff ghosts/duplicates lines around the image rows. Text rendering in
-pi is reliable; kitty images in that band are not. RESEARCH.md holds the
-evidence.
+**Why text-only:** kitty images anchored in a fixed band above the editor
+drift upward when the user scrolls — the terminal scrolls the anchored image
+with the scrollback while pi keeps the band fixed — and the line diff
+ghosts/duplicates lines around the image rows. Text rendering in pi is
+reliable; kitty images in that band are not. RESEARCH.md holds the evidence.
 
 ## Hardware Copy/Paste keys (Konsole keytab)
 
@@ -168,21 +161,21 @@ PASTE / UNDO keys to kitty-protocol CSI-u bytes inside Konsole, so pi can
 see them (no terminal encodes these keys by default). Install, pi
 keybindings, and test steps: **[keytab/README.md](keytab/README.md)**.
 
-### Lifecycle guarantees (fixed in the 2026-10 rework)
+### Lifecycle guarantees
 
 - After any queue change the widget ends up **hidden when the queue is empty**
   and up to date otherwise — clearing is unconditional and idempotent, and
   the line cache is dropped on hide.
-- A failing `notify()` or a stale/throwing extension context can no longer
-  lose queued images: the `input` transform mutates the queue first and keeps
+- A failing `notify()` or a stale/throwing extension context cannot lose
+  queued images: the `input` transform mutates the queue first and keeps
   all UI side effects guarded, so the message always carries the queued
   images. The `alt+x` drop follows the same pattern.
 - The widget is registered with pi **once per show** (pi calls the
   `setWidget` factory immediately and replaces the component on every call).
   The widget is a single plain-text line, so unchanged frames are byte-stable
   trivially — there are no kitty payloads to repaint or retransmit.
-- A stale `pi-image-previews` session entry from an older build (the removed
-  widget-style toggle) is ignored on `session_start`.
+- A `pi-image-previews` session entry is ignored on `session_start`: the
+  extension reads no such entry.
 
 ## Show images in the conversation (agent-side)
 

@@ -22,7 +22,7 @@ Files in the pill directory (KDE_AGENT_PILL_DIR, default /tmp/kde-agent, mode 07
 agent.sock (commands), pill-events.sock (clicks), pill.sock (the overlay listens here, not us),
 agentd.lock (one daemon), agentd.log (stderr, the Pi child's stderr in pi.log).
 
-Guide and voice (WP3b): cards and picture-in-picture are kept here and forwarded to the overlay;
+Guide and voice: cards and picture-in-picture are kept here and forwarded to the overlay;
 `talk` runs one voice question (talk.py); the operator's memory (memory.py) is put in front of every
 question. Answers are text only. The pill gets short action steps (step datagrams), not the thinking
 stream.
@@ -599,7 +599,7 @@ class Agent:
             self.log(f"extension error in {record.get('extensionPath')}: {record.get('error')}")
             return
         messages, notes = pill_for_event(record, self.run, self.paused)
-        # The pill shows steps (what the agent does), not its thinking stream (WP3b).
+        # The pill shows steps (what the agent does), not its thinking stream.
         messages = [message for message in messages if message.get("kind") != "thinking"]
         for message in messages:
             self.pill_send(message["kind"], **{k: v for k, v in message.items() if k != "kind"})

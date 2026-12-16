@@ -1,6 +1,6 @@
 # d1 decision models: CPU benchmark
 
-Status: prepared. No inference ran. No model was loaded into RAM.
+Status: ready to run. The bench runs on this machine's CPU. The repo keeps the bench and the cases; it keeps no result numbers.
 
 ## 1. What d1 is
 
@@ -112,33 +112,33 @@ Estimated RAM on CPU, float32 (not measured):
 - The 3B card uses bfloat16 on GPU. The official CPU path uses float32.
 - bench.py uses float32 on CPU.
 
-## 3. Install steps done
+## 3. Install
 
-All steps ran with `nice -n 19`. No model inference ran.
+Run the steps with `nice -n 19`. They load no model.
 
-1. Checked tools. `uv` is not installed. Python 3.14.10 has wheels for everything needed. So no older Python was needed.
-2. Created the venv:
+1. Tools: `uv` is not installed, and Python 3.14.10 has wheels for everything needed.
+2. Create the venv:
    ```
    cd ~/.cache/kde-agent
    python3 -m venv d1-venv
    ```
-3. Installed CPU torch and torchvision from the PyTorch CPU index:
+3. Install CPU torch and torchvision from the PyTorch CPU index:
    ```
    ./d1-venv/bin/python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision
    ```
-   Result: torch 2.15.0+cpu, torchvision 0.29.2+cpu. CUDA is not available.
-4. Installed transformers and pillow:
+   This gives torch 2.15.0+cpu and torchvision 0.29.2+cpu. CUDA is not available.
+4. Install transformers and pillow:
    ```
    ./d1-venv/bin/python -m pip install --no-cache-dir "transformers>=5.15" pillow numpy
    ```
-   Result: transformers 5.27.1.
-5. Downloaded both models to the Hugging Face cache:
+   This gives transformers 5.27.1.
+5. Download both models to the Hugging Face cache:
    ```
    export HF_HOME=~/.cache/huggingface
    ./d1-venv/bin/python -c "from huggingface_hub import snapshot_download as s; s('LiquidAI/d1-omni-600M'); s('LiquidAI/d1-3B')"
    ```
-   Both downloads finished. Both safetensors files parse.
-6. Saved the official code for reference in `~/.cache/kde-agent/d1-src/` (omni and 3b folders).
+   Both safetensors files must parse.
+6. Save the official code for reference in `~/.cache/kde-agent/d1-src/` (omni and 3b folders).
 
 ## 4. Files in this folder
 
@@ -178,7 +178,7 @@ Quick check without loading a model:
 ## 6. Open risks
 
 1. Speed is unknown. No x86 CPU numbers are published. The 2,800 image positions per screenshot may make CPU latency high. Measure before you plan around it.
-2. RAM is tight. At the time of preparation, about 1 GB of RAM was free while the local LLM (strata) ran. The 3B model needs about 12.5 GB as float32 on CPU. Do not load it while strata runs.
+2. RAM is tight. With the local LLM (strata) running, about 1 GB of RAM is free. The 3B model needs about 12.5 GB as float32 on CPU. Do not load it while strata runs.
 3. Omni cost scales with the number of questions. Each question gets its own pass over the image positions. The 3B model shares one pass across questions in its multi-question path. bench.py asks one question per case.
 4. Screen text may be too small after resizing. Both processors downscale large images. Small text, such as digits on a calculator display, may fail. Cases that check small text test this.
 5. Expected answers are visual reads. They can be wrong. Check `cases-desktop.json` before you trust accuracy.
@@ -186,7 +186,6 @@ Quick check without loading a model:
 7. The official CPU path uses float32. bfloat16 on CPU is not tested. Do not switch dtype without testing answers.
 8. The license limits commercial use above 10 million US dollars annual revenue (section 2.6).
 9. Audio input is not tested. The omni model supports it. This benchmark uses images only.
-10. Nothing here has been run. The bench has passed syntax, help, and case-file checks only.
 
 ## 7. Next steps
 
