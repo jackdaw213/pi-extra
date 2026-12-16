@@ -3,4 +3,3 @@ __pycache__/
 .worktrees/
 
 # Local-only notes, never committed.
-kde-agent/TODO.md
